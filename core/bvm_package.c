@@ -498,7 +498,7 @@ static enum bvm_status invoke_entry(struct bvm_package_instance *instance,
         .data_capacity = view->private_slot_count,
         .native_count = view->private_import_count,
         .bindings = view->private_bindings,
-        .packaged = true,
+        .code_validated = true,
     };
     if (argc != 0u && !staged) {
         memcpy(execution.stack, args, argc * sizeof(*args));

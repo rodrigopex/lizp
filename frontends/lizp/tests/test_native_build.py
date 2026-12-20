@@ -129,8 +129,8 @@ int main(void)
         self.assertIn("hello_print must have exact adapter prototype", mismatch.stderr)
 
     def test_trusted_embedding_rejects_invalid_emitted_code(self):
-        def corrupt(behavior):
-            compiled = emit_package(behavior)
+        def corrupt(behavior, **options):
+            compiled = emit_package(behavior, **options)
             return replace(compiled, data=compiled.data[:-1] + b"\xff")
 
         with patch("frontends.lizp.native_build.emit_package", side_effect=corrupt):

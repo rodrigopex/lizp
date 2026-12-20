@@ -1,0 +1,1843 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 25aeb85..1cd808b 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -6,6 +6,7 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
+ set(CMAKE_C_EXTENSIONS OFF)
+ 
+ option(BVM_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
++option(BVM_ADD_EXPERIMENT_TESTS "Build private scalar opcode conformance fixtures" OFF)
+ if(CMAKE_C_COMPILER_ID MATCHES "^(AppleClang|Clang|GNU)$")
+     add_compile_options(-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror)
+     set(bvm_strict_prototype_flags
+@@ -43,6 +44,64 @@ if(BUILD_TESTING)
+     target_link_libraries(bvm_counter PRIVATE bvm)
+     add_executable(bvm_runtime_test tests/test_bvm.c)
+     target_link_libraries(bvm_runtime_test PRIVATE bvm)
++    add_executable(bvm_trusted_branch_test tests/test_bvm_trusted_branch.c core/bvm.c)
++    target_include_directories(bvm_trusted_branch_test PRIVATE core)
++    target_compile_definitions(bvm_trusted_branch_test PRIVATE BVM_TRUSTED_EMBEDDED)
++    if(BVM_SANITIZERS)
++        target_compile_options(bvm_trusted_branch_test PRIVATE ${bvm_sanitizer_flags})
++        target_link_options(bvm_trusted_branch_test PRIVATE -fsanitize=address,undefined)
++    endif()
++    add_test(NAME trusted_core_raw_branch COMMAND bvm_trusted_branch_test)
++    if(BVM_ADD_EXPERIMENT_TESTS)
++        set(add_vectors "${PROJECT_BINARY_DIR}/add_experiment_vectors.inc")
++        set(add_generator "${PROJECT_SOURCE_DIR}/tests/zephyr/add_probe/emit_vectors.py")
++        add_custom_command(OUTPUT "${add_vectors}"
++            COMMAND "${Python3_EXECUTABLE}" -B "${add_generator}" "${add_vectors}"
++            DEPENDS "${add_generator}" "${PROJECT_SOURCE_DIR}/tools/bvm_asm.py"
++                "${PROJECT_SOURCE_DIR}/tools/bvm_package.py"
++                "${PROJECT_SOURCE_DIR}/tests/zephyr/add_probe/emit_heavy.py"
++                "${PROJECT_SOURCE_DIR}/frontends/lizp/ir.py"
++                "${PROJECT_SOURCE_DIR}/frontends/lizp/package.py"
++                "${PROJECT_SOURCE_DIR}/frontends/lizp/reloads.py"
++                "${PROJECT_SOURCE_DIR}/core/bvm_isa_add_experiment.h"
++                "${PROJECT_SOURCE_DIR}/spec/isa-v0.json"
++                "${PROJECT_SOURCE_DIR}/spec/isa-add-experiment.json"
++            VERBATIM)
++        add_custom_target(add_experiment_vectors DEPENDS "${add_vectors}")
++        add_executable(bvm_add_disabled_test tests/test_bvm_add_experiment.c)
++        target_link_libraries(bvm_add_disabled_test PRIVATE bvm)
++        add_executable(bvm_add_enabled_test tests/test_bvm_add_experiment.c core/bvm.c
++            core/bvm_package.c core/bvm_package_flow.c core/bvm_sha256.c)
++        target_compile_definitions(bvm_add_enabled_test PRIVATE BVM_ENABLE_ADD_EXPERIMENT)
++        include(CheckCSourceCompiles)
++        check_c_source_compiles("
++        #ifndef __has_builtin
++        #error Missing builtin detection
++        #elif !__has_builtin(__builtin_add_overflow) || !__has_builtin(__builtin_mul_overflow)
++        #error Missing overflow builtins
++        #endif
++        int main(void) {
++            int x;
++            return __builtin_add_overflow(1, 2, &x) || __builtin_mul_overflow(1, 2, &x);
++        }" BVM_COMPILER_HAS_OVERFLOW_BUILTINS)
++        set(scalar_test_targets bvm_add_disabled_test bvm_add_enabled_test)
++        if(BVM_COMPILER_HAS_OVERFLOW_BUILTINS)
++            add_executable(bvm_scalar_builtins_test tests/test_bvm_add_experiment.c core/bvm.c
++                core/bvm_package.c core/bvm_package_flow.c core/bvm_sha256.c)
++            target_compile_definitions(bvm_scalar_builtins_test PRIVATE
++                BVM_ENABLE_ADD_EXPERIMENT BVM_SCALAR_EXPERIMENT_BUILTINS)
++            list(APPEND scalar_test_targets bvm_scalar_builtins_test)
++        endif()
++        foreach(target IN LISTS scalar_test_targets)
++            add_dependencies(${target} add_experiment_vectors)
++            target_include_directories(${target} PRIVATE "${PROJECT_BINARY_DIR}" core)
++            if(BVM_SANITIZERS)
++                target_compile_options(${target} PRIVATE ${bvm_sanitizer_flags})
++                target_link_options(${target} PRIVATE -fsanitize=address,undefined)
++            endif()
++            add_test(NAME ${target} COMMAND ${target})
++        endforeach()
++    endif()
+     add_executable(bvm_package_test tests/test_bvm_package.c)
+     target_link_libraries(bvm_package_test PRIVATE bvm)
+     set(vm_fixture_generator "${PROJECT_SOURCE_DIR}/tests/make_vm_fixtures.py")
+@@ -156,6 +215,7 @@ if(BUILD_TESTING)
+         "${PROJECT_SOURCE_DIR}/frontends/lizp/lower.py"
+         "${PROJECT_SOURCE_DIR}/frontends/lizp/macros.py"
+         "${PROJECT_SOURCE_DIR}/frontends/lizp/package.py"
++        "${PROJECT_SOURCE_DIR}/frontends/lizp/private_slots.py"
+         "${PROJECT_SOURCE_DIR}/frontends/lizp/reader.py"
+         "${PROJECT_SOURCE_DIR}/frontends/lizp/resolve.py"
+         "${PROJECT_SOURCE_DIR}/tools/bvm_asm.py"
+@@ -385,6 +445,13 @@ if(BUILD_TESTING)
+     target_compile_options(bvm_std_test PRIVATE ${bvm_strict_prototype_flags} ${bvm_sanitizer_flags})
+     add_test(NAME std_sample COMMAND bvm_std_sample)
+     add_test(NAME std_wrappers COMMAND bvm_std_test)
++    add_executable(bvm_std_inline_test tests/test_bvm_std.c "${std_package}")
++    add_dependencies(bvm_std_inline_test bvm_std_artifacts)
++    target_include_directories(bvm_std_inline_test PRIVATE libraries/std "${std_generated}")
++    target_link_libraries(bvm_std_inline_test PRIVATE bvm)
++    target_compile_definitions(bvm_std_inline_test PRIVATE BVM_STD_INLINE_FRAME)
++    target_compile_options(bvm_std_inline_test PRIVATE ${bvm_strict_prototype_flags} ${bvm_sanitizer_flags})
++    add_test(NAME std_inline_wrappers COMMAND bvm_std_inline_test)
+     add_test(NAME lizp_native_libraries COMMAND "${Python3_EXECUTABLE}" -B -m unittest
+              frontends.lizp.tests.test_native_libraries)
+     set_tests_properties(lizp_native_libraries PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+diff --git a/cmake/bvm_lizpc_depends.cmake b/cmake/bvm_lizpc_depends.cmake
+index 4ac24c2..1ba7272 100644
+--- a/cmake/bvm_lizpc_depends.cmake
++++ b/cmake/bvm_lizpc_depends.cmake
+@@ -9,4 +9,5 @@ set(BVM_LIZPC_DEPENDS
+     "${BVM_ROOT}/tools/bvm_asm.py"
+     "${BVM_ROOT}/tools/bvm_package.py"
+     "${BVM_ROOT}/spec/isa-v0.json"
++    "${BVM_ROOT}/spec/isa-add-experiment.json"
+     ${BVM_LIZPC_FRONTEND_MODULES})
+diff --git a/core/bvm.c b/core/bvm.c
+index c6f9c5e..533d0e0 100644
+--- a/core/bvm.c
++++ b/core/bvm.c
+@@ -1,34 +1,14 @@
+ #include "bvm_internal.h"
+-
+-struct bvm_native_stack {
+-    uint32_t *cells;
+-    size_t args_left;
+-    size_t results_written;
+-    size_t result_limit;
+-    bool failed;
+-};
++#include "bvm_native_frame_internal.h"
+ 
+ bool bvm_native_pop(struct bvm_native_stack *stack, uint32_t *cell)
+ {
+-    if (stack->failed || stack->args_left == 0u || cell == NULL) {
+-        stack->failed = true;
+-        return false;
+-    }
+-    --stack->args_left;
+-    *cell = stack->cells[stack->args_left];
+-    return true;
++    return bvm_frame_pop(stack, cell);
+ }
+ 
+ bool bvm_native_push(struct bvm_native_stack *stack, uint32_t cell)
+ {
+-    if (stack->failed || stack->args_left != 0u ||
+-        stack->results_written == stack->result_limit) {
+-        stack->failed = true;
+-        return false;
+-    }
+-    stack->cells[stack->results_written] = cell;
+-    ++stack->results_written;
+-    return true;
++    return bvm_frame_push(stack, cell);
+ }
+ 
+ static enum bvm_status invoke_native(uint32_t *stack, size_t capacity, size_t *depth,
+@@ -84,11 +64,12 @@ static enum bvm_status call_native(const struct bvm_execution *vm, size_t ordina
+     return invoke_native(vm->stack, vm->stack_capacity, depth,
+                          &vm->raw_natives[ordinal], NULL, BVM_ERR_NATIVE_FAULT);
+ #else
+-    const enum bvm_status fault = vm->packaged ? BVM_ERR_NATIVE_FAULT : BVM_ERR_NATIVE;
++    /* Non-trusted builds only mark admitted packages as validated. */
++    const enum bvm_status fault = vm->code_validated ? BVM_ERR_NATIVE_FAULT : BVM_ERR_NATIVE;
+     if (ordinal >= vm->native_count) {
+         return fault;
+     }
+-    if (!vm->packaged) {
++    if (!vm->code_validated) {
+         return invoke_native(vm->stack, vm->stack_capacity, depth,
+                              &vm->raw_natives[ordinal], NULL, fault);
+     }
+@@ -107,50 +88,84 @@ static enum bvm_status call_native(const struct bvm_execution *vm, size_t ordina
+ #endif
+ }
+ 
+-static bool branch_boundary(const uint8_t *code, size_t next, size_t target)
++static bool branch_boundary(const uint8_t *next, const uint8_t *target)
+ {
+     /* Scan only skipped instructions, never bytes past the target. */
+-    size_t offset = next;
+-    while (offset < target) {
+-        const size_t width = bvm_instruction_width(code[offset]);
+-        if (width == 0u || width > target - offset) {
++    while (next < target) {
++        const size_t width = bvm_instruction_width(*next);
++        if (width == 0u || width > (size_t)(target - next)) {
+             return false;
+         }
+-        offset += width;
++        next += width;
++    }
++    return true;
++}
++
++static inline bool advance(const uint8_t **pc, const uint8_t *end, size_t width)
++{
++    if (width > (size_t)(end - *pc)) {
++        return false;
++    }
++    *pc += width;
++    return true;
++}
++
++#ifdef BVM_ENABLE_ADD_EXPERIMENT
++static inline bool multiply_i32(uint32_t lhs, uint32_t rhs, uint32_t *bits)
++{
++    const int32_t left = bvm_cell_as_i32(lhs);
++    const int32_t right = bvm_cell_as_i32(rhs);
++#ifdef BVM_SCALAR_EXPERIMENT_BUILTINS
++    int32_t product;
++    if (__builtin_mul_overflow(left, right, &product)) {
++        return false;
++    }
++#else
++    const int64_t product = (int64_t)left * right;
++    if (product < INT32_MIN || product > INT32_MAX) {
++        return false;
+     }
++#endif
++    *bits = (uint32_t)product;
+     return true;
+ }
++#endif
+ 
+ enum bvm_status bvm_run(const struct bvm_execution *vm, size_t depth,
+                          uint16_t fuel, size_t *result_count)
+ {
+-    size_t pc = 0u;
++    if (vm->code_size == 0u) {
++        return BVM_ERR_NO_HALT;
++    }
++    /* Entry slices fit in uint16_t, including raw callers' checked spans.
++     * Every cursor and difference stays within this one array or its end. */
++    const uint8_t *pc = vm->code;
++    const uint8_t *const end = pc + vm->code_size;
+ #ifdef BVM_TRUSTED_EMBEDDED
+     (void)fuel; /* Build-checked forward-only code cannot loop. */
+ #endif
+-    while (pc < vm->code_size) {
++    while (pc < end) {
+ #ifndef BVM_TRUSTED_EMBEDDED
+-        if (vm->packaged) {
++        if (vm->code_validated) {
+             if (fuel == 0u) {
+                 return BVM_ERR_FUEL;
+             }
+             --fuel;
+         }
+ #endif
+-        const uint8_t op = vm->code[pc];
+-        const size_t width = bvm_instruction_width(op);
+-        if (width > vm->code_size - pc) {
+-            return BVM_ERR_OPERAND;
+-        }
+-        const uint8_t *operand = &vm->code[pc + 1u];
+-        /* Unknown opcodes have zero width and go straight to default. */
+-        pc += width;
++        const uint8_t op = *pc;
++        const uint8_t *operand = pc + 1u;
+ 
++        /* Use the width table with a constant opcode in each handler so the
++         * compiler can fold the lookup. Check bounds before reading operands. */
+         switch (op) {
+         case (uint8_t)BVM_OP_HALT:
+             *result_count = depth;
+             return BVM_OK;
+         case (uint8_t)BVM_OP_PUSH: {
++            if (!advance(&pc, end, bvm_instruction_width(BVM_OP_PUSH))) {
++                return BVM_ERR_OPERAND;
++            }
+             const uint32_t cell = bvm_read_u32(&operand[1]);
+             const uint8_t type = operand[0];
+             if (!bvm_cell_valid(type, cell)) {
+@@ -165,6 +180,11 @@ enum bvm_status bvm_run(const struct bvm_execution *vm, size_t depth,
+         }
+         case (uint8_t)BVM_OP_LOAD:
+         case (uint8_t)BVM_OP_STORE: {
++            if (!advance(&pc, end, op == (uint8_t)BVM_OP_LOAD
++                         ? bvm_instruction_width(BVM_OP_LOAD)
++                         : bvm_instruction_width(BVM_OP_STORE))) {
++                return BVM_ERR_OPERAND;
++            }
+             const size_t slot = bvm_read_u16(operand);
+             if (slot >= vm->data_capacity) {
+                 return BVM_ERR_DATA;
+@@ -185,15 +205,117 @@ enum bvm_status bvm_run(const struct bvm_execution *vm, size_t depth,
+             break;
+         }
+         case (uint8_t)BVM_OP_DROP:
++            pc += bvm_instruction_width(BVM_OP_DROP); /* No operands. */
+             if (depth == 0u) {
+                 return BVM_ERR_STACK;
+             }
+             --depth;
+             break;
++#ifdef BVM_ENABLE_ADD_EXPERIMENT
++        case (uint8_t)BVM_OP_ADD_I32: {
++            if (vm->scalar_experiment == 0u) {
++                return BVM_ERR_OPCODE;
++            }
++            if (depth < 2u) {
++                return BVM_ERR_STACK;
++            }
++            const uint32_t left = vm->stack[depth - 2u];
++            const uint32_t right = vm->stack[depth - 1u];
++#ifdef BVM_SCALAR_EXPERIMENT_BUILTINS
++            int32_t sum;
++            if (__builtin_add_overflow(bvm_cell_as_i32(left), bvm_cell_as_i32(right), &sum)) {
++                return BVM_ERR_NATIVE_FAULT;
++            }
++            vm->stack[depth - 2u] = (uint32_t)sum;
++#else
++            const uint32_t sum = (uint32_t)((unsigned long)left + (unsigned long)right);
++            /* Signed overflow: equal input signs, opposite result sign. */
++            if (((left ^ sum) & (right ^ sum) & UINT32_C(0x80000000)) != 0u) {
++                return BVM_ERR_NATIVE_FAULT; /* Match the checked fixture binding. */
++            }
++            vm->stack[depth - 2u] = sum;
++#endif
++            --depth;
++            pc += BVM_ADD_EXPERIMENT_WIDTH;
++            break;
++        }
++        case (uint8_t)BVM_OP_MUL_I32: {
++            if (!bvm_experiment_has_mul(vm->scalar_experiment)) {
++                return BVM_ERR_OPCODE;
++            }
++            if (depth < 2u) {
++                return BVM_ERR_STACK;
++            }
++            if (!multiply_i32(vm->stack[depth - 2u], vm->stack[depth - 1u],
++                              &vm->stack[depth - 2u])) {
++                return BVM_ERR_NATIVE_FAULT;
++            }
++            --depth;
++            pc += BVM_MUL_EXPERIMENT_WIDTH;
++            break;
++        }
++        case (uint8_t)BVM_OP_INC_I32_SLOT: {
++            if (!bvm_experiment_has_inc(vm->scalar_experiment)) {
++                return BVM_ERR_OPCODE;
++            }
++            if (!advance(&pc, end, BVM_INC_EXPERIMENT_WIDTH)) {
++                return BVM_ERR_OPERAND;
++            }
++            /* The dispatch loop already charged one of the four units. */
++            if (fuel < BVM_INC_EXPERIMENT_FUEL - 1u) {
++                return BVM_ERR_FUEL;
++            }
++            fuel = (uint16_t)(fuel - (BVM_INC_EXPERIMENT_FUEL - 1u));
++            const size_t slot = bvm_read_u16(operand);
++            if (slot >= vm->data_capacity) {
++                return BVM_ERR_DATA;
++            }
++            const uint32_t value = vm->data[slot];
++            if (value == UINT32_C(0x7fffffff)) {
++                return BVM_ERR_NATIVE_FAULT;
++            }
++            vm->data[slot] = (uint32_t)((unsigned long)value + 1ul);
++            break;
++        }
++        case (uint8_t)BVM_OP_MUL_PUSH_I32: {
++            if (vm->scalar_experiment != BVM_HYBRID_EXPERIMENT_ISA_VERSION) {
++                return BVM_ERR_OPCODE;
++            }
++            if (!advance(&pc, end, BVM_HYBRID_EXPERIMENT_WIDTH)) {
++                return BVM_ERR_OPERAND;
++            }
++            if (fuel < BVM_HYBRID_EXPERIMENT_FUEL - 1u) {
++                return BVM_ERR_FUEL;
++            }
++            fuel = (uint16_t)(fuel - (BVM_HYBRID_EXPERIMENT_FUEL - 1u));
++            const size_t lhs = bvm_read_u16(operand);
++            const size_t rhs = bvm_read_u16(operand + 2u);
++            if (lhs >= vm->data_capacity || rhs >= vm->data_capacity) {
++                return BVM_ERR_DATA;
++            }
++            if (depth == vm->stack_capacity) {
++                return BVM_ERR_STACK;
++            }
++            if (!multiply_i32(vm->data[lhs], vm->data[rhs], &vm->stack[depth])) {
++                return BVM_ERR_NATIVE_FAULT;
++            }
++            ++depth;
++            break;
++        }
++#endif
+         case (uint8_t)BVM_OP_JMP:
+         case (uint8_t)BVM_OP_JZ: {
+-            const size_t target = bvm_read_u16(operand);
+-            if (target < pc || target >= vm->code_size) {
++            if (!advance(&pc, end, op == (uint8_t)BVM_OP_JMP
++                         ? bvm_instruction_width(BVM_OP_JMP)
++                         : bvm_instruction_width(BVM_OP_JZ))) {
++                return BVM_ERR_OPERAND;
++            }
++            const size_t offset = bvm_read_u16(operand);
++            if (offset >= vm->code_size) {
++                return BVM_ERR_BRANCH;
++            }
++            const uint8_t *const target = vm->code + offset;
++            if (target < pc) {
+                 return BVM_ERR_BRANCH;
+             }
+             if (op == (uint8_t)BVM_OP_JZ) {
+@@ -209,18 +331,16 @@ enum bvm_status bvm_run(const struct bvm_execution *vm, size_t depth,
+                     break;
+                 }
+             }
+-            /* Firmware-linked code also retains the raw branch boundary check. */
+-#ifdef BVM_TRUSTED_EMBEDDED
+-            if (!branch_boundary(vm->code, pc, target)) {
+-#else
+-            if (!vm->packaged && !branch_boundary(vm->code, pc, target)) {
+-#endif
++            if (!vm->code_validated && !branch_boundary(pc, target)) {
+                 return BVM_ERR_BRANCH;
+             }
+             pc = target;
+             break;
+         }
+         case (uint8_t)BVM_OP_NATIVE: {
++            if (!advance(&pc, end, bvm_instruction_width(BVM_OP_NATIVE))) {
++                return BVM_ERR_OPERAND;
++            }
+             const enum bvm_status status = call_native(vm, bvm_read_u16(operand), &depth);
+             if (status != BVM_OK) {
+                 return status;
+@@ -258,6 +378,7 @@ enum bvm_status bvm_exec_raw(struct bvm *vm)
+         .data_capacity = vm->data_capacity,
+         .native_count = vm->native_count,
+         .raw_natives = vm->natives,
++        .code_validated = false,
+     };
+     vm->busy = true;
+     const enum bvm_status status = bvm_run(&execution, 0u, 0u, &vm->result_count);
+diff --git a/core/bvm_behavior.c b/core/bvm_behavior.c
+index 58eff9c..633fdbe 100644
+--- a/core/bvm_behavior.c
++++ b/core/bvm_behavior.c
+@@ -36,6 +36,7 @@ enum bvm_status bvm_exec_inst_entry(struct bvm_behavior *instance, enum bvm_call
+             .stack = config->stack, .stack_capacity = entry->stack_cells,
+             .data = config->data, .data_capacity = config->data_cells,
+             .native_count = config->native_count, .raw_natives = config->natives,
++            .code_validated = true,
+         };
+         size_t result_count = 0u;
+         instance->private_busy = true;
+diff --git a/core/bvm_behavior.h b/core/bvm_behavior.h
+index 77d27ed..331dca4 100644
+--- a/core/bvm_behavior.h
++++ b/core/bvm_behavior.h
+@@ -4,7 +4,8 @@
+ #include "bvm_package.h"
+ 
+ #ifdef BVM_TRUSTED_EMBEDDED
+-/* Internal layout for generated, firmware-linked definitions only. */
++/* Internal layout for generated, firmware-linked definitions only. Each code
++ * slice is the exact immutable byte sequence checked by the embedding build. */
+ struct bvm_linked_entry {
+     uint32_t id;
+     const uint8_t *code;
+diff --git a/core/bvm_internal.h b/core/bvm_internal.h
+index 834a5fc..cdb7610 100644
+--- a/core/bvm_internal.h
++++ b/core/bvm_internal.h
+@@ -5,6 +5,33 @@
+ 
+ #include <limits.h>
+ 
++#ifdef BVM_ENABLE_ADD_EXPERIMENT
++#ifdef BVM_TRUSTED_EMBEDDED
++#error "The scalar experiment only supports independently verified packages"
++#endif
++#include "bvm_isa_add_experiment.h"
++static inline bool bvm_experiment_has_mul(uint8_t profile)
++{
++    return profile == BVM_MUL_EXPERIMENT_ISA_VERSION ||
++           profile == BVM_INC_EXPERIMENT_ISA_VERSION ||
++           profile == BVM_HYBRID_EXPERIMENT_ISA_VERSION;
++}
++
++static inline bool bvm_experiment_has_inc(uint8_t profile)
++{
++    return profile == BVM_INC_EXPERIMENT_ISA_VERSION ||
++           profile == BVM_HYBRID_EXPERIMENT_ISA_VERSION;
++}
++
++#ifdef BVM_SCALAR_EXPERIMENT_BUILTINS
++#if !defined(__has_builtin)
++#error "Scalar overflow builtin support could not be established"
++#elif !__has_builtin(__builtin_add_overflow) || !__has_builtin(__builtin_mul_overflow)
++#error "The scalar experiment requires both checked-overflow builtins in this build"
++#endif
++#endif
++#endif
++
+ _Static_assert(CHAR_BIT == 8, "ISA v0 requires 8-bit bytes");
+ _Static_assert(sizeof(uint32_t) == 4, "ISA v0 requires 32-bit cells");
+ 
+@@ -46,7 +73,12 @@ struct bvm_execution {
+     size_t native_count;
+     const struct bvm_native *raw_natives;
+     const struct bvm_native_authority *const *bindings;
+-    bool packaged;
++    /* True only for an immutable entry slice checked by package admission or
++     * generated by the trusted embedding build. Raw test input is not checked. */
++    bool code_validated;
++#ifdef BVM_ENABLE_ADD_EXPERIMENT
++    uint8_t scalar_experiment;
++#endif
+ };
+ 
+ enum bvm_status bvm_run(const struct bvm_execution *vm, size_t depth,
+diff --git a/core/bvm_package.c b/core/bvm_package.c
+index 1bfebb5..366dc46 100644
+--- a/core/bvm_package.c
++++ b/core/bvm_package.c
+@@ -115,7 +115,13 @@ static enum bvm_package_admission frame_package(struct bvm_verified_package *vie
+         return BVM_PACKAGE_FORMAT;
+     }
+     if ((bytes[4] != 1u && !(allow_v2 && bytes[4] == 2u)) || bytes[5] != 0u) {
++#ifdef BVM_ENABLE_ADD_EXPERIMENT
++        if (bvm_scalar_experiment(bytes) == 0u) {
++            return BVM_PACKAGE_VERSION;
++        }
++#else
+         return BVM_PACKAGE_VERSION;
++#endif
+     }
+     const uint16_t entry_count = bvm_read_u16(bytes + 6);
+     const uint16_t slot_count = bvm_read_u16(bytes + 8);
+@@ -378,6 +384,11 @@ static enum bvm_package_admission verify_package(
+     if (status != BVM_PACKAGE_ACCEPT) {
+         return status;
+     }
++#ifdef BVM_ENABLE_ADD_EXPERIMENT
++    if (machine && bvm_scalar_experiment(view.private_bytes) != 0u) {
++        return BVM_PACKAGE_VERSION;
++    }
++#endif
+     if (!interface_matches(&view, authority, import, machine_signature, msleep)) {
+         return BVM_PACKAGE_INTERFACE;
+     }
+@@ -498,7 +509,10 @@ static enum bvm_status invoke_entry(struct bvm_package_instance *instance,
+         .data_capacity = view->private_slot_count,
+         .native_count = view->private_import_count,
+         .bindings = view->private_bindings,
+-        .packaged = true,
++        .code_validated = true,
++#ifdef BVM_ENABLE_ADD_EXPERIMENT
++        .scalar_experiment = bvm_scalar_experiment(view->private_bytes),
++#endif
+     };
+     if (argc != 0u && !staged) {
+         memcpy(execution.stack, args, argc * sizeof(*args));
+diff --git a/core/bvm_package_flow.c b/core/bvm_package_flow.c
+index 94e4b58..44a4f22 100644
+--- a/core/bvm_package_flow.c
++++ b/core/bvm_package_flow.c
+@@ -12,6 +12,31 @@ static bool has_fallthrough(uint8_t op)
+     return op != BVM_OP_JMP && op != BVM_OP_HALT;
+ }
+ 
++static inline size_t verified_width(const struct bvm_verified_package *view, uint8_t op)
++{
++#ifdef BVM_ENABLE_ADD_EXPERIMENT
++    if (op == BVM_OP_ADD_I32 || op == BVM_OP_MUL_I32 ||
++        op == BVM_OP_INC_I32_SLOT || op == BVM_OP_MUL_PUSH_I32) {
++        const uint8_t profile = bvm_scalar_experiment(view->private_bytes);
++        if (op == BVM_OP_ADD_I32 && profile != 0u) {
++            return BVM_ADD_EXPERIMENT_WIDTH;
++        }
++        if (op == BVM_OP_MUL_I32 && bvm_experiment_has_mul(profile)) {
++            return BVM_MUL_EXPERIMENT_WIDTH;
++        }
++        if (op == BVM_OP_INC_I32_SLOT && bvm_experiment_has_inc(profile)) {
++            return BVM_INC_EXPERIMENT_WIDTH;
++        }
++        if (op == BVM_OP_MUL_PUSH_I32 && profile == BVM_HYBRID_EXPERIMENT_ISA_VERSION) {
++            return BVM_HYBRID_EXPERIMENT_WIDTH;
++        }
++    }
++#else
++    (void)view;
++#endif
++    return bvm_instruction_width(op);
++}
++
+ static enum bvm_package_admission decode_all(const struct bvm_verified_package *view,
+                                               size_t scratch_size)
+ {
+@@ -22,13 +47,24 @@ static enum bvm_package_admission decode_all(const struct bvm_verified_package *
+         uint16_t count = 0u;
+         for (size_t pc = 0; pc < entry.length; ++count) {
+             const uint8_t op = entry.code[pc];
+-            const size_t width = bvm_instruction_width(op);
++            const size_t width = verified_width(view, op);
+             if (width == 0u || width > entry.length - pc) {
+                 return BVM_PACKAGE_CODE;
+             }
+             const uint8_t *operand = entry.code + pc + 1u;
++#ifdef BVM_ENABLE_ADD_EXPERIMENT
++            if (op == BVM_OP_MUL_PUSH_I32 &&
++                (bvm_read_u16(operand) >= view->private_slot_count ||
++                 bvm_read_u16(operand + 2u) >= view->private_slot_count)) {
++                return BVM_PACKAGE_CODE;
++            }
++#endif
+             if ((op == BVM_OP_PUSH && !bvm_cell_valid(operand[0], bvm_read_u32(operand + 1))) ||
+-                ((op == BVM_OP_LOAD || op == BVM_OP_STORE) &&
++                ((op == BVM_OP_LOAD || op == BVM_OP_STORE
++#ifdef BVM_ENABLE_ADD_EXPERIMENT
++                  || op == BVM_OP_INC_I32_SLOT
++#endif
++                 ) &&
+                  bvm_read_u16(operand) >= view->private_slot_count) ||
+                 (op == BVM_OP_NATIVE && bvm_read_u16(operand) >= view->private_import_count)) {
+                 return BVM_PACKAGE_CODE;
+@@ -50,11 +86,12 @@ static void store_u16(uint8_t *p, uint16_t value)
+ 
+ /* Decode has proved the widths and workspace quota for this immutable slice.
+  * Each map cell is byte-encoded: scratch does not require alignment. */
+-static uint16_t map_instructions(const struct bvm_package_entry *entry, uint8_t *map)
++static uint16_t map_instructions(const struct bvm_verified_package *view,
++                                 const struct bvm_package_entry *entry, uint8_t *map)
+ {
+     memset(map, 0xff, (size_t)entry->length * 2u);
+     uint16_t count = 0u;
+-    for (size_t pc = 0; pc < entry->length; pc += bvm_instruction_width(entry->code[pc])) {
++    for (size_t pc = 0; pc < entry->length; pc += verified_width(view, entry->code[pc])) {
+         store_u16(map + 2u * pc, count++);
+     }
+     return count;
+@@ -65,10 +102,10 @@ static bool valid_edges(const struct bvm_verified_package *view, uint8_t *map)
+     struct bvm_entry_cursor cursor = bvm_package_entries(view);
+     for (size_t i = 0; i < view->private_entry_count; ++i) {
+         const struct bvm_package_entry entry = bvm_package_next_entry(&cursor);
+-        (void)map_instructions(&entry, map);
++        (void)map_instructions(view, &entry, map);
+         for (size_t pc = 0; pc < entry.length;) {
+             const uint8_t op = entry.code[pc];
+-            const size_t next = pc + bvm_instruction_width(op);
++            const size_t next = pc + verified_width(view, op);
+             if (has_fallthrough(op) && next == entry.length) {
+                 return false;
+             }
+@@ -97,7 +134,7 @@ static bool all_reachable(const struct bvm_verified_package *view, uint8_t *reac
+                 return false;
+             }
+             const uint8_t op = entry.code[pc];
+-            const size_t next = pc + bvm_instruction_width(op);
++            const size_t next = pc + verified_width(view, op);
+             if (has_fallthrough(op)) {
+                 reachable[next] = 1u;
+             }
+@@ -130,7 +167,7 @@ static bool valid_profiles(const struct bvm_verified_package *view, bool thread_
+             if (thread_only) {
+                 return false;
+             }
+-            for (size_t pc = 0; pc < entry.length; pc += bvm_instruction_width(entry.code[pc])) {
++            for (size_t pc = 0; pc < entry.length; pc += verified_width(view, entry.code[pc])) {
+                 if (entry.code[pc] == BVM_OP_NATIVE &&
+                     bindings[bvm_read_u16(entry.code + pc + 1u)]->effects != BVM_NATIVE_INLINE_SAFE) {
+                     return false;
+@@ -240,6 +277,36 @@ static enum bvm_package_admission transfer(const struct bvm_verified_package *vi
+     }
+     case BVM_OP_JMP:
+         break;
++#ifdef BVM_ENABLE_ADD_EXPERIMENT
++    case BVM_OP_MUL_PUSH_I32: {
++        const size_t lhs = bvm_read_u16(insn + 1u);
++        const size_t rhs = bvm_read_u16(insn + 3u);
++        if (view->private_slots[lhs * BVM_PACKAGE_SLOT_SIZE] != BVM_LITERAL_I32 ||
++            view->private_slots[rhs * BVM_PACKAGE_SLOT_SIZE] != BVM_LITERAL_I32) {
++            return BVM_PACKAGE_STACK_SHAPE;
++        }
++        if (*depth == work->ceiling) {
++            return BVM_PACKAGE_STACK_CLAIM;
++        }
++        work->top[(*depth)++] = BVM_LITERAL_I32;
++        break;
++    }
++    case BVM_OP_INC_I32_SLOT: {
++        const size_t slot = bvm_read_u16(insn + 1u);
++        if (view->private_slots[slot * BVM_PACKAGE_SLOT_SIZE] != BVM_LITERAL_I32) {
++            return BVM_PACKAGE_STACK_SHAPE;
++        }
++        break;
++    }
++    case BVM_OP_ADD_I32:
++    case BVM_OP_MUL_I32:
++        if (*depth < 2u || work->top[*depth - 1u] != BVM_LITERAL_I32 ||
++            work->top[*depth - 2u] != BVM_LITERAL_I32) {
++            return BVM_PACKAGE_STACK_SHAPE;
++        }
++        --*depth;
++        break;
++#endif
+     default:
+         /* HALT is handled by the caller; any other opcode failed decode. */
+         return BVM_PACKAGE_CODE;
+@@ -256,7 +323,7 @@ static enum bvm_package_admission verify_shapes(const struct bvm_verified_packag
+         return BVM_PACKAGE_STACK_CLAIM;
+     }
+ 
+-    const size_t count = map_instructions(entry, scratch);
++    const size_t count = map_instructions(view, entry, scratch);
+     /* These products and the summed offsets fit by the portable quota check. */
+     uint8_t *state = scratch + 2u * (size_t)entry->length;
+     uint8_t *types = state + 4u * count;
+@@ -277,16 +344,27 @@ static enum bvm_package_admission verify_shapes(const struct bvm_verified_packag
+     uint16_t longest = 0u;
+     const uint8_t *row = state;
+     for (size_t pc = 0, ordinal = 0; pc < entry->length; ++ordinal, row += 4) {
+-        /* Structural validation and forward order ensure an incoming row.
+-         * A path count excludes this instruction, so it is at most I - 1. */
++        /* Structural validation and forward order ensure an incoming row. */
+         size_t depth = bvm_read_u16(row);
++#ifndef BVM_ENABLE_ADD_EXPERIMENT
++        /* Unit-cost paths contain at most the number of instructions. */
+         const uint16_t path = (uint16_t)(bvm_read_u16(row + 2) + 1u);
++#endif
+         if (depth != 0u) {
+             memcpy(work.top, types + work.ceiling * ordinal, depth);
+         }
+         const uint8_t *insn = entry->code + pc;
+         const uint8_t op = insn[0];
+-        const size_t next = pc + bvm_instruction_width(op);
++#ifdef BVM_ENABLE_ADD_EXPERIMENT
++        const uint32_t cost = op == BVM_OP_INC_I32_SLOT ? BVM_INC_EXPERIMENT_FUEL :
++                              (op == BVM_OP_MUL_PUSH_I32 ? BVM_HYBRID_EXPERIMENT_FUEL : 1u);
++        const uint32_t total = (uint32_t)bvm_read_u16(row + 2u) + cost;
++        if (total > UINT16_MAX) {
++            return BVM_PACKAGE_FUEL_CLAIM;
++        }
++        const uint16_t path = (uint16_t)total;
++#endif
++        const size_t next = pc + verified_width(view, op);
+         if (op == BVM_OP_HALT) {
+             if (depth != resultc ||
+                 (depth != 0u && memcmp(work.top, entry->signature.types + argc, depth) != 0)) {
+diff --git a/core/bvm_package_internal.h b/core/bvm_package_internal.h
+index 0152f8f..7903194 100644
+--- a/core/bvm_package_internal.h
++++ b/core/bvm_package_internal.h
+@@ -39,6 +39,30 @@ struct bvm_entry_cursor {
+     const uint8_t *code;
+ };
+ 
++#ifdef BVM_ENABLE_ADD_EXPERIMENT
++/* Only read a complete header. Zero is the ordinary ISA. */
++static inline uint8_t bvm_scalar_experiment(const uint8_t *bytes)
++{
++    if (bytes[4] == BVM_ADD_EXPERIMENT_PACKAGE_VERSION &&
++        bytes[5] == BVM_ADD_EXPERIMENT_ISA_VERSION) {
++        return BVM_ADD_EXPERIMENT_ISA_VERSION;
++    }
++    if (bytes[4] == BVM_MUL_EXPERIMENT_PACKAGE_VERSION &&
++        bytes[5] == BVM_MUL_EXPERIMENT_ISA_VERSION) {
++        return BVM_MUL_EXPERIMENT_ISA_VERSION;
++    }
++    if (bytes[4] == BVM_INC_EXPERIMENT_PACKAGE_VERSION &&
++        bytes[5] == BVM_INC_EXPERIMENT_ISA_VERSION) {
++        return BVM_INC_EXPERIMENT_ISA_VERSION;
++    }
++    if (bytes[4] == BVM_HYBRID_EXPERIMENT_PACKAGE_VERSION &&
++        bytes[5] == BVM_HYBRID_EXPERIMENT_ISA_VERSION) {
++        return BVM_HYBRID_EXPERIMENT_ISA_VERSION;
++    }
++    return 0u;
++}
++#endif
++
+ /* Only use with a verified view. */
+ bool bvm_package_find_entry(const struct bvm_verified_package *view, uint32_t id,
+                             struct bvm_package_entry *out);
+diff --git a/frontends/lizp/README.md b/frontends/lizp/README.md
+index 9d7cc46..cb539d3 100644
+--- a/frontends/lizp/README.md
++++ b/frontends/lizp/README.md
+@@ -379,6 +379,25 @@ encoding; the C verifier remains independent.
+ 
+ ## Compile a verified package or embedded instance
+ 
++`--optimize-private-slots` is an experimental opt-in for verified v1
++output, including fixed-machine preloads. It removes compiler-private
++slots that no entry reads. A literal written only to an unread slot
++can be removed; if computing the value can have an effect or fault,
++evaluation stays in place and its unused result is dropped. Persistent
++slots and private slots read by another entry are retained. The
++compiler checks both the original and rewritten IR and recomputes
++resource claims. The default output is unchanged. The option is not
++enabled for raw, trusted embedded, or package v2 sleep builds.
++
++`--trim-discarded-reloads` is a separate experiment for v1 `--emit package`
++and `--emit instance` builds without `--trait`. It removes `LOAD x; DROP`
++immediately after `STORE x`, provided no label intervenes and both
++instructions name the same slot. Value-producing assignments, the store,
++and the expression that computes its value stay in place. The compiler
++validates the original IR and recomputes the rewritten package's resource
++claims. Verified and trusted embedded builds can use the flag; the
++default output is unchanged.
++
+ Put the interface, entry ABI, and native declarations in the trusted `.lizp`
+ source. Use keyword-based `defnative` to expose a C function:
+ 
+diff --git a/frontends/lizp/cli.py b/frontends/lizp/cli.py
+index b0621ed..147092f 100644
+--- a/frontends/lizp/cli.py
++++ b/frontends/lizp/cli.py
+@@ -112,6 +112,10 @@ def main(argv=None) -> int:
+                         help="generated C instance name (required for instance output)")
+     parser.add_argument("--trusted-embedded", action="store_true",
+                         help="emit build-checked linked data instead of embedding a target package")
++    parser.add_argument("--optimize-private-slots", action="store_true",
++                        help="experimental removal of unread compiler-private slots in verified v1 output")
++    parser.add_argument("--trim-discarded-reloads", action="store_true",
++                        help="experimentally omit unused assignment readbacks in package or instance output")
+     parser.add_argument("--grant", action="append", type=int, default=[])
+     parser.add_argument("--trait", type=Path, help="explicit VM trait for portable package or VM output")
+     parser.add_argument("--behavior", help="named portable behavior to compile")
+@@ -123,6 +127,12 @@ def main(argv=None) -> int:
+     try:
+         if args.vm_source and args.emit != "vm-access":
+             parser.error("--vm-source requires --emit vm-access")
++        if args.trim_discarded_reloads and (args.emit not in ("package", "instance") or args.trait):
++            parser.error("--trim-discarded-reloads requires package or instance output without --trait")
++        if args.optimize_private_slots and (
++                args.emit in ("raw", "vm-access") or args.trusted_embedded or
++                (args.emit == "vm" and args.behavior_source is None)):
++            parser.error("--optimize-private-slots requires verified behavior output")
+         if args.emit == "vm-access":
+             if (args.declarations is not None or args.tier is not None
+                     or args.trait is not None or args.behavior is not None
+@@ -144,7 +154,8 @@ def main(argv=None) -> int:
+                     or args.embedded_instance is not None or args.grant or args.trusted_embedded):
+                 parser.error("--trait does not accept VM, C declaration, instance, grant or trust options")
+             warnings = build_trait(args.source, args.out_dir, trait_path=args.trait,
+-                                   behavior_name=args.behavior, tier=args.tier or "builtins")
++                                   behavior_name=args.behavior, tier=args.tier or "builtins",
++                                   optimize_private_slots=args.optimize_private_slots)
+             for warning in warnings:
+                 print(f"warning: {warning}", file=sys.stderr)
+         elif args.emit == "vm":
+@@ -154,7 +165,8 @@ def main(argv=None) -> int:
+                 parser.error("--emit vm requires --declarations")
+             warnings = build_vm(args.source, args.out_dir, declarations=args.declarations,
+                                 tier=args.tier or "builtins",
+-                                trait_path=args.trait, behavior_source=args.behavior_source)
++                                trait_path=args.trait, behavior_source=args.behavior_source,
++                                optimize_private_slots=args.optimize_private_slots)
+             for warning in warnings:
+                 print(f"warning: {warning}", file=sys.stderr)
+         elif args.emit == "raw":
+@@ -170,7 +182,9 @@ def main(argv=None) -> int:
+                              else "--emit package requires --declarations")
+             warnings = build(args.source, args.declarations, args.out_dir,
+                              args.tier or "builtins", embedded_instance=args.embedded_instance,
+-                             grants=tuple(args.grant), trusted_embedded=args.trusted_embedded)
++                             grants=tuple(args.grant), trusted_embedded=args.trusted_embedded,
++                             optimize_private_slots=args.optimize_private_slots,
++                             trim_discarded_reloads=args.trim_discarded_reloads)
+             for warning in warnings:
+                 print(f"warning: {warning}", file=sys.stderr)
+     except (OSError, ValueError) as exc:
+diff --git a/frontends/lizp/ir.py b/frontends/lizp/ir.py
+index 735e032..ada9630 100644
+--- a/frontends/lizp/ir.py
++++ b/frontends/lizp/ir.py
+@@ -70,12 +70,16 @@ class Op(Enum):
+     JZ = auto()
+     NATIVE = auto()
+     HALT = auto()
++    ADD_I32 = auto()  # Private experiments; normal lowering does not emit these.
++    MUL_I32 = auto()
++    INC_I32_SLOT = auto()
++    MUL_PUSH_I32 = auto()
+ 
+ 
+ @dataclass(frozen=True)
+ class Instruction:
+     op: Op
+-    operand: Cell | Native | int | None
++    operand: Cell | Native | int | tuple[int, int] | None
+     span: Span
+     inlined_from: tuple[Span, ...] = ()
+ 
+diff --git a/frontends/lizp/native_build.py b/frontends/lizp/native_build.py
+index fc8f2f2..b27d753 100644
+--- a/frontends/lizp/native_build.py
++++ b/frontends/lizp/native_build.py
+@@ -790,9 +790,12 @@ def _declaration_include(value: str) -> str:
+ def build(source_path: str | Path, declarations: str,
+           output_dir: str | Path, tier: str = "builtins", *,
+           embedded_instance: str | None = None, grants: tuple[int, ...] = (),
+-          trusted_embedded: bool = False):
++          trusted_embedded: bool = False, optimize_private_slots: bool = False,
++          trim_discarded_reloads: bool = False):
+     if trusted_embedded and embedded_instance is None:
+         raise ManifestError("--trusted-embedded requires --embedded-instance")
++    if trusted_embedded and optimize_private_slots:
++        raise ManifestError("private-slot optimization is not enabled for trusted embedding")
+     declarations = _declaration_include(declarations)
+     try:
+         text = read_source(source_path)
+@@ -803,7 +806,8 @@ def build(source_path: str | Path, declarations: str,
+                                       infer_native_ids=trusted_embedded and not grants)
+     manifest, behavior, warnings = _source_signatures(
+         manifest, source, tier, source_name=source_name)
+-    compiled = emit_package(behavior)
++    compiled = emit_package(behavior, optimize_private_slots=optimize_private_slots,
++                            trim_discarded_reloads=trim_discarded_reloads)
+     fuel_by_id = {entry.id: entry.fuel for entry in compiled.report.entries}
+     entries = []
+     for entry in manifest.entries:
+diff --git a/frontends/lizp/package.py b/frontends/lizp/package.py
+index e73ac3e..6609d6c 100644
+--- a/frontends/lizp/package.py
++++ b/frontends/lizp/package.py
+@@ -2,11 +2,13 @@
+ 
+ from __future__ import annotations
+ 
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
+ from tools import bvm_asm, bvm_package
+ 
+ from .ir import Behavior, Cell, Effects, Entry, Instruction, Native, Op, Profile, Scalar, Slot
++from .private_slots import prune_unread_private_slots
+ from .reader import Diagnostic
++from .reloads import drop_discarded_reloads
+ 
+ 
+ @dataclass(frozen=True)
+@@ -78,7 +80,9 @@ def _native_descriptor(native: object, owner: str) -> bvm_package.NativeContract
+ 
+ 
+ def _entry_code(instructions: tuple[Instruction, ...], imports: dict[int, int],
+-                native_descriptors: dict[int, Native], slot_count: int) -> bytes:
++                native_descriptors: dict[int, Native], slot_count: int, *,
++                scalar_experiment: str | None = None) -> bytes:
++    opcodes = {**bvm_asm.BY_NAME, **{op.name: op for op in bvm_asm.experiment_ops(scalar_experiment)}}
+     labels: dict[int, int] = {}
+     offsets: list[int] = []
+     at = 0
+@@ -92,7 +96,10 @@ def _entry_code(instructions: tuple[Instruction, ...], imports: dict[int, int],
+             labels[label] = at
+             continue
+         offsets.append(at)
+-        at += bvm_asm.BY_NAME[ins.op.name].width
++        opcode = opcodes.get(ins.op.name)
++        if opcode is None:
++            raise ValueError(f"unsupported IR operation {ins.op!r}")
++        at += opcode.width
+         if at > 0xFFFF:
+             raise ValueError("entry code exceeds u16 byte length")
+     if not offsets:
+@@ -104,7 +111,7 @@ def _entry_code(instructions: tuple[Instruction, ...], imports: dict[int, int],
+         if op is Op.LABEL:
+             continue
+         pc = next(offset_iter)
+-        opcode = bvm_asm.BY_NAME.get(op.name)
++        opcode = opcodes.get(op.name)
+         if opcode is None:
+             raise ValueError(f"unsupported IR operation {op!r}")
+         result.append(opcode.code)
+@@ -116,11 +123,19 @@ def _entry_code(instructions: tuple[Instruction, ...], imports: dict[int, int],
+                 raise ValueError(f"{operand.type.value} literal is out of range")
+             result.append(int(typ))
+             result.extend(operand.bits.to_bytes(4, "little"))
+-        elif op in (Op.LOAD, Op.STORE):
++        elif op in (Op.LOAD, Op.STORE, Op.INC_I32_SLOT):
+             slot = _uint(operand, 16, f"{op.name} slot")
+             if slot >= slot_count:
+                 raise ValueError(f"{op.name} slot {slot} is out of range")
+             result.extend(slot.to_bytes(2, "little"))
++        elif op is Op.MUL_PUSH_I32:
++            if type(operand) is not tuple or len(operand) != 2:
++                raise ValueError("MUL_PUSH_I32 requires two slot indices")
++            for value in operand:
++                slot = _uint(value, 16, "MUL_PUSH_I32 slot")
++                if slot >= slot_count:
++                    raise ValueError("MUL_PUSH_I32 slot is out of range")
++                result.extend(slot.to_bytes(2, "little"))
+         elif op in (Op.JMP, Op.JZ):
+             label = _uint(operand, 32, f"{op.name} label")
+             if label not in labels:
+@@ -136,7 +151,7 @@ def _entry_code(instructions: tuple[Instruction, ...], imports: dict[int, int],
+             if operand.id not in imports or operand != native_descriptors[operand.id]:
+                 raise ValueError("NATIVE operand is not a declared import")
+             result.extend(imports[operand.id].to_bytes(2, "little"))
+-        elif op in (Op.DROP, Op.HALT):
++        elif op in (Op.DROP, Op.HALT, Op.ADD_I32, Op.MUL_I32):
+             if operand is not None:
+                 raise ValueError(f"{op.name} takes no operand")
+         else:
+@@ -145,12 +160,32 @@ def _entry_code(instructions: tuple[Instruction, ...], imports: dict[int, int],
+ 
+ 
+ def emit_package(behavior: Behavior, *, package_version: int = 1,
+-                 sleep: bvm_package.SleepContract | None = None) -> CompiledPackage:
++                 sleep: bvm_package.SleepContract | None = None,
++                 scalar_experiment: str | None = None,
++                 optimize_private_slots: bool = False,
++                 trim_discarded_reloads: bool = False) -> CompiledPackage:
+     """Emit deterministic bytes and resources; v1 remains the unchanged default."""
+     if type(behavior) is not Behavior:
+         raise TypeError("behavior must be an ir.Behavior")
+     if type(package_version) is not int or package_version not in (1, 2):
+         raise ValueError("unsupported package version")
++    if scalar_experiment is not None and (package_version != 1 or sleep is not None):
++        raise ValueError("the private scalar experiment cannot be combined with package v2 or sleep")
++    if trim_discarded_reloads and (package_version != 1 or sleep is not None):
++        raise ValueError("discarded reload optimization requires package v1")
++    if optimize_private_slots or trim_discarded_reloads:
++        if package_version != 1 or sleep is not None:
++            raise ValueError("private-slot optimization is not enabled for package v2 or sleep")
++        original = emit_package(behavior, scalar_experiment=scalar_experiment)
++        optimized = behavior
++        if trim_discarded_reloads:
++            optimized = replace(behavior, entries=tuple(
++                replace(entry, code=drop_discarded_reloads(entry.code)) for entry in behavior.entries))
++        if optimize_private_slots:
++            optimized = prune_unread_private_slots(optimized)
++        if optimized == behavior:
++            return original
++        return emit_package(optimized, scalar_experiment=scalar_experiment)
+     if package_version == 2:
+         bvm_package.validate_sleep_contract(sleep)
+         if len(behavior.entries) != 1:
+@@ -208,7 +243,8 @@ def emit_package(behavior: Behavior, *, package_version: int = 1,
+             raise ValueError("default entry must not have arguments")
+         signature = _signature(entry.args, entry.result, f"entry {entry.id}")
+         profile = bvm_package.Profile[entry.profile.name]
+-        code = _entry_code(entry.code, import_ordinals, native_descriptors, len(slots))
++        code = _entry_code(entry.code, import_ordinals, native_descriptors, len(slots),
++                           scalar_experiment=scalar_experiment)
+         contracts.append((entry, signature, profile))
+         codes.append(code)
+     fingerprint_entries = tuple(
+@@ -224,7 +260,7 @@ def emit_package(behavior: Behavior, *, package_version: int = 1,
+         try:
+             resources = bvm_package.analyze_code_resources(
+                 code, slot_types, tuple(native_contracts), entry.id, profile, signature,
+-                sleep=sleep if package_version == 2 else None)
++                sleep=sleep if package_version == 2 else None, scalar_experiment=scalar_experiment)
+         except bvm_package.AnalysisError as exc:
+             if package_version == 2 and exc.offset is not None:
+                 pc = 0
+@@ -262,7 +298,9 @@ def emit_package(behavior: Behavior, *, package_version: int = 1,
+         metadata.extend(native.id.to_bytes(4, "little"))
+         metadata.extend((int(contract.effects), len(sig.args), len(sig.results)))
+         metadata.extend(bytes((*sig.args, *sig.results)))
+-    header = (b"BVMP" + bytes((package_version, 0)) + len(entries).to_bytes(2, "little") +
++    version_pair = (bytes((package_version, 0)) if scalar_experiment is None
++                    else bvm_asm.EXPERIMENT_PAIRS[scalar_experiment])
++    header = (b"BVMP" + version_pair + len(entries).to_bytes(2, "little") +
+               len(slots).to_bytes(2, "little") + len(imports).to_bytes(2, "little") +
+               total_code.to_bytes(2, "little") + interface_id.to_bytes(4, "little") +
+               fingerprint)
+diff --git a/frontends/lizp/tests/test_native_build.py b/frontends/lizp/tests/test_native_build.py
+index b9ade2c..0e7e4bb 100644
+--- a/frontends/lizp/tests/test_native_build.py
++++ b/frontends/lizp/tests/test_native_build.py
+@@ -129,8 +129,8 @@ int main(void)
+         self.assertIn("hello_print must have exact adapter prototype", mismatch.stderr)
+ 
+     def test_trusted_embedding_rejects_invalid_emitted_code(self):
+-        def corrupt(behavior):
+-            compiled = emit_package(behavior)
++        def corrupt(behavior, **options):
++            compiled = emit_package(behavior, **options)
+             return replace(compiled, data=compiled.data[:-1] + b"\xff")
+ 
+         with patch("frontends.lizp.native_build.emit_package", side_effect=corrupt):
+diff --git a/frontends/lizp/tests/test_package.py b/frontends/lizp/tests/test_package.py
+index 7637143..7a2df4d 100644
+--- a/frontends/lizp/tests/test_package.py
++++ b/frontends/lizp/tests/test_package.py
+@@ -4,6 +4,7 @@ from dataclasses import replace
+ from frontends.lizp.ir import Cell, Effects, Instruction, Native, Op, Profile, Scalar
+ from frontends.lizp.lower import lower_sources
+ from frontends.lizp.package import emit_package
++from frontends.lizp.reloads import drop_discarded_reloads
+ from frontends.lizp.resolve import EntryBinding, FixtureExports, FixtureInterface
+ from tools.bvm_package import (
+     AnalysisError, Effect, EntryContract, NativeContract,
+@@ -20,6 +21,33 @@ def compile_one(source):
+ 
+ 
+ class PackageEmitterTests(unittest.TestCase):
++    def test_discards_only_unused_assignment_value(self):
++        behavior = compile_one("(behavior demo (defvar n 0) (setf n 2) (setf n 3))")
++        code = behavior.entries[0].code
++        self.assertEqual([ins.op for ins in code], [
++            Op.PUSH, Op.STORE, Op.LOAD, Op.DROP, Op.PUSH, Op.STORE, Op.LOAD, Op.HALT,
++        ])
++        self.assertEqual(drop_discarded_reloads(code), code[:2] + code[4:])
++        reference = emit_package(behavior)
++        candidate = emit_package(behavior, trim_discarded_reloads=True)
++        self.assertEqual(candidate.report.package_bytes, reference.report.package_bytes - 4)
++        self.assertEqual(candidate.report.entries[0].fuel, reference.report.entries[0].fuel - 2)
++        self.assertEqual(candidate.report.data_cells, reference.report.data_cells)
++
++    def test_discarded_reload_keeps_producer_and_control_flow(self):
++        span = compile_one("(behavior demo 1)").entries[0].code[0].span
++        producer = Instruction(Op.NATIVE, Native("test.read", 20, (), Scalar.U32,
++                                                 Effects.INLINE_SAFE), span)
++        store = Instruction(Op.STORE, 0, span)
++        load = Instruction(Op.LOAD, 0, span)
++        drop = Instruction(Op.DROP, None, span)
++        self.assertEqual(drop_discarded_reloads((producer, store, load, drop)),
++                         (producer, store))
++        for code in ((store, Instruction(Op.LABEL, 0, span), load, drop),
++                     (store, replace(load, operand=1), drop), (store, load)):
++            with self.subTest(code=code):
++                self.assertEqual(drop_discarded_reloads(code), code)
++
+     def test_deterministic_bytes_across_type_spellings_and_exact_analysis(self):
+         first = emit_package(compile_one("(behavior demo (defvar n 2 :type u32) n)"))
+         second = emit_package(compile_one("(behavior demo (defvar n 2 :type type.u32) n)"))
+diff --git a/frontends/lizp/trait_build.py b/frontends/lizp/trait_build.py
+index eaec26f..4531315 100644
+--- a/frontends/lizp/trait_build.py
++++ b/frontends/lizp/trait_build.py
+@@ -144,7 +144,8 @@ def read_trait(path):
+     return Trait(name, manifest, sleep)
+ 
+ 
+-def compile_trait_behavior(source, trait, *, behavior_name=None, tier="builtins"):
++def compile_trait_behavior(source, trait, *, behavior_name=None, tier="builtins",
++                           optimize_private_slots=False):
+     """Compile selected source once, shared by standalone and VM preload builds."""
+     text = read_source(source)
+     forms = read(text, str(source))
+@@ -238,12 +239,15 @@ def compile_trait_behavior(source, trait, *, behavior_name=None, tier="builtins"
+     if (len(lowered.entries) != 1 or lowered.entries[0].args != (Scalar.U32,)
+             or lowered.entries[0].result is not Scalar.U32):
+         raise ManifestError("behavior requires one u32-to-u32 body")
+-    return emit_package(lowered, package_version=version, sleep=trait.sleep), tuple(warnings)
++    return emit_package(lowered, package_version=version, sleep=trait.sleep,
++                        optimize_private_slots=optimize_private_slots), tuple(warnings)
+ 
+ 
+-def build_trait(source, output_dir, *, trait_path, behavior_name=None, tier="builtins"):
++def build_trait(source, output_dir, *, trait_path, behavior_name=None, tier="builtins",
++                optimize_private_slots=False):
+     compiled, warnings = compile_trait_behavior(
+-        source, read_trait(trait_path), behavior_name=behavior_name, tier=tier)
++        source, read_trait(trait_path), behavior_name=behavior_name, tier=tier,
++        optimize_private_slots=optimize_private_slots)
+     output = Path(output_dir)
+     output.mkdir(parents=True, exist_ok=True)
+     (output / "package.bvmp").write_bytes(compiled.data)
+diff --git a/frontends/lizp/vm_build.py b/frontends/lizp/vm_build.py
+index 3b63118..2647f8f 100644
+--- a/frontends/lizp/vm_build.py
++++ b/frontends/lizp/vm_build.py
+@@ -93,7 +93,8 @@ def _form(span, name, *items):
+     return ListNode((Symbol(name, span), *items), span)
+ 
+ 
+-def read_machine(path, tier="builtins", *, trait_path=None, behavior_source=None):
++def read_machine(path, tier="builtins", *, trait_path=None, behavior_source=None,
++                 optimize_private_slots=False):
+     text = read_source(path)
+     vm, name = machine_declaration(path, text=text)
+     fields, children = {}, []
+@@ -152,7 +153,8 @@ def read_machine(path, tier="builtins", *, trait_path=None, behavior_source=None
+         if behavior_source is None:
+             raise Diagnostic(":preload requires explicit --behavior-source", fields[":preload"].span)
+         preload, warnings = compile_trait_behavior(
+-            behavior_source, trait, behavior_name=selected, tier=tier)
++            behavior_source, trait, behavior_name=selected, tier=tier,
++            optimize_private_slots=optimize_private_slots)
+     elif behavior_source is not None:
+         raise Diagnostic("--behavior-source requires :preload NAME", vm.span)
+     if sealed and preload is None:
+@@ -202,9 +204,10 @@ def machine_resources(machine):
+ 
+ 
+ def build_vm(source, output_dir, *, declarations=None, tier="builtins",
+-             trait_path=None, behavior_source=None):
++             trait_path=None, behavior_source=None, optimize_private_slots=False):
+     machine = read_machine(source, tier, trait_path=trait_path,
+-                           behavior_source=behavior_source)
++                           behavior_source=behavior_source,
++                           optimize_private_slots=optimize_private_slots)
+     declarations = _declaration_include(declarations)
+     prefix = f"bvm_machine_{machine.name}"
+     users = ({machine.sleep.sleep_native_id: f"(void *)&{prefix}_msleep"}
+diff --git a/libraries/std/bvm_std.h b/libraries/std/bvm_std.h
+index 4e74c5c..fd2968a 100644
+--- a/libraries/std/bvm_std.h
++++ b/libraries/std/bvm_std.h
+@@ -3,10 +3,22 @@
+ 
+ #include "bvm.h"
+ 
++#ifdef BVM_STD_INLINE_FRAME
++#if defined(__GNUC__) || defined(__clang__)
++#define BVM_FRAME_INLINE static inline __attribute__((always_inline))
++#endif
++#include "bvm_native_frame_internal.h"
++#define BVM_STD_FRAME_POP bvm_frame_pop
++#define BVM_STD_FRAME_PUSH bvm_frame_push
++#else
++#define BVM_STD_FRAME_POP bvm_native_pop
++#define BVM_STD_FRAME_PUSH bvm_native_push
++#endif
++
+ static inline bool bvm_std_pop2(struct bvm_native_stack *frame, uint32_t *left,
+                                 uint32_t *right)
+ {
+-    return bvm_native_pop(frame, right) && bvm_native_pop(frame, left);
++    return BVM_STD_FRAME_POP(frame, right) && BVM_STD_FRAME_POP(frame, left);
+ }
+ 
+ static inline int bvm_std_push_i32(struct bvm_native_stack *frame, int64_t value)
+@@ -14,7 +26,7 @@ static inline int bvm_std_push_i32(struct bvm_native_stack *frame, int64_t value
+     if (value < INT32_MIN || value > INT32_MAX) {
+         return -1;
+     }
+-    return bvm_native_push(frame, (uint32_t)value) ? 1 : -1;
++    return BVM_STD_FRAME_PUSH(frame, (uint32_t)value) ? 1 : -1;
+ }
+ 
+ static inline int bvm_std_push_u32(struct bvm_native_stack *frame, uint64_t value)
+@@ -22,7 +34,7 @@ static inline int bvm_std_push_u32(struct bvm_native_stack *frame, uint64_t valu
+     if (value > UINT32_MAX) {
+         return -1;
+     }
+-    return bvm_native_push(frame, (uint32_t)value) ? 1 : -1;
++    return BVM_STD_FRAME_PUSH(frame, (uint32_t)value) ? 1 : -1;
+ }
+ 
+ /* Keep each frame entry statically bound to one operation. Widen before doing
+@@ -65,7 +77,7 @@ BVM_STD_ARITHMETIC(u32, div, uint64_t, (uint64_t), right == 0, /)
+             return -1;                                                        \
+         }                                                                     \
+         const ctype left = decode(left_bits), right = decode(right_bits);      \
+-        return bvm_native_push(frame, left op right ? 1u : 0u) ? 1 : -1;       \
++        return BVM_STD_FRAME_PUSH(frame, left op right ? 1u : 0u) ? 1 : -1;    \
+     }
+ 
+ #define BVM_STD_COMPARISONS(type, ctype, decode)             \
+@@ -81,5 +93,7 @@ BVM_STD_COMPARISONS(u32, uint32_t, (uint32_t))
+ 
+ #undef BVM_STD_COMPARISONS
+ #undef BVM_STD_COMPARISON
++#undef BVM_STD_FRAME_POP
++#undef BVM_STD_FRAME_PUSH
+ 
+ #endif
+diff --git a/samples/zephyr/behavior.cmake b/samples/zephyr/behavior.cmake
+index 20d82bc..df9b893 100644
+--- a/samples/zephyr/behavior.cmake
++++ b/samples/zephyr/behavior.cmake
+@@ -13,10 +13,18 @@ endfunction()
+ 
+ # Build one Lizp behavior with declaration-based trust or explicit verified grants.
+ function(bvm_sample_behavior name declarations)
++    bvm_sample_behavior_from_source("${CMAKE_CURRENT_SOURCE_DIR}" "${name}" "${declarations}" ${ARGN})
++endfunction()
++
++option(BVM_TRIM_DISCARDED_RELOADS "Experiment: omit unused assignment readbacks" OFF)
++
++function(bvm_sample_behavior_from_source source_dir name declarations)
+     get_filename_component(root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../.." ABSOLUTE)
++    set(BVM_ROOT "${root}")
++    include("${BVM_ROOT}/cmake/bvm_lizpc_depends.cmake")
+     find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter)
+     set(generated "${CMAKE_CURRENT_BINARY_DIR}/generated/${name}")
+-    set(source "${CMAKE_CURRENT_SOURCE_DIR}/${name}.lizp")
++    set(source "${source_dir}/${name}.lizp")
+     set(instance "bvm_behavior_${name}")
+     set(grants)
+     foreach(id IN LISTS ARGN)
+@@ -26,8 +34,9 @@ function(bvm_sample_behavior name declarations)
+     if(CONFIG_BVM_TRUSTED_EMBEDDED)
+         set(deployment --trusted-embedded)
+     endif()
+-    file(GLOB lizp_modules CONFIGURE_DEPENDS "${root}/frontends/lizp/*.py")
+-
++    if(BVM_TRIM_DISCARDED_RELOADS)
++        list(APPEND deployment --trim-discarded-reloads)
++    endif()
+     set(outputs "${generated}/bvm_manifest.c" "${generated}/bvm_manifest.h"
+         "${generated}/package.inc" "${generated}/${instance}.h")
+     add_custom_command(
+@@ -36,13 +45,11 @@ function(bvm_sample_behavior name declarations)
+         COMMAND "${Python3_EXECUTABLE}" -B "${root}/tools/lizpc" "${source}"
+                 --out-dir "${generated}" --declarations "${declarations}"
+                 --embedded-instance "${instance}" ${deployment} ${grants}
+-        DEPENDS "${source}" "${CMAKE_CURRENT_SOURCE_DIR}/${declarations}"
+-                "${root}/tools/lizpc" ${lizp_modules} "${root}/tools/bvm_asm.py"
+-                "${root}/tools/bvm_package.py" "${root}/spec/isa-v0.json"
++        DEPENDS "${source}" "${source_dir}/${declarations}" ${BVM_LIZPC_DEPENDS}
+         WORKING_DIRECTORY "${root}"
+         VERBATIM)
+     add_custom_target(bvm_sample_${name}_artifacts DEPENDS ${outputs})
+     add_dependencies(app bvm_sample_${name}_artifacts)
+     target_sources(app PRIVATE "${generated}/bvm_manifest.c")
+-    target_include_directories(app PRIVATE "${generated}")
++    target_include_directories(app PRIVATE "${generated}" "${source_dir}")
+ endfunction()
+diff --git a/tests/make_vm_fixtures.py b/tests/make_vm_fixtures.py
+index 7c873bd..dbe785b 100644
+--- a/tests/make_vm_fixtures.py
++++ b/tests/make_vm_fixtures.py
+@@ -51,6 +51,8 @@ fixtures = {
+     "read_only": package([read_entry], slots_b, []),
+     "other_native": package([update], slots_a, [other]),
+     "late_reject": package([(7, counter[:-1] + b"\xff", *update[2:])], slots_a, [other]),
++    # Keep the package and entry lengths intact but end on a truncated PUSH.
++    "truncated_operand": package([(7, counter[:-1] + b"\x01", *update[2:])], slots_a, [native]),
+     "bad_import": package([update], slots_a, [(12, 2, I32, U32)]),
+     "bad_effect": package([update], slots_a, [(12, 0, U32, U32)]),
+     # These signatures and bodies are valid independently, not corrupted hashes.
+diff --git a/tests/test_bvm.c b/tests/test_bvm.c
+index 766cbc8..2accceb 100644
+--- a/tests/test_bvm.c
++++ b/tests/test_bvm.c
+@@ -1,6 +1,7 @@
+ #include "bvm_internal.h"
+ 
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ 
+ #define CHECK(condition) do { \
+@@ -46,6 +47,8 @@ static bool program_size_boundaries(void)
+     CHECK(bvm_exec_raw(&vm) == BVM_ERR_ARGUMENT && vm.result_count == 0 && !vm.busy);
+     vm.code_size = sizeof(code) - 1;
+     CHECK(bvm_exec_raw(&vm) == BVM_OK && vm.result_count == 0 && !vm.busy);
++    --vm.code_size; /* The same target is now exactly one past the entry. */
++    CHECK(bvm_exec_raw(&vm) == BVM_ERR_BRANCH && vm.result_count == 0 && !vm.busy);
+     vm.code_size = sizeof(code);
+     CHECK(bvm_exec_raw(&vm) == BVM_ERR_ARGUMENT && vm.result_count == 0 && !vm.busy);
+     return true;
+@@ -115,6 +118,29 @@ static bool stack_trace(void)
+     return true;
+ }
+ 
++static bool truncated_operands(void)
++{
++    static const struct {
++        uint8_t opcode;
++        size_t width;
++    } cases[] = {{1, 6}, {2, 3}, {3, 3}, {5, 3}, {6, 3}, {7, 3}};
++
++    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
++        for (size_t cut = 1; cut < cases[i].width; ++cut) {
++            /* Make the backing allocation as short as the declared span so
++             * ASan can detect an operand read before the bounds check. */
++            uint8_t *code = calloc(cut, sizeof(*code));
++            CHECK(code != NULL);
++            code[0] = cases[i].opcode;
++            struct bvm vm = {.code = code, .code_size = cut};
++            const enum bvm_status status = bvm_exec_raw(&vm);
++            free(code);
++            CHECK(status == BVM_ERR_OPERAND && !vm.busy && vm.result_count == 0u);
++        }
++    }
++    return true;
++}
++
+ static bool runtime_faults(void)
+ {
+     const struct {
+@@ -435,7 +461,7 @@ static bool direct_stack_test(void)
+ int main(void)
+ {
+     return encodings() && program_size_boundaries() && branch_boundaries() &&
+-           stack_trace() && runtime_faults() && invalid_configuration() &&
++           stack_trace() && truncated_operands() && runtime_faults() && invalid_configuration() &&
+            native_trace_test() && native_stack_growth() && native_faults() &&
+            native_without_stack() && direct_stack_test() ? 0 : 1;
+ }
+diff --git a/tests/test_bvm_std.c b/tests/test_bvm_std.c
+index 37ce0e8..88a8717 100644
+--- a/tests/test_bvm_std.c
++++ b/tests/test_bvm_std.c
+@@ -38,6 +38,32 @@ static bool rejects_missing_std_binding(void)
+            loaded.status == BVM_ERR_ADMISSION && loaded.admission == BVM_PACKAGE_INTERFACE;
+ }
+ 
++static bool rejects_wrong_frame_shape(void)
++{
++    uint32_t cells[4];
++    struct bvm vm = {.stack = cells, .stack_capacity = 4u};
++    /* Invoke with one arg, three args, or no space for a result as
++     * described by the frame. A prefix outside the frame stays live. */
++    const uint16_t args[] = {1u, 3u, 2u};
++    const uint16_t results[] = {1u, 1u, 0u};
++    for (size_t i = 0; i < sizeof(args) / sizeof(args[0]); ++i) {
++        if (bvm_push_i32(&vm, 17) != BVM_OK) {
++            return false;
++        }
++        for (uint16_t j = 0; j < args[i]; ++j) {
++            if (bvm_push_i32(&vm, 1) != BVM_OK) {
++                return false;
++            }
++        }
++        int32_t prefix;
++        if (bvm_call_native(&vm, bvm_std_i32_add, args[i], results[i]) != BVM_ERR_NATIVE ||
++            vm.result_count != 1u || bvm_pop_i32(&vm, &prefix) != BVM_OK || prefix != 17) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ int main(void)
+ {
+     const struct test_case tests[] = {
+@@ -91,5 +117,9 @@ int main(void)
+         fputs("std package was not rejected for a missing native binding\n", stderr);
+         return EXIT_FAILURE;
+     }
++    if (!rejects_wrong_frame_shape()) {
++        fputs("std wrapper accepted a mismatched frame or disturbed its prefix\n", stderr);
++        return EXIT_FAILURE;
++    }
+     return EXIT_SUCCESS;
+ }
+diff --git a/tests/test_bvm_vm.c b/tests/test_bvm_vm.c
+index 8690428..8561639 100644
+--- a/tests/test_bvm_vm.c
++++ b/tests/test_bvm_vm.c
+@@ -193,6 +193,7 @@ static bool rejected_loads(void)
+         {{different, sizeof(different) - 1u}, BVM_PACKAGE_FORMAT},
+         {IMAGE(oversized), BVM_PACKAGE_CAPACITY},
+         {IMAGE(late_reject), BVM_PACKAGE_CODE},
++        {IMAGE(truncated_operand), BVM_PACKAGE_CODE},
+         {IMAGE(bad_branch), BVM_PACKAGE_CONTROL_FLOW},
+         {IMAGE(bad_import), BVM_PACKAGE_INTERFACE},
+         {IMAGE(bad_effect), BVM_PACKAGE_INTERFACE},
+diff --git a/tools/bvm_asm.py b/tools/bvm_asm.py
+index fe0c7a3..444bf59 100644
+--- a/tools/bvm_asm.py
++++ b/tools/bvm_asm.py
+@@ -1,4 +1,4 @@
+-"""Assemble and disassemble the BVM ISA v0 trusted-host fixture format."""
++"""Assemble and disassemble BVM trusted-host fixtures (ISA v0 by default)."""
+ 
+ import argparse
+ from dataclasses import dataclass
+@@ -16,7 +16,7 @@ class Opcode:
+ 
+     @property
+     def width(self) -> int:
+-        return {"none": 1, "literal": 6, "u16": 3, "target": 3}[self.operand]
++        return {"none": 1, "literal": 6, "u16": 3, "target": 3, "u16-pair": 5}[self.operand]
+ 
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+@@ -24,6 +24,42 @@ SPEC = json.loads((ROOT / "spec/isa-v0.json").read_text(encoding="utf-8"))
+ OPCODES = sorted((Opcode(*row) for row in SPEC["opcodes"]), key=lambda op: op.code)
+ BY_NAME = {op.name: op for op in OPCODES}
+ BY_CODE = {op.code: op for op in OPCODES}
++ADD_EXPERIMENT_SPEC = json.loads((ROOT / "spec/isa-add-experiment.json").read_text(encoding="utf-8"))
++ADD_EXPERIMENT_PAIR = bytes((ADD_EXPERIMENT_SPEC["package_version"],
++                             ADD_EXPERIMENT_SPEC["isa_version"]))
++ADD_EXPERIMENT_OP = Opcode(*ADD_EXPERIMENT_SPEC["opcode"])
++MUL_EXPERIMENT_SPEC = ADD_EXPERIMENT_SPEC["add_mul"]
++MUL_EXPERIMENT_PAIR = bytes((MUL_EXPERIMENT_SPEC["package_version"],
++                             MUL_EXPERIMENT_SPEC["isa_version"]))
++MUL_EXPERIMENT_OP = Opcode(*MUL_EXPERIMENT_SPEC["opcode"])
++INC_EXPERIMENT_SPEC = ADD_EXPERIMENT_SPEC["inc"]
++INC_EXPERIMENT_PAIR = bytes((INC_EXPERIMENT_SPEC["package_version"],
++                             INC_EXPERIMENT_SPEC["isa_version"]))
++INC_EXPERIMENT_OP = Opcode(*INC_EXPERIMENT_SPEC["opcode"])
++INC_EXPERIMENT_FUEL = INC_EXPERIMENT_SPEC["fuel"]
++HYBRID_EXPERIMENT_SPEC = ADD_EXPERIMENT_SPEC["hybrid"]
++HYBRID_EXPERIMENT_PAIR = bytes((HYBRID_EXPERIMENT_SPEC["package_version"],
++                                HYBRID_EXPERIMENT_SPEC["isa_version"]))
++HYBRID_EXPERIMENT_OP = Opcode(*HYBRID_EXPERIMENT_SPEC["opcode"])
++HYBRID_EXPERIMENT_FUEL = HYBRID_EXPERIMENT_SPEC["fuel"]
++EXPERIMENT_PAIRS = {"add": ADD_EXPERIMENT_PAIR, "add-mul": MUL_EXPERIMENT_PAIR,
++                    "add-mul-inc": INC_EXPERIMENT_PAIR, "hybrid": HYBRID_EXPERIMENT_PAIR}
++
++
++def experiment_ops(profile: str | None) -> tuple[Opcode, ...]:
++    if profile is None:
++        return ()
++    if profile == "add":
++        return (ADD_EXPERIMENT_OP,)
++    if profile == "add-mul":
++        return (ADD_EXPERIMENT_OP, MUL_EXPERIMENT_OP)
++    if profile == "add-mul-inc":
++        return (ADD_EXPERIMENT_OP, MUL_EXPERIMENT_OP, INC_EXPERIMENT_OP)
++    if profile == "hybrid":
++        return (ADD_EXPERIMENT_OP, MUL_EXPERIMENT_OP, INC_EXPERIMENT_OP, HYBRID_EXPERIMENT_OP)
++    raise ValueError(f"unknown scalar experiment: {profile}")
++
++
+ TYPES = SPEC["literal_types"]
+ TYPE_NAMES = {tag: name for name, tag in TYPES.items()}
+ MAX_CODE = 0xffff
+@@ -63,7 +99,7 @@ def number(token: str, low: int, high: int) -> int:
+ 
+ def encode(inst: Instruction, labels: dict[str, int]) -> bytes:
+     op, args = inst.op, inst.args
+-    count = {"none": 0, "literal": 2, "u16": 1, "target": 1}[op.operand]
++    count = {"none": 0, "literal": 2, "u16": 1, "target": 1, "u16-pair": 2}[op.operand]
+     if len(args) != count:
+         raise FormatError(f"{op.name} expects {count} operand(s)")
+     result = bytes([op.code])
+@@ -79,6 +115,8 @@ def encode(inst: Instruction, labels: dict[str, int]) -> bytes:
+         return result + bytes([TYPES[kind]]) + value.to_bytes(4, "little", signed=kind == "i32")
+     if op.operand == "u16":
+         return result + number(args[0], 0, 0xffff).to_bytes(2, "little")
++    if op.operand == "u16-pair":
++        return result + b"".join(number(arg, 0, 0xffff).to_bytes(2, "little") for arg in args)
+     if op.operand == "target":
+         label = args[0]
+         if label not in labels:
+@@ -90,7 +128,8 @@ def encode(inst: Instruction, labels: dict[str, int]) -> bytes:
+     return result
+ 
+ 
+-def assemble(source: str) -> bytes:
++def assemble(source: str, *, scalar_experiment: str | None = None) -> bytes:
++    opcodes = {**BY_NAME, **{op.name: op for op in experiment_ops(scalar_experiment)}}
+     labels: dict[str, int] = {}
+     instructions: list[Instruction] = []
+     offset = 0
+@@ -105,9 +144,9 @@ def assemble(source: str) -> bytes:
+                 raise FormatError(f"line {lineno}: invalid or duplicate label {name!r}")
+             labels[name] = offset
+             continue
+-        if name not in BY_NAME:
++        op = opcodes.get(name)
++        if op is None:
+             raise FormatError(f"line {lineno}: unknown instruction {name!r}")
+-        op = BY_NAME[name]
+         instructions.append(Instruction(offset, lineno, op, args))
+         offset += op.width
+         if offset > MAX_CODE:
+@@ -126,14 +165,15 @@ def assemble(source: str) -> bytes:
+     return bytes(result)
+ 
+ 
+-def disassemble(code: bytes) -> str:
++def disassemble(code: bytes, *, scalar_experiment: str | None = None) -> str:
++    opcodes = {**BY_CODE, **{op.code: op for op in experiment_ops(scalar_experiment)}}
+     if not 1 <= len(code) <= MAX_CODE:
+         raise FormatError(f"code size must be in 1..{MAX_CODE} bytes")
+     decoded: dict[int, tuple[Opcode, str | int]] = {}
+     targets: set[int] = set()
+     at = 0
+     while at < len(code):
+-        op = BY_CODE.get(code[at])
++        op = opcodes.get(code[at])
+         if op is None:
+             raise FormatError(f"byte {at}: unknown opcode {code[at]}")
+         end = at + op.width
+@@ -148,6 +188,10 @@ def disassemble(code: bytes) -> str:
+             if kind == "bool" and value > 1:
+                 raise FormatError(f"byte {at}: noncanonical bool")
+             arg = f" {kind} {value}"
++        elif op.operand == "u16-pair":
++            left = int.from_bytes(code[at + 1:at + 3], "little")
++            right = int.from_bytes(code[at + 3:end], "little")
++            arg = f" {left} {right}"
+         elif op.operand in ("u16", "target"):
+             value = int.from_bytes(code[at + 1:end], "little")
+             if op.operand == "target":
+@@ -186,6 +230,42 @@ def c_header() -> str:
+     )
+ 
+ 
++def add_experiment_c_header() -> str:
++    package, isa = ADD_EXPERIMENT_PAIR
++    op = ADD_EXPERIMENT_OP
++    mul_package, mul_isa = MUL_EXPERIMENT_PAIR
++    mul = MUL_EXPERIMENT_OP
++    inc_package, inc_isa = INC_EXPERIMENT_PAIR
++    inc = INC_EXPERIMENT_OP
++    hybrid_package, hybrid_isa = HYBRID_EXPERIMENT_PAIR
++    hybrid = HYBRID_EXPERIMENT_OP
++    if (len({*BY_CODE, op.code, mul.code, inc.code, hybrid.code}) != len(BY_CODE) + 4
++            or len({*BY_NAME, op.name, mul.name, inc.name, hybrid.name}) != len(BY_NAME) + 4
++            or op.operand != "none" or mul.operand != "none"
++            or inc.operand != "u16" or INC_EXPERIMENT_FUEL != 4
++            or hybrid.operand != "u16-pair" or HYBRID_EXPERIMENT_FUEL != 3):
++        raise FormatError("invalid private scalar opcodes")
++    return (
++        "/* Generated from spec/isa-add-experiment.json by tools/bvm_asm.py. */\n"
++        "#ifndef BVM_ISA_ADD_EXPERIMENT_H\n#define BVM_ISA_ADD_EXPERIMENT_H\n\n"
++        f"enum {{\n    BVM_ADD_EXPERIMENT_PACKAGE_VERSION = {package},\n"
++        f"    BVM_ADD_EXPERIMENT_ISA_VERSION = {isa},\n    BVM_OP_{op.name} = {op.code},\n"
++        f"    BVM_ADD_EXPERIMENT_WIDTH = {op.width},\n"
++        f"    BVM_MUL_EXPERIMENT_PACKAGE_VERSION = {mul_package},\n"
++        f"    BVM_MUL_EXPERIMENT_ISA_VERSION = {mul_isa},\n    BVM_OP_{mul.name} = {mul.code},\n"
++        f"    BVM_MUL_EXPERIMENT_WIDTH = {mul.width},\n"
++        f"    BVM_INC_EXPERIMENT_PACKAGE_VERSION = {inc_package},\n"
++        f"    BVM_INC_EXPERIMENT_ISA_VERSION = {inc_isa},\n    BVM_OP_{inc.name} = {inc.code},\n"
++        f"    BVM_INC_EXPERIMENT_WIDTH = {inc.width},\n"
++        f"    BVM_INC_EXPERIMENT_FUEL = {INC_EXPERIMENT_FUEL},\n"
++        f"    BVM_HYBRID_EXPERIMENT_PACKAGE_VERSION = {hybrid_package},\n"
++        f"    BVM_HYBRID_EXPERIMENT_ISA_VERSION = {hybrid_isa},\n"
++        f"    BVM_OP_{hybrid.name} = {hybrid.code},\n"
++        f"    BVM_HYBRID_EXPERIMENT_WIDTH = {hybrid.width},\n"
++        f"    BVM_HYBRID_EXPERIMENT_FUEL = {HYBRID_EXPERIMENT_FUEL}\n}};\n\n#endif\n"
++    )
++
++
+ def main() -> int:
+     parser = argparse.ArgumentParser(description=__doc__)
+     commands = parser.add_subparsers(dest="command", required=True)
+diff --git a/tools/bvm_package.py b/tools/bvm_package.py
+index 45b83e7..304b178 100644
+--- a/tools/bvm_package.py
++++ b/tools/bvm_package.py
+@@ -12,6 +12,19 @@ from enum import IntEnum
+ import hashlib
+ from typing import Mapping
+ 
++if __package__:
++    from .bvm_asm import (
++        ADD_EXPERIMENT_OP, MUL_EXPERIMENT_OP, INC_EXPERIMENT_OP, INC_EXPERIMENT_FUEL,
++        HYBRID_EXPERIMENT_OP, HYBRID_EXPERIMENT_FUEL,
++        EXPERIMENT_PAIRS, experiment_ops,
++    )
++else:
++    from bvm_asm import (
++        ADD_EXPERIMENT_OP, MUL_EXPERIMENT_OP, INC_EXPERIMENT_OP, INC_EXPERIMENT_FUEL,
++        HYBRID_EXPERIMENT_OP, HYBRID_EXPERIMENT_FUEL,
++        EXPERIMENT_PAIRS, experiment_ops,
++    )
++
+ 
+ class Type(IntEnum):
+     BOOL = 0
+@@ -179,6 +192,7 @@ class _Instruction:
+     end: int
+     arg: int = 0
+     typ: Type | None = None
++    right: int = 0
+ 
+ 
+ def _fail(outcome: Outcome, detail: str, entry: int | None = None,
+@@ -378,17 +392,20 @@ def _sleep_profile(imports, entry_id, profile, signature, decoded, sleep):
+ def analyze_code_resources(code: bytes, slots: tuple[Type, ...],
+                            imports: tuple[NativeContract, ...], entry_id: int,
+                            profile: Profile, signature: Signature, *,
+-                           sleep: SleepContract | None = None) -> CodeResources:
++                           sleep: SleepContract | None = None,
++                           scalar_experiment: str | None = None) -> CodeResources:
+     """Analyze one trusted-host code slice using the package verifier's rules."""
+     if type(code) is not bytes or not 1 <= len(code) <= 0xFFFF:
+         raise ValueError("code slice length must be in 1..65535 bytes")
++    if scalar_experiment is not None and sleep is not None:
++        raise ValueError("the private scalar experiment cannot be combined with sleep")
+     if sleep is not None:
+         validate_sleep_contract(sleep)
+     elif any(native.effects == Effect.MAY_BLOCK for native in imports):
+         # Preserve the legacy trusted-host emitter's v1 diagnostic precedence.
+         raise AnalysisError(Outcome.PROFILE, "MAY_BLOCK import is disallowed", entry_id)
+     internal_imports = tuple(_Native(n.id, n.effects, n.signature) for n in imports)
+-    decoded = _decode(code, slots, internal_imports, entry_id)
++    decoded = _decode(code, slots, internal_imports, entry_id, scalar_experiment=scalar_experiment)
+     edges = _edges(decoded, entry_id)
+     _reachable(decoded, edges, entry_id)
+     count = _sleep_profile(internal_imports, entry_id, profile, signature, decoded, sleep)
+@@ -406,16 +423,19 @@ def analyze_code_resources(code: bytes, slots: tuple[Type, ...],
+ 
+ 
+ def _decode(code: bytes, slots: tuple[Type, ...], imports: tuple[_Native, ...],
+-            entry_id: int) -> dict[int, _Instruction]:
++            entry_id: int, *, scalar_experiment: str | None = None) -> dict[int, _Instruction]:
+     ins: dict[int, _Instruction] = {}
++    widths = {0: 1, 1: 6, 2: 3, 3: 3, 4: 1, 5: 3, 6: 3, 7: 3}
++    widths.update((op.code, op.width) for op in experiment_ops(scalar_experiment))
+     pc = 0
+     while pc < len(code):
+         op = code[pc]
+-        width = {0: 1, 1: 6, 2: 3, 3: 3, 4: 1, 5: 3, 6: 3, 7: 3}.get(op)
++        width = widths.get(op)
+         if width is None or pc + width > len(code):
+             _fail(Outcome.CODE, "unknown or truncated instruction", entry_id, pc)
+         end = pc + width
+         arg = 0
++        right = 0
+         typ = None
+         if op == 1:
+             try:
+@@ -425,13 +445,17 @@ def _decode(code: bytes, slots: tuple[Type, ...], imports: tuple[_Native, ...],
+             bits = _u32(code, pc + 2)
+             if typ == Type.BOOL and bits > 1:
+                 _fail(Outcome.CODE, "noncanonical bool literal", entry_id, pc)
+-        elif op in (2, 3, 5, 6, 7):
++        elif op in (2, 3, 5, 6, 7, INC_EXPERIMENT_OP.code):
+             arg = _u16(code, pc + 1)
+-            if op in (2, 3) and arg >= len(slots):
++            if op in (2, 3, INC_EXPERIMENT_OP.code) and arg >= len(slots):
+                 _fail(Outcome.CODE, "slot ordinal out of range", entry_id, pc)
+             if op == 7 and arg >= len(imports):
+                 _fail(Outcome.CODE, "import ordinal out of range", entry_id, pc)
+-        ins[pc] = _Instruction(pc, op, end, arg, typ)
++        elif op == HYBRID_EXPERIMENT_OP.code:
++            arg, right = _u16(code, pc + 1), _u16(code, pc + 3)
++            if arg >= len(slots) or right >= len(slots):
++                _fail(Outcome.CODE, "MUL_PUSH_I32 slot out of range", entry_id, pc)
++        ins[pc] = _Instruction(pc, op, end, arg, typ, right)
+         pc = end
+     return ins
+ 
+@@ -514,6 +538,17 @@ def _flow(entry: _Entry, ins: dict[int, _Instruction],
+             if sig.args:
+                 del stack[-len(sig.args):]
+             stack.extend(sig.results)
++        elif item.op in (ADD_EXPERIMENT_OP.code, MUL_EXPERIMENT_OP.code):
++            if stack[-2:] != [Type.I32, Type.I32]:
++                _fail(Outcome.STACK_SHAPE, "scalar opcode requires two signed cells", entry.id, pc)
++            stack.pop()
++        elif item.op == INC_EXPERIMENT_OP.code:
++            if slots[item.arg] != Type.I32:
++                _fail(Outcome.STACK_SHAPE, "INC_I32_SLOT requires a signed slot", entry.id, pc)
++        elif item.op == HYBRID_EXPERIMENT_OP.code:
++            if slots[item.arg] != Type.I32 or slots[item.right] != Type.I32:
++                _fail(Outcome.STACK_SHAPE, "MUL_PUSH_I32 requires two signed slots", entry.id, pc)
++            stack.append(Type.I32)
+         elif item.op == 0 and tuple(stack) != entry.signature.results:
+             _fail(Outcome.STACK_SHAPE, "HALT result shape mismatch", entry.id, pc)
+         peak = max(peak, len(stack))
+@@ -529,17 +564,24 @@ def _flow(entry: _Entry, ins: dict[int, _Instruction],
+                       entry.id, successor)
+     for pc in reversed(sorted(ins)):
+         item = ins[pc]
+-        longest[pc] = 1 + max((longest[n] for n in edges[pc]), default=0)
++        if item.op == INC_EXPERIMENT_OP.code:
++            cost = INC_EXPERIMENT_FUEL
++        elif item.op == HYBRID_EXPERIMENT_OP.code:
++            cost = HYBRID_EXPERIMENT_FUEL
++        else:
++            cost = 1
++        longest[pc] = cost + max((longest[n] for n in edges[pc]), default=0)
+     return peak, longest[0]
+ 
+ 
+-def analyze(package: bytes, provisioning: Provisioning) -> Analysis:
++def analyze(package: bytes, provisioning: Provisioning, *,
++            allow_scalar_experiment: bool = False) -> Analysis:
+     """Analyze package bytes against an explicitly supplied trusted fixture.
+ 
+     Raise :class:`AnalysisError` with the first frozen-spec outcome on
+     rejection. This does not execute code or establish target suitability.
+     """
+-    return _analyze(package, provisioning)
++    return _analyze(package, provisioning, allow_scalar_experiment=allow_scalar_experiment)
+ 
+ 
+ def analyze_fixed(package: bytes, provisioning: Provisioning, *,
+@@ -559,15 +601,19 @@ def analyze_fixed(package: bytes, provisioning: Provisioning, *,
+     return _analyze(package, provisioning, fixed=True, sleep=sleep)
+ 
+ 
+-def _analyze(package, provisioning, *, fixed=False, sleep=None):
++def _analyze(package, provisioning, *, fixed=False, sleep=None, allow_scalar_experiment=False):
+     expected_entries = _validate_provisioning(provisioning)
+     if len(package) > provisioning.package_bytes:
+         _fail(Outcome.PACKAGE_CAPACITY, "package exceeds provisioned byte limit")
+     if len(package) < 50 or package[:4] != b"BVMP":
+         _fail(Outcome.FORMAT, "short header or wrong magic")
+-    version = package[4]
+-    if (version not in ((1, 2) if fixed and sleep is not None else (1,)) or
+-            package[5] != 0):
++    scalar_experiment = None
++    if allow_scalar_experiment and not fixed:
++        scalar_experiment = next((name for name, pair in EXPERIMENT_PAIRS.items()
++                                  if package[4:6] == pair), None)
++    version = 1 if scalar_experiment is not None else package[4]
++    if scalar_experiment is None and (version not in ((1, 2) if fixed and sleep is not None else (1,))
++                                      or package[5] != 0):
+         _fail(Outcome.VERSION, "unsupported package or ISA version")
+     entry_count, slot_count, import_count, code_bytes = (
+         _u16(package, 6), _u16(package, 8), _u16(package, 10), _u16(package, 12))
+@@ -663,7 +709,8 @@ def _analyze(package, provisioning, *, fixed=False, sleep=None):
+     offset = code_start
+     for entry in entries:
+         code = package[offset:offset + entry.length]
+-        decoded = _decode(code, tuple(slot_types), tuple(imports), entry.id)
++        decoded = _decode(code, tuple(slot_types), tuple(imports), entry.id,
++                          scalar_experiment=scalar_experiment)
+         # Quota is checked before structural analysis and using arbitrary precision.
+         quota = 2 * entry.length + len(decoded) * (4 + entry.stack_claim) + entry.stack_claim
+         slices.append((entry, offset, code, decoded, {}, quota))
+diff --git a/frontends/lizp/reloads.py b/frontends/lizp/reloads.py
+new file mode 100644
+index 0000000..f152662
+--- /dev/null
++++ b/frontends/lizp/reloads.py
+@@ -0,0 +1,23 @@
++"""Remove discarded readbacks from validated scalar IR."""
++
++from .ir import Instruction, Op
++
++
++def drop_discarded_reloads(code: tuple[Instruction, ...]) -> tuple[Instruction, ...]:
++    """Preserve STORE and its producer; drop only a same-slot LOAD and DROP.
++
++    An intervening LABEL prevents the match, so no branch can enter a removed
++    instruction. The net stack effect and the store's span are unchanged.
++    """
++    out = []
++    i = 0
++    while i < len(code):
++        store = code[i]
++        out.append(store)
++        if store.op is Op.STORE and i + 2 < len(code):
++            load, drop = code[i + 1:i + 3]
++            if load.op is Op.LOAD and load.operand == store.operand and drop.op is Op.DROP:
++                i += 3
++                continue
++        i += 1
++    return tuple(out)
+diff --git a/tests/test_bvm_trusted_branch.c b/tests/test_bvm_trusted_branch.c
+new file mode 100644
+index 0000000..c9d3aa4
+--- /dev/null
++++ b/tests/test_bvm_trusted_branch.c
+@@ -0,0 +1,22 @@
++#include "bvm_internal.h"
++
++#include <stdio.h>
++
++int main(void)
++{
++    /* Both targets contain a HALT byte; only offset 9 starts an instruction. */
++    uint8_t code[] = {
++        BVM_OP_JMP, 5, 0, BVM_OP_PUSH, BVM_LITERAL_U32, 0, 0, 0, 0, BVM_OP_HALT,
++    };
++    struct bvm raw = {.code = code, .code_size = sizeof(code)};
++    if (bvm_exec_raw(&raw) != BVM_ERR_BRANCH || raw.busy || raw.result_count != 0u) {
++        fputs("trusted-core raw executor accepted a branch into an operand\n", stderr);
++        return 1;
++    }
++    code[1] = 9;
++    if (bvm_exec_raw(&raw) != BVM_OK || raw.busy || raw.result_count != 0u) {
++        fputs("trusted-core raw executor rejected a valid forward branch\n", stderr);
++        return 1;
++    }
++    return 0;
++}

@@ -1,10 +1,9 @@
 # BVM ISA v0 — trusted host fixture contract
 
-This decision freezes the Phase 1 instruction encoding and host execution
-semantics. Raw code has no header, version field or metadata. Version 0 is
-selected by the tools and interpreter, not inferred from input. Do not load
-these bytes from external sources or deploy them to firmware until there is
-independent target verification and an appropriate trust policy.
+This is the instruction encoding used inside [package v1](package-v1.md).
+Raw code has no header, version field or metadata. Version 0 is selected
+by the tools and interpreter, not inferred from input. Raw execution is
+for trusted host fixtures only; use packages for verified execution.
 
 ## Encoding
 
@@ -55,8 +54,8 @@ provides appropriately sized typed buffers: stack and data are writable and
 disjoint from one another, the instance and read-only configuration. Code and
 native table remain immutable while executing. They may be shared across
 instances; writable execution buffers may not. The caller initializes data,
-which persists across calls and faults. There are no locals or input arguments
-in this phase. Each call starts from an empty stack. On success `result_count`
+which persists across calls and faults. Raw calls have no locals or input
+arguments. Each call starts from an empty stack. On success `result_count`
 cells in the stack hold results until the next call; on a fault it is zero
 and stack contents are unspecified. Stores and native side effects are not
 rolled back. Running past the code without `HALT` faults.
@@ -81,8 +80,8 @@ stack operations must consume/produce exactly the declared counts. A failed
 stack helper is sticky and cannot be ignored to make a call succeed. Frame
 references must not escape the callback. Wrappers are trusted C code, must
 respect lifetimes and must not directly modify VM state. Individual wrappers
-enforce their scalar semantics; typed native signatures and effects metadata
-are deferred.
+enforce their scalar semantics. Typed native signatures and effects metadata
+belong to the package, not the raw instruction stream.
 
 The host sample reserves three operand cells and one persistent cell (12 B
 and 4 B respectively on a host with 8-bit bytes), plus one instance, two

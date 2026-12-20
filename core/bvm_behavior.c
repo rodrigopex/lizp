@@ -36,6 +36,7 @@ enum bvm_status bvm_exec_inst_entry(struct bvm_behavior *instance, enum bvm_call
             .stack = config->stack, .stack_capacity = entry->stack_cells,
             .data = config->data, .data_capacity = config->data_cells,
             .native_count = config->native_count, .raw_natives = config->natives,
+            .code_validated = true,
         };
         size_t result_count = 0u;
         instance->private_busy = true;

@@ -1,1 +1,1 @@
-"""Lizp language server (track T1). Only ``server`` needs pygls; the rest is standard library."""
+"""Lizp language server. Only ``server`` needs pygls; the rest is standard library."""

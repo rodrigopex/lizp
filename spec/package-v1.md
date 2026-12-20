@@ -1,9 +1,10 @@
-# BVM package v1 over ISA v0 — frozen Phase 2A contract
+# BVM package v1 over ISA v0
 
-Phase 2A freezes this normative package and resource contract. It does not
-implement admission or authorize deployment updates. See the
-[Phase 2 roadmap](../PLAN.md#phase-2--independent-verifier-and-resource-contract)
-and [hand-authored wire and rejection vectors](package-v1-vectors.md).
+This is the package and resource contract for v1. See the
+[counter](package-v1-counter.hex) and [named-only](package-v1-named-only.hex)
+wire examples and the
+[application interfaces](../PROJECT.md#two-application-interfaces).
+Admission does not authenticate packages or authorize updates.
 
 Package v1 adds typed scalar entries, persistent slots and bound native imports
 around [ISA v0](isa-v0.md). An entry's code is one complete v0 instruction
@@ -11,8 +12,8 @@ stream, with branches absolute **within that stream**. `NATIVE` still indexes a
 table; the package declares how that table is bound. The package layer adds
 entry selection, typed arguments/results, verification, profiles and fuel.
 Nothing here changes any v0 opcode, operand, raw assembler input/output,
-`bvm_exec_raw(vm)`, or the Phase 1 trusted-host boundary. In particular, a raw
-stream is not a package, and the current VM is not a packaged executor.
+`bvm_exec_raw(vm)`, or its trusted-host boundary. A raw stream is not a
+package.
 
 Only `bool`, `i32` and `u32` scalars are supported. No borrowed structured inputs,
 references, separate locals, backward branches, inter-entry calls, blocking
@@ -111,7 +112,7 @@ Treat every package byte as an untrusted claim, including a byte embedded in
 firmware. The verifier compares interface declarations against trusted firmware
 descriptors; checks format, ranges, code, type flow, and effects independently;
 derives all resource requirements and checks the stack/fuel claims. It does
-not trust proofs or compiler analysis. It cannot establish that a C wrapper
+not rely on compiler analysis. It cannot establish that a C wrapper
 honors its semantics, effects, resource usage or lifetime rules: firmware
 and its native code are trusted to uphold them. Successful verification is
 neither authentication nor permission to admit an update.
@@ -397,27 +398,3 @@ these outcomes.
    differs from the actual peak; then `FUEL_CLAIM` if the claim differs from
    the longest path. Capacity or scratch checks may reject first if an
    invalid claim also exceeds a provisioning limit.
-
-## Review decisions and limits
-
-- Independent slices preserve v0 branch interpretation and bound analysis
-  per entry. The tradeoff is duplicated bytecode when entries share logic.
-- Exact public entry matching avoids an optional-entry policy; native imports
-  can vary within firmware grants. Compatibility matching does not prescribe
-  update/activation policy or state preservation.
-- A full SHA-256 fingerprint costs 32 header bytes and fixed hash state. It
-  gives tooling a standard, reproducible digest of the selected interface
-  without making digest equality the authority for binding or execution.
-- Exact stack and fuel claims make a resource report checkable rather than
-  authoritative. The scratch quota favors reproducible admission over
-  minimal RAM: `L=256, I=100, S=8` requires 1,720 bytes; `L=1024, I=400, S=32`
-  requires 16,480 bytes, excluding fixed verifier state. These are formula
-  examples, not measured workloads. Reserve and measure scratch for
-  representative packages against an actual board RAM
-  budget before claiming target support. Phase 2A does not require a board
-  budget to specify deterministic rejection or safe resource arithmetic.
-- Phase 2A approved exact entry matching, scalar-only nonblocking non-ISR
-  profiles and the portable scratch quota. Production registry assignments,
-  target provisioning and context certification remain application/firmware
-  decisions. Manifest source syntax, verifier/executor implementation, the
-  Lizp compiler and Zephyr integration are not part of this contract.

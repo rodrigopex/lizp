@@ -13,6 +13,8 @@ function(bvm_sample_runtime)
     target_include_directories(app PRIVATE "${root}/core" "${CMAKE_CURRENT_SOURCE_DIR}")
 endfunction()
 
+option(BVM_TRIM_DISCARDED_RELOADS "Omit unused assignment readbacks" OFF)
+
 # Build one Lizp behavior with declaration-based trust or explicit verified grants.
 function(bvm_sample_behavior name declarations)
     get_filename_component(root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../.." ABSOLUTE)
@@ -27,6 +29,9 @@ function(bvm_sample_behavior name declarations)
     set(deployment)
     if(CONFIG_BVM_TRUSTED_EMBEDDED)
         set(deployment --trusted-embedded)
+    endif()
+    if(BVM_TRIM_DISCARDED_RELOADS)
+        list(APPEND deployment --trim-discarded-reloads)
     endif()
     set(outputs "${generated}/bvm_manifest.c" "${generated}/bvm_manifest.h"
         "${generated}/package.inc" "${generated}/${instance}.h")

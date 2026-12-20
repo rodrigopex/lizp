@@ -839,10 +839,11 @@ def _declaration_include(value: str) -> str:
 def build(source_path: str | Path, declarations: str,
           output_dir: str | Path, tier: str = "builtins", *,
           embedded_instance: str | None = None, grants: tuple[int, ...] = (),
-          trusted_embedded: bool = False):
+          trusted_embedded: bool = False, trim_discarded_reloads: bool = False):
     outputs, warnings = analyze_build(
         source_path, declarations, tier, embedded_instance=embedded_instance,
-        grants=grants, trusted_embedded=trusted_embedded)
+        grants=grants, trusted_embedded=trusted_embedded,
+        trim_discarded_reloads=trim_discarded_reloads)
     write_outputs(output_dir, outputs)
     return warnings
 
@@ -850,7 +851,8 @@ def build(source_path: str | Path, declarations: str,
 def analyze_build(source_path: str | Path, declarations: str,
                   tier: str = "builtins", *,
                   embedded_instance: str | None = None, grants: tuple[int, ...] = (),
-                  trusted_embedded: bool = False) -> tuple[tuple[Output, ...], list]:
+                  trusted_embedded: bool = False,
+                  trim_discarded_reloads: bool = False) -> tuple[tuple[Output, ...], list]:
     """Run every check of build() and return its files without writing them."""
     if trusted_embedded and embedded_instance is None:
         raise ManifestError("--trusted-embedded requires --embedded-instance")
@@ -864,7 +866,7 @@ def analyze_build(source_path: str | Path, declarations: str,
                                       infer_native_ids=trusted_embedded and not grants)
     manifest, behavior, warnings = _source_signatures(
         manifest, source, tier, source_name=source_name)
-    compiled = emit_package(behavior)
+    compiled = emit_package(behavior, trim_discarded_reloads=trim_discarded_reloads)
     fuel_by_id = {entry.id: entry.fuel for entry in compiled.report.entries}
     entries = []
     for entry in manifest.entries:

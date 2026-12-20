@@ -3,7 +3,7 @@
 
 #include "bvm_package.h"
 
-/* Phase 7A host proof only. An image is a span, not an execution instance. */
+/* Borrowed package bytes, not an execution instance or update transport. */
 struct bvm_behavior_image {
     const uint8_t *bytes;
     size_t size;
@@ -11,7 +11,7 @@ struct bvm_behavior_image {
 
 struct bvm_vm_config {
     uint32_t interface_id;
-    /* Fixed at provisioning, including for an empty VM. Checkpoint 7A.1
+    /* Fixed at provisioning, including for an empty VM. The machine
      * supports exactly one u32 input and one u32 result. Types are immutable
      * caller-owned bytes, arguments then results, live until deinit. */
     struct bvm_signature signature;

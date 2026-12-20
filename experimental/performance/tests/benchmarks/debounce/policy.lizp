@@ -1,0 +1,14 @@
+(import std)
+
+;; The caller supplies a digital level (0 or 1) once per sample.
+(behavior stable-input :requires debounce :input level
+  (defvar stable 0 :type u32)
+  (defvar different 0 :type u32)
+  (if (= level stable)
+      (setf different 0)
+      (progn
+        (setf different (+ different 1))
+        (when (= different 3)
+          (setf stable level)
+          (setf different 0))))
+  stable)

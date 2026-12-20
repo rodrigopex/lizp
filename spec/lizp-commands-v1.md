@@ -1,10 +1,10 @@
 # `lizp_commands.json` v1 — Lizp build context
 
-**Track T1 tooling contract.** The CMake build records every `lizpc`
+The `bvm_lizpc()` CMake helper records each `lizpc`
 invocation so editor tooling can check a `.lizp` file with the same inputs
 and options as the real build, like `compile_commands.json` for C. It does
 not change `lizpc` output, the ISA or any package format, and nothing on the
-target reads it. See [PLAN track T1](../PLAN.md#independent-track-t1--lizp-language-server).
+target reads it. See [editor checks](../frontends/lizp/README.md#editor-checks-and-language-server).
 
 ## Location
 

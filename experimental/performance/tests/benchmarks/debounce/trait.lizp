@@ -1,0 +1,1 @@
+(vm-trait debounce :id 9201 :input u32 :result u32 :libraries (std))
