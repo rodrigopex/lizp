@@ -78,7 +78,7 @@ static void reset_sample(void)
     zassert_true(bind_sample());
 }
 
-ZTEST(bvm_phase4, test_scalar_setup_admission_and_lifetimes)
+ZTEST(bvm_setup, test_scalar_setup_admission_and_lifetimes)
 {
     reset_sample();
     struct bvm_package_authority auth = authority();
@@ -172,7 +172,7 @@ ZTEST(bvm_phase4, test_scalar_setup_admission_and_lifetimes)
     zassert_equal(sample_state.calls, 2u);
     zassert_equal(sample_state.trace[0], 11u);
     zassert_equal(sample_state.trace[1], 12u);
-    printk("BVM_PHASE4_ZTEST_SUCCESS\n");
+    printk("BVM_SETUP_ZTEST_SUCCESS\n");
 }
 
-ZTEST_SUITE(bvm_phase4, NULL, NULL, NULL, NULL, NULL);
+ZTEST_SUITE(bvm_setup, NULL, NULL, NULL, NULL, NULL);

@@ -1,0 +1,10 @@
+mainmenu "Environmental controller benchmark"
+
+source "Kconfig.zephyr"
+
+rsource "../trusted_embedded.Kconfig"
+
+config CONTROLLER_TIMING
+	bool "Measure complete controller passes on the nRF52833 DK"
+	depends on BOARD_NRF52833DK_NRF52833
+	select TIMING_FUNCTIONS

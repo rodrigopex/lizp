@@ -4,7 +4,8 @@
 #include "bvm_package.h"
 
 #ifdef BVM_TRUSTED_EMBEDDED
-/* Internal layout for generated, firmware-linked definitions only. */
+/* Internal layout for generated, firmware-linked definitions only. Each code
+ * slice is the exact immutable byte sequence checked by the embedding build. */
 struct bvm_linked_entry {
     uint32_t id;
     const uint8_t *code;

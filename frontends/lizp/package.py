@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from tools import bvm_asm, bvm_package
 
 from .ir import Behavior, Cell, Effects, Entry, Instruction, Native, Op, Profile, Scalar, Slot
 from .reader import Diagnostic
+from .reloads import drop_discarded_reloads
 
 
 @dataclass(frozen=True)
@@ -92,7 +93,10 @@ def _entry_code(instructions: tuple[Instruction, ...], imports: dict[int, int],
             labels[label] = at
             continue
         offsets.append(at)
-        at += bvm_asm.BY_NAME[ins.op.name].width
+        opcode = bvm_asm.BY_NAME.get(ins.op.name)
+        if opcode is None:
+            raise ValueError(f"unsupported IR operation {ins.op!r}")
+        at += opcode.width
         if at > 0xFFFF:
             raise ValueError("entry code exceeds u16 byte length")
     if not offsets:
@@ -145,12 +149,23 @@ def _entry_code(instructions: tuple[Instruction, ...], imports: dict[int, int],
 
 
 def emit_package(behavior: Behavior, *, package_version: int = 1,
-                 sleep: bvm_package.SleepContract | None = None) -> CompiledPackage:
+                 sleep: bvm_package.SleepContract | None = None,
+                 trim_discarded_reloads: bool = False) -> CompiledPackage:
     """Emit deterministic bytes and resources; v1 remains the unchanged default."""
     if type(behavior) is not Behavior:
         raise TypeError("behavior must be an ir.Behavior")
     if type(package_version) is not int or package_version not in (1, 2):
         raise ValueError("unsupported package version")
+    if trim_discarded_reloads:
+        if package_version != 1 or sleep is not None:
+            raise ValueError("discarded reload optimization requires package v1")
+        # Validate the original too: trimming must not hide invalid IR.
+        original = emit_package(behavior)
+        entries = tuple(replace(entry, code=drop_discarded_reloads(entry.code))
+                        for entry in behavior.entries)
+        if entries == behavior.entries:
+            return original
+        return emit_package(replace(behavior, entries=entries))
     if package_version == 2:
         bvm_package.validate_sleep_contract(sleep)
         if len(behavior.entries) != 1:

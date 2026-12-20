@@ -1,0 +1,95 @@
+cmake_minimum_required(VERSION 3.20.0)
+find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
+project(bvm_heavy_benchmark)
+
+option(HEAVY_BVM "Run the heavy workload in BVM" ON)
+option(HEAVY_ADD_EXPERIMENT "Build the private scalar experimental decoder" OFF)
+option(HEAVY_ADD_OPCODE "Use private ADD_I32 bytecode in the heavy fixture" OFF)
+option(HEAVY_MUL_OPCODE "Also use private MUL_I32 bytecode in the heavy fixture" OFF)
+option(HEAVY_INC_OPCODE "Fuse the fixture's checked slot increments" OFF)
+option(HEAVY_TRIM_RELOADS "Remove discarded assignment reloads in the fused fixture" OFF)
+option(HEAVY_PRUNE_PRIVATE_SLOTS "Apply the general private-slot experiment in the fused fixture" OFF)
+option(HEAVY_HYBRID_PROFILE "Use the private Phase 1C profile for the heavy benchmark" OFF)
+option(HEAVY_MUL_PUSH_OPCODE "Fuse typed slot-load multiplication in the Phase 1C fixture" OFF)
+option(HEAVY_SCALAR_BUILTINS "Use compiler overflow builtins in the experimental executor" OFF)
+option(HEAVY_INLINE_FRAME "Experiment: inline frame access in heavy scalar wrappers" OFF)
+if(CONFIG_BVM_TRUSTED_EMBEDDED AND (NOT HEAVY_BVM OR CONFIG_LUA))
+    message(FATAL_ERROR "Trusted embedding requires the BVM variant")
+endif()
+if((HEAVY_ADD_OPCODE AND NOT HEAVY_ADD_EXPERIMENT) OR
+   (HEAVY_MUL_OPCODE AND NOT HEAVY_ADD_OPCODE) OR
+   (HEAVY_INC_OPCODE AND NOT HEAVY_MUL_OPCODE) OR
+   (HEAVY_TRIM_RELOADS AND NOT HEAVY_INC_OPCODE) OR
+   (HEAVY_PRUNE_PRIVATE_SLOTS AND NOT HEAVY_TRIM_RELOADS) OR
+   (HEAVY_HYBRID_PROFILE AND NOT HEAVY_PRUNE_PRIVATE_SLOTS) OR
+   (HEAVY_MUL_PUSH_OPCODE AND NOT HEAVY_HYBRID_PROFILE) OR
+   (HEAVY_SCALAR_BUILTINS AND NOT HEAVY_ADD_EXPERIMENT) OR
+   (HEAVY_ADD_EXPERIMENT AND (NOT HEAVY_BVM OR CONFIG_LUA OR CONFIG_BVM_TRUSTED_EMBEDDED)))
+    message(FATAL_ERROR "The scalar experiment requires the independently verified BVM variant")
+endif()
+set(workload "${CMAKE_CURRENT_SOURCE_DIR}/../../host/heavy")
+target_include_directories(app PRIVATE "${workload}")
+target_sources(app PRIVATE "${workload}/heavy_workload.c")
+if(CONFIG_LUA)
+    if(HEAVY_BVM)
+        message(FATAL_ERROR "Set HEAVY_BVM=OFF for the Lua comparator")
+    endif()
+    luaz_add_bytecode_file(heavy.lua)
+    target_sources(app PRIVATE main.c policy_lua.c)
+elseif(HEAVY_BVM)
+    include(../behavior.cmake)
+    bvm_sample_runtime()
+    if(HEAVY_ADD_EXPERIMENT)
+        target_compile_definitions(app PRIVATE BVM_ENABLE_ADD_EXPERIMENT)
+    endif()
+    if(HEAVY_SCALAR_BUILTINS)
+        target_compile_definitions(app PRIVATE BVM_SCALAR_EXPERIMENT_BUILTINS)
+    endif()
+    if(HEAVY_ADD_OPCODE)
+        find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter)
+        set(BVM_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../..")
+        include("${BVM_ROOT}/cmake/bvm_lizpc_depends.cmake")
+        set(script "${BVM_ROOT}/tests/zephyr/add_probe/emit_heavy.py")
+        set(out "${CMAKE_CURRENT_BINARY_DIR}/generated/heavy")
+        set(profile add)
+        if(HEAVY_HYBRID_PROFILE)
+            set(profile hybrid)
+        elseif(HEAVY_INC_OPCODE)
+            set(profile add-mul-inc)
+        elseif(HEAVY_MUL_OPCODE)
+            set(profile add-mul)
+        endif()
+        set(fixture_options)
+        if(HEAVY_TRIM_RELOADS)
+            list(APPEND fixture_options --trim-reloads)
+        endif()
+        if(HEAVY_PRUNE_PRIVATE_SLOTS)
+            list(APPEND fixture_options --prune-private-slots)
+        endif()
+        if(HEAVY_MUL_PUSH_OPCODE)
+            list(APPEND fixture_options --fuse-slot-products)
+        endif()
+        add_custom_command(
+            OUTPUT "${out}/bvm_manifest.c" "${out}/bvm_behavior_heavy.h"
+            BYPRODUCTS "${out}/bvm_manifest.h" "${out}/package.inc"
+                "${out}/package.bvmp" "${out}/resources.json"
+            COMMAND "${Python3_EXECUTABLE}" -B "${script}" "${workload}/heavy.lizp" "${out}"
+                "${profile}" ${fixture_options}
+            DEPENDS "${script}" "${workload}/heavy.lizp" "${workload}/heavy_native.h"
+                ${BVM_LIZPC_DEPENDS}
+            VERBATIM)
+        add_custom_target(heavy_add_fixture DEPENDS "${out}/bvm_manifest.c" "${out}/bvm_behavior_heavy.h")
+        add_dependencies(app heavy_add_fixture)
+        target_sources(app PRIVATE "${out}/bvm_manifest.c")
+        target_include_directories(app PRIVATE "${out}")
+    else()
+        bvm_sample_behavior_from_source("${workload}" heavy heavy_native.h 1 2 3 4 5 6 7)
+    endif()
+    target_sources(app PRIVATE policy_bvm.c "${workload}/heavy_native.c")
+    if(HEAVY_INLINE_FRAME)
+        set_source_files_properties("${workload}/heavy_native.c" PROPERTIES
+            COMPILE_DEFINITIONS BVM_HEAVY_INLINE_FRAME)
+    endif()
+else()
+    target_sources(app PRIVATE main.c policy_c.c)
+endif()

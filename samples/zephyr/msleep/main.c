@@ -29,8 +29,8 @@ static bool caller(void)
 static bool qualify(const struct bvm_vm_config *config)
 {
     (void)config;
-    /* Intentionally fail closed: no pinned Zephyr workspace was available for
-     * #4D. Replace only after the README qualification checklist is reviewed.
+    /* Intentionally fail closed. Replace only after reviewing this target
+     * and application against the README qualification checklist.
      * A version string or Boolean build flag alone is NOT a qualification. */
     return false;
 }

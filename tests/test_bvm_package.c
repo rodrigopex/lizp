@@ -142,6 +142,7 @@ static bool counter_vectors(void)
         {88, 3, BVM_PACKAGE_FORMAT},
         {88, 4, BVM_PACKAGE_FORMAT},
         {18, 8, BVM_PACKAGE_INTERFACE},
+        {94, 8, BVM_PACKAGE_CODE}, /* First unassigned ISA v0 opcode. */
         {95, 1, BVM_PACKAGE_CODE},
         {104, 1, BVM_PACKAGE_CODE},
         {128, 1, BVM_PACKAGE_CODE}, /* Truncated PUSH. */
@@ -162,6 +163,13 @@ static bool counter_vectors(void)
         CHECK(prepare_counter(&c));
         c.wire[edits[i].offset] = edits[i].byte;
         CHECK(verify_counter(&c, &view, edits[i].expected));
+    }
+    /* Private package/ISA pairs must never fall back to v1 admission. */
+    for (uint8_t version = 128u; version <= 131u; ++version) {
+        CHECK(prepare_counter(&c));
+        c.wire[4] = version;
+        c.wire[5] = version;
+        CHECK(verify_counter(&c, &view, BVM_PACKAGE_VERSION));
     }
     CHECK(prepare_counter(&c));
     c.wire[c.size++] = 0u;

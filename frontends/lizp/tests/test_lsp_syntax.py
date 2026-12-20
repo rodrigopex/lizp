@@ -9,9 +9,23 @@ import unittest
 
 from frontends.lizp.lsp.context import Contexts, candidates, load
 from frontends.lizp.lsp.syntax import Lines, folding_ranges, outline, semantic_tokens, tree
+from frontends.lizp.tests import lizp_sources
 
 ROOT = Path(__file__).resolve().parents[3]
-CLIMATE = (ROOT / "samples/zephyr/controller/climate.lizp").read_text(encoding="utf-8")
+CLIMATE = """(interface 2)
+(entry-abi :default 0 () void thread)
+(entry-abi low-power 1 () void thread)
+(entry-abi normal-power 2 () void thread)
+(native device.temperature () i32 device_temperature :id 4 :effects inline-safe :binding adapter)
+(import device)
+(behavior climate
+  (defvar reduced-power nil :type bool)
+  (defvar fan nil :type bool)
+  (defvar restart-delay 0 :type u32)
+  (defentry-default () :returns void (device.temperature))
+  (defentry low-power () :returns void (setf reduced-power t))
+  (defentry normal-power () :returns void (setf reduced-power nil)))
+"""
 
 
 def kinds(text):
@@ -57,7 +71,7 @@ class SyntaxTest(unittest.TestCase):
     def test_folding_ranges(self):
         self.assertEqual(folding_ranges("(a\n (b c)\n (d\n  e))"), [(0, 3), (2, 3)])
 
-    def test_outline_of_controller_sample(self):
+    def test_outline_of_multi_entry_behavior(self):
         symbols = outline(CLIMATE)
         names = [(symbol.kind, symbol.name) for symbol in symbols]
         self.assertIn(("native", "device.temperature"), names)
@@ -76,9 +90,7 @@ class SyntaxTest(unittest.TestCase):
         self.assertEqual([child.name for child in trait.children], ["app.duration", "app.remaining"])
 
     def test_every_repository_source_is_handled(self):
-        for path in ROOT.rglob("*.lizp"):
-            if ".git" in path.parts:
-                continue
+        for path in lizp_sources():
             text = path.read_text(encoding="utf-8")
             semantic_tokens(text)
             folding_ranges(text)

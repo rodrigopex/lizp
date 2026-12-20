@@ -193,6 +193,7 @@ static bool rejected_loads(void)
         {{different, sizeof(different) - 1u}, BVM_PACKAGE_FORMAT},
         {IMAGE(oversized), BVM_PACKAGE_CAPACITY},
         {IMAGE(late_reject), BVM_PACKAGE_CODE},
+        {IMAGE(truncated_operand), BVM_PACKAGE_CODE},
         {IMAGE(bad_branch), BVM_PACKAGE_CONTROL_FLOW},
         {IMAGE(bad_import), BVM_PACKAGE_INTERFACE},
         {IMAGE(bad_effect), BVM_PACKAGE_INTERFACE},

@@ -51,6 +51,8 @@ fixtures = {
     "read_only": package([read_entry], slots_b, []),
     "other_native": package([update], slots_a, [other]),
     "late_reject": package([(7, counter[:-1] + b"\xff", *update[2:])], slots_a, [other]),
+    # Keep the package and entry lengths intact but end on a truncated PUSH.
+    "truncated_operand": package([(7, counter[:-1] + b"\x01", *update[2:])], slots_a, [native]),
     "bad_import": package([update], slots_a, [(12, 2, I32, U32)]),
     "bad_effect": package([update], slots_a, [(12, 0, U32, U32)]),
     # These signatures and bodies are valid independently, not corrupted hashes.

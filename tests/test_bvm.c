@@ -1,6 +1,7 @@
 #include "bvm_internal.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define CHECK(condition) do { \
@@ -46,6 +47,8 @@ static bool program_size_boundaries(void)
     CHECK(bvm_exec_raw(&vm) == BVM_ERR_ARGUMENT && vm.result_count == 0 && !vm.busy);
     vm.code_size = sizeof(code) - 1;
     CHECK(bvm_exec_raw(&vm) == BVM_OK && vm.result_count == 0 && !vm.busy);
+    --vm.code_size; /* The same target is now exactly one past the entry. */
+    CHECK(bvm_exec_raw(&vm) == BVM_ERR_BRANCH && vm.result_count == 0 && !vm.busy);
     vm.code_size = sizeof(code);
     CHECK(bvm_exec_raw(&vm) == BVM_ERR_ARGUMENT && vm.result_count == 0 && !vm.busy);
     return true;
@@ -111,6 +114,29 @@ static bool stack_trace(void)
             CHECK(stack[k] == steps[j].stack[k]);
         }
         CHECK(data == steps[j].data);
+    }
+    return true;
+}
+
+static bool truncated_operands(void)
+{
+    static const struct {
+        uint8_t opcode;
+        size_t width;
+    } cases[] = {{1, 6}, {2, 3}, {3, 3}, {5, 3}, {6, 3}, {7, 3}};
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        for (size_t cut = 1; cut < cases[i].width; ++cut) {
+            /* Make the backing allocation as short as the declared span so
+             * ASan can detect an operand read before the bounds check. */
+            uint8_t *code = calloc(cut, sizeof(*code));
+            CHECK(code != NULL);
+            code[0] = cases[i].opcode;
+            struct bvm vm = {.code = code, .code_size = cut};
+            const enum bvm_status status = bvm_exec_raw(&vm);
+            free(code);
+            CHECK(status == BVM_ERR_OPERAND && !vm.busy && vm.result_count == 0u);
+        }
     }
     return true;
 }
@@ -435,7 +461,7 @@ static bool direct_stack_test(void)
 int main(void)
 {
     return encodings() && program_size_boundaries() && branch_boundaries() &&
-           stack_trace() && runtime_faults() && invalid_configuration() &&
+           stack_trace() && truncated_operands() && runtime_faults() && invalid_configuration() &&
            native_trace_test() && native_stack_growth() && native_faults() &&
            native_without_stack() && direct_stack_test() ? 0 : 1;
 }

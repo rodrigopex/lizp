@@ -1,0 +1,22 @@
+{
+  "package_version": 128,
+  "isa_version": 128,
+  "opcode": ["ADD_I32", 8, "none"],
+  "add_mul": {
+    "package_version": 129,
+    "isa_version": 129,
+    "opcode": ["MUL_I32", 9, "none"]
+  },
+  "inc": {
+    "package_version": 130,
+    "isa_version": 130,
+    "opcode": ["INC_I32_SLOT", 10, "u16"],
+    "fuel": 4
+  },
+  "hybrid": {
+    "package_version": 131,
+    "isa_version": 131,
+    "opcode": ["MUL_PUSH_I32", 11, "u16-pair"],
+    "fuel": 3
+  }
+}

@@ -1,9 +1,7 @@
 # Lizp for Zed
 
 This Zed extension adds Lizp (`.lizp`) syntax highlighting and starts the
-in-tree Python language server, `tools/lizp-lsp`.
-[Track T1](../../PLAN.md#independent-track-t1--lizp-language-server) describes
-its scope.
+in-tree Python language server, [`tools/lizp-lsp`](../../tools/lizp-lsp).
 
 ## Set up
 

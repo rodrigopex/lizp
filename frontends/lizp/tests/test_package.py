@@ -4,6 +4,7 @@ from dataclasses import replace
 from frontends.lizp.ir import Cell, Effects, Instruction, Native, Op, Profile, Scalar
 from frontends.lizp.lower import lower_sources
 from frontends.lizp.package import emit_package
+from frontends.lizp.reloads import drop_discarded_reloads
 from frontends.lizp.resolve import EntryBinding, FixtureExports, FixtureInterface
 from tools.bvm_package import (
     AnalysisError, Effect, EntryContract, NativeContract,
@@ -20,6 +21,33 @@ def compile_one(source):
 
 
 class PackageEmitterTests(unittest.TestCase):
+    def test_discards_only_unused_assignment_value(self):
+        behavior = compile_one("(behavior demo (defvar n 0) (setf n 2) (setf n 3))")
+        code = behavior.entries[0].code
+        self.assertEqual([ins.op for ins in code], [
+            Op.PUSH, Op.STORE, Op.LOAD, Op.DROP, Op.PUSH, Op.STORE, Op.LOAD, Op.HALT,
+        ])
+        self.assertEqual(drop_discarded_reloads(code), code[:2] + code[4:])
+        reference = emit_package(behavior)
+        candidate = emit_package(behavior, trim_discarded_reloads=True)
+        self.assertEqual(candidate.report.package_bytes, reference.report.package_bytes - 4)
+        self.assertEqual(candidate.report.entries[0].fuel, reference.report.entries[0].fuel - 2)
+        self.assertEqual(candidate.report.data_cells, reference.report.data_cells)
+
+    def test_discarded_reload_keeps_producer_and_control_flow(self):
+        span = compile_one("(behavior demo 1)").entries[0].code[0].span
+        producer = Instruction(Op.NATIVE, Native("test.read", 20, (), Scalar.U32,
+                                                 Effects.INLINE_SAFE), span)
+        store = Instruction(Op.STORE, 0, span)
+        load = Instruction(Op.LOAD, 0, span)
+        drop = Instruction(Op.DROP, None, span)
+        self.assertEqual(drop_discarded_reloads((producer, store, load, drop)),
+                         (producer, store))
+        for code in ((store, Instruction(Op.LABEL, 0, span), load, drop),
+                     (store, replace(load, operand=1), drop), (store, load)):
+            with self.subTest(code=code):
+                self.assertEqual(drop_discarded_reloads(code), code)
+
     def test_deterministic_bytes_across_type_spellings_and_exact_analysis(self):
         first = emit_package(compile_one("(behavior demo (defvar n 2 :type u32) n)"))
         second = emit_package(compile_one("(behavior demo (defvar n 2 :type type.u32) n)"))

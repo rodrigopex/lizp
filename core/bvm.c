@@ -84,11 +84,12 @@ static enum bvm_status call_native(const struct bvm_execution *vm, size_t ordina
     return invoke_native(vm->stack, vm->stack_capacity, depth,
                          &vm->raw_natives[ordinal], NULL, BVM_ERR_NATIVE_FAULT);
 #else
-    const enum bvm_status fault = vm->packaged ? BVM_ERR_NATIVE_FAULT : BVM_ERR_NATIVE;
+    /* Non-trusted builds only mark admitted packages as validated. */
+    const enum bvm_status fault = vm->code_validated ? BVM_ERR_NATIVE_FAULT : BVM_ERR_NATIVE;
     if (ordinal >= vm->native_count) {
         return fault;
     }
-    if (!vm->packaged) {
+    if (!vm->code_validated) {
         return invoke_native(vm->stack, vm->stack_capacity, depth,
                              &vm->raw_natives[ordinal], NULL, fault);
     }
@@ -107,50 +108,63 @@ static enum bvm_status call_native(const struct bvm_execution *vm, size_t ordina
 #endif
 }
 
-static bool branch_boundary(const uint8_t *code, size_t next, size_t target)
+static bool branch_boundary(const uint8_t *next, const uint8_t *target)
 {
     /* Scan only skipped instructions, never bytes past the target. */
-    size_t offset = next;
-    while (offset < target) {
-        const size_t width = bvm_instruction_width(code[offset]);
-        if (width == 0u || width > target - offset) {
+    while (next < target) {
+        const size_t width = bvm_instruction_width(*next);
+        if (width == 0u || width > (size_t)(target - next)) {
             return false;
         }
-        offset += width;
+        next += width;
     }
+    return true;
+}
+
+static inline bool advance(const uint8_t **pc, const uint8_t *end, size_t width)
+{
+    if (width > (size_t)(end - *pc)) {
+        return false;
+    }
+    *pc += width;
     return true;
 }
 
 enum bvm_status bvm_run(const struct bvm_execution *vm, size_t depth,
                          uint16_t fuel, size_t *result_count)
 {
-    size_t pc = 0u;
+    if (vm->code_size == 0u) {
+        return BVM_ERR_NO_HALT;
+    }
+    /* Entry slices fit in uint16_t, including raw callers' checked spans.
+     * Every cursor and difference stays within this one array or its end. */
+    const uint8_t *pc = vm->code;
+    const uint8_t *const end = pc + vm->code_size;
 #ifdef BVM_TRUSTED_EMBEDDED
     (void)fuel; /* Build-checked forward-only code cannot loop. */
 #endif
-    while (pc < vm->code_size) {
+    while (pc < end) {
 #ifndef BVM_TRUSTED_EMBEDDED
-        if (vm->packaged) {
+        if (vm->code_validated) {
             if (fuel == 0u) {
                 return BVM_ERR_FUEL;
             }
             --fuel;
         }
 #endif
-        const uint8_t op = vm->code[pc];
-        const size_t width = bvm_instruction_width(op);
-        if (width > vm->code_size - pc) {
-            return BVM_ERR_OPERAND;
-        }
-        const uint8_t *operand = &vm->code[pc + 1u];
-        /* Unknown opcodes have zero width and go straight to default. */
-        pc += width;
+        const uint8_t op = *pc;
+        const uint8_t *operand = pc + 1u;
 
+        /* Use the width table with a constant opcode in each handler so the
+         * compiler can fold the lookup. Check bounds before reading operands. */
         switch (op) {
         case (uint8_t)BVM_OP_HALT:
             *result_count = depth;
             return BVM_OK;
         case (uint8_t)BVM_OP_PUSH: {
+            if (!advance(&pc, end, bvm_instruction_width(BVM_OP_PUSH))) {
+                return BVM_ERR_OPERAND;
+            }
             const uint32_t cell = bvm_read_u32(&operand[1]);
             const uint8_t type = operand[0];
             if (!bvm_cell_valid(type, cell)) {
@@ -165,6 +179,11 @@ enum bvm_status bvm_run(const struct bvm_execution *vm, size_t depth,
         }
         case (uint8_t)BVM_OP_LOAD:
         case (uint8_t)BVM_OP_STORE: {
+            if (!advance(&pc, end, op == (uint8_t)BVM_OP_LOAD
+                         ? bvm_instruction_width(BVM_OP_LOAD)
+                         : bvm_instruction_width(BVM_OP_STORE))) {
+                return BVM_ERR_OPERAND;
+            }
             const size_t slot = bvm_read_u16(operand);
             if (slot >= vm->data_capacity) {
                 return BVM_ERR_DATA;
@@ -185,6 +204,7 @@ enum bvm_status bvm_run(const struct bvm_execution *vm, size_t depth,
             break;
         }
         case (uint8_t)BVM_OP_DROP:
+            pc += bvm_instruction_width(BVM_OP_DROP); /* No operands. */
             if (depth == 0u) {
                 return BVM_ERR_STACK;
             }
@@ -192,8 +212,17 @@ enum bvm_status bvm_run(const struct bvm_execution *vm, size_t depth,
             break;
         case (uint8_t)BVM_OP_JMP:
         case (uint8_t)BVM_OP_JZ: {
-            const size_t target = bvm_read_u16(operand);
-            if (target < pc || target >= vm->code_size) {
+            if (!advance(&pc, end, op == (uint8_t)BVM_OP_JMP
+                         ? bvm_instruction_width(BVM_OP_JMP)
+                         : bvm_instruction_width(BVM_OP_JZ))) {
+                return BVM_ERR_OPERAND;
+            }
+            const size_t offset = bvm_read_u16(operand);
+            if (offset >= vm->code_size) {
+                return BVM_ERR_BRANCH;
+            }
+            const uint8_t *const target = vm->code + offset;
+            if (target < pc) {
                 return BVM_ERR_BRANCH;
             }
             if (op == (uint8_t)BVM_OP_JZ) {
@@ -209,18 +238,16 @@ enum bvm_status bvm_run(const struct bvm_execution *vm, size_t depth,
                     break;
                 }
             }
-            /* Firmware-linked code also retains the raw branch boundary check. */
-#ifdef BVM_TRUSTED_EMBEDDED
-            if (!branch_boundary(vm->code, pc, target)) {
-#else
-            if (!vm->packaged && !branch_boundary(vm->code, pc, target)) {
-#endif
+            if (!vm->code_validated && !branch_boundary(pc, target)) {
                 return BVM_ERR_BRANCH;
             }
             pc = target;
             break;
         }
         case (uint8_t)BVM_OP_NATIVE: {
+            if (!advance(&pc, end, bvm_instruction_width(BVM_OP_NATIVE))) {
+                return BVM_ERR_OPERAND;
+            }
             const enum bvm_status status = call_native(vm, bvm_read_u16(operand), &depth);
             if (status != BVM_OK) {
                 return status;
@@ -258,6 +285,7 @@ enum bvm_status bvm_exec_raw(struct bvm *vm)
         .data_capacity = vm->data_capacity,
         .native_count = vm->native_count,
         .raw_natives = vm->natives,
+        .code_validated = false,
     };
     vm->busy = true;
     const enum bvm_status status = bvm_run(&execution, 0u, 0u, &vm->result_count);

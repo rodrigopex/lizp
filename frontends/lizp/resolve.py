@@ -1,4 +1,4 @@
-"""File scopes and explicit trusted *host fixture* bindings for Phase 3."""
+"""File scopes and explicitly supplied scalar bindings."""
 from dataclasses import dataclass
 from typing import Iterable
 

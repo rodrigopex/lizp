@@ -1,4 +1,4 @@
-"""Proposed fixed u32 machine surface; package v1 and legacy builds are unchanged."""
+"""Generate fixed u32 machines and C access declarations from Lizp."""
 
 from dataclasses import dataclass
 import json

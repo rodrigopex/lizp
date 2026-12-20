@@ -29,5 +29,12 @@ are minor or patch only:
 
 Not every commit needs a release. A `BREAKING CHANGE:` footer does not
 authorize a `1.0.0` release. The project release version is separate from
-[ISA v0](spec/isa-v0.md) and [package v1](spec/package-v1.md); a project
-version bump does not change the meaning of an existing wire format.
+[ISA v0](spec/isa-v0.md), [package v1](spec/package-v1.md) and the
+[optional v2 sleep contract](PROJECT.md#native-calls-and-context); a
+project version bump does not change an existing wire format.
+
+Keep the CMake project version, README and [architecture](PROJECT.md)
+in sync. Run the [validation checks](tests/README.md) on the source
+archive as well as the working tree. `git archive` excludes `experimental/`,
+Git metadata files and contributor instructions via `.gitattributes`;
+release code and tests must not depend on them.

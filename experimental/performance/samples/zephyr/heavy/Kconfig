@@ -1,0 +1,5 @@
+mainmenu "BVM heavy benchmark"
+
+source "Kconfig.zephyr"
+
+rsource "../trusted_embedded.Kconfig"

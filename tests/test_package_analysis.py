@@ -44,6 +44,14 @@ def named_provision(**changes) -> Provisioning:
 
 
 class PackageAnalysisTest(unittest.TestCase):
+    def test_private_version_pairs_are_not_v1(self):
+        raw = fixture("counter")
+        for version in range(128, 132):
+            with self.subTest(version=version):
+                with self.assertRaises(AnalysisError) as caught:
+                    analyze(raw[:4] + bytes((version, version)) + raw[6:], counter_provision())
+                self.assertEqual(caught.exception.outcome, Outcome.VERSION)
+
     def test_counter_fixture_analysis_is_exact_and_repeatable(self):
         raw = fixture("counter")
         result = analyze(raw, counter_provision())

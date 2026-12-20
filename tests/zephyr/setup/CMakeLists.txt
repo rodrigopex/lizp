@@ -1,9 +1,9 @@
 cmake_minimum_required(VERSION 3.20.0)
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
-project(bvm_phase4_setup)
+project(bvm_scalar_setup)
 
 get_filename_component(BVM_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
-find_package(Python3 REQUIRED COMPONENTS Interpreter)
+find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter)
 set(GENERATED "${CMAKE_CURRENT_BINARY_DIR}/generated")
 set(SETUP_FIXTURE "${BVM_ROOT}/tests/fixtures/native_setup")
 include("${BVM_ROOT}/cmake/bvm_lizpc.cmake")
@@ -23,10 +23,10 @@ endfunction()
 generate_setup("${SETUP_FIXTURE}/setup.lizp" "${GENERATED}")
 generate_setup("${CMAKE_CURRENT_SOURCE_DIR}/rejected-threshold.lizp"
                "${GENERATED}/rejected-threshold")
-add_custom_target(bvm_phase4_artifacts
+add_custom_target(bvm_setup_artifacts
     DEPENDS "${GENERATED}/bvm_manifest.c" "${GENERATED}/bvm_manifest.h"
             "${GENERATED}/package.inc" "${GENERATED}/rejected-threshold/package.inc")
-add_dependencies(app bvm_phase4_artifacts)
+add_dependencies(app bvm_setup_artifacts)
 
 target_sources(app PRIVATE
     "${BVM_ROOT}/core/bvm.c"

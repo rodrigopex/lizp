@@ -1,4 +1,4 @@
-"""Cross-language proof; all output is owned by the supplied build directory."""
+"""Check sleep package and preload parity in the supplied build directory."""
 import argparse
 from pathlib import Path
 import re

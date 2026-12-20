@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(bvm LANGUAGES C)
+project(bvm VERSION 0.1.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -43,6 +43,14 @@ if(BUILD_TESTING)
     target_link_libraries(bvm_counter PRIVATE bvm)
     add_executable(bvm_runtime_test tests/test_bvm.c)
     target_link_libraries(bvm_runtime_test PRIVATE bvm)
+    add_executable(bvm_trusted_branch_test tests/test_bvm_trusted_branch.c core/bvm.c)
+    target_include_directories(bvm_trusted_branch_test PRIVATE core)
+    target_compile_definitions(bvm_trusted_branch_test PRIVATE BVM_TRUSTED_EMBEDDED)
+    if(BVM_SANITIZERS)
+        target_compile_options(bvm_trusted_branch_test PRIVATE ${bvm_sanitizer_flags})
+        target_link_options(bvm_trusted_branch_test PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME trusted_core_raw_branch COMMAND bvm_trusted_branch_test)
     add_executable(bvm_package_test tests/test_bvm_package.c)
     target_link_libraries(bvm_package_test PRIVATE bvm)
     set(vm_fixture_generator "${PROJECT_SOURCE_DIR}/tests/make_vm_fixtures.py")
@@ -134,34 +142,17 @@ if(BUILD_TESTING)
     endforeach()
     add_executable(bvm_admission_adapter tests/admission_adapter.c)
     target_link_libraries(bvm_admission_adapter PRIVATE bvm)
-    add_executable(bvm_host_proof_runner tests/host_proof/runner.c)
-    target_link_libraries(bvm_host_proof_runner PRIVATE bvm)
+    add_executable(bvm_lizp_runner tests/lizp_runtime/runner.c)
+    target_link_libraries(bvm_lizp_runner PRIVATE bvm)
 
     set(setup_dir "${PROJECT_SOURCE_DIR}/tests/fixtures/native_setup")
-    set(setup_generated "${PROJECT_BINARY_DIR}/generated/phase4-setup")
+    set(setup_generated "${PROJECT_BINARY_DIR}/generated/native-setup")
     set(setup_outputs
         "${setup_generated}/package.bvmp"
         "${setup_generated}/package.inc"
         "${setup_generated}/resources.json"
         "${setup_generated}/bvm_manifest.h"
         "${setup_generated}/bvm_manifest.c")
-    set(native_generator_dependencies
-        "${PROJECT_SOURCE_DIR}/tools/lizpc"
-        "${PROJECT_SOURCE_DIR}/frontends/lizp/cli.py"
-        "${PROJECT_SOURCE_DIR}/frontends/lizp/native_build.py"
-        "${PROJECT_SOURCE_DIR}/frontends/lizp/native_libraries.py"
-        "${PROJECT_SOURCE_DIR}/frontends/lizp/vm_build.py"
-        "${PROJECT_SOURCE_DIR}/frontends/lizp/trait_build.py"
-        "${PROJECT_SOURCE_DIR}/frontends/lizp/ir.py"
-        "${PROJECT_SOURCE_DIR}/frontends/lizp/lower.py"
-        "${PROJECT_SOURCE_DIR}/frontends/lizp/macros.py"
-        "${PROJECT_SOURCE_DIR}/frontends/lizp/package.py"
-        "${PROJECT_SOURCE_DIR}/frontends/lizp/reader.py"
-        "${PROJECT_SOURCE_DIR}/frontends/lizp/resolve.py"
-        "${PROJECT_SOURCE_DIR}/tools/bvm_asm.py"
-        "${PROJECT_SOURCE_DIR}/tools/bvm_package.py"
-        "${PROJECT_SOURCE_DIR}/spec/isa-v0.json"
-        "${PROJECT_SOURCE_DIR}/spec/package-v1.md")
     add_custom_command(
         OUTPUT ${setup_outputs}
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${setup_generated}"
@@ -172,7 +163,7 @@ if(BUILD_TESTING)
         DEPENDS
             "${setup_dir}/setup.lizp"
             "${setup_dir}/sampling.h" "${PROJECT_SOURCE_DIR}/core/bvm.h"
-            "${PROJECT_SOURCE_DIR}/core/bvm_package.h" ${native_generator_dependencies}
+            "${PROJECT_SOURCE_DIR}/core/bvm_package.h" ${BVM_LIZPC_DEPENDS}
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
         VERBATIM)
     add_custom_target(bvm_setup_artifacts DEPENDS ${setup_outputs})
@@ -194,7 +185,7 @@ if(BUILD_TESTING)
         DEPENDS
             "${adapter_fixture}/adapter.lizp"
             "${adapter_fixture}/api.h" "${PROJECT_SOURCE_DIR}/core/bvm.h"
-            "${PROJECT_SOURCE_DIR}/core/bvm_package.h" ${native_generator_dependencies}
+            "${PROJECT_SOURCE_DIR}/core/bvm_package.h" ${BVM_LIZPC_DEPENDS}
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
         VERBATIM)
     add_custom_target(bvm_native_adapter_artifacts DEPENDS ${adapter_outputs})
@@ -240,7 +231,7 @@ if(BUILD_TESTING)
                 --declarations setup_native.h --out-dir "${sample_generated}"
                 --embedded-instance bvm_behavior_setup --grant 1
         DEPENDS "${setup_sample}/setup.lizp" "${setup_sample}/setup_native.h"
-                ${native_generator_dependencies}
+                ${BVM_LIZPC_DEPENDS}
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
         VERBATIM)
     add_executable(bvm_setup_sample "${setup_sample}/main.c" ${sample_sources})
@@ -304,7 +295,7 @@ if(BUILD_TESTING)
                     --trait "${vm_source}/trait.lizp" ${preload_args}
                     --out-dir "${vm_generated}/${machine_name}"
             DEPENDS "${vm_source}/${source_name}.lizp" "${vm_source}/trait.lizp"
-                    "${vm_source}/replacement.lizp" ${native_generator_dependencies}
+                    "${vm_source}/replacement.lizp" ${BVM_LIZPC_DEPENDS}
             WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" VERBATIM)
         list(APPEND vm_outputs ${outputs})
     endforeach()
@@ -315,7 +306,7 @@ if(BUILD_TESTING)
                 --vm-source "${vm_source}/sealed.lizp"
                 --vm-source "${vm_source}/names.lizp" --out-dir "${vm_generated}"
         DEPENDS "${vm_source}/machine.lizp" "${vm_source}/empty.lizp"
-                "${vm_source}/sealed.lizp" "${vm_source}/names.lizp" ${native_generator_dependencies}
+                "${vm_source}/sealed.lizp" "${vm_source}/names.lizp" ${BVM_LIZPC_DEPENDS}
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" VERBATIM)
     # Each named standalone package is compiled once, never against either VM.
     foreach(behavior stateful larger)
@@ -326,7 +317,7 @@ if(BUILD_TESTING)
                     "${vm_source}/replacement.lizp" --emit package --behavior "${behavior}"
                     --trait "${vm_source}/trait.lizp" --out-dir "${vm_generated}/${behavior}"
             DEPENDS "${vm_source}/replacement.lizp" "${vm_source}/trait.lizp"
-                    ${native_generator_dependencies}
+                    ${BVM_LIZPC_DEPENDS}
             WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" VERBATIM)
     endforeach()
     add_custom_command(OUTPUT "${vm_generated}/negative.inc"
@@ -370,7 +361,7 @@ if(BUILD_TESTING)
                 "${std_source}/policy.lizp" --emit package --trait "${std_source}/trait.lizp"
                 --out-dir "${std_generated}/standalone"
         DEPENDS "${std_source}/machine.lizp" "${std_source}/trait.lizp"
-                "${std_source}/policy.lizp" ${native_generator_dependencies}
+                "${std_source}/policy.lizp" ${BVM_LIZPC_DEPENDS}
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" VERBATIM)
     add_custom_target(bvm_std_artifacts DEPENDS "${std_machine}" "${std_access}" "${std_package}")
     add_executable(bvm_std_sample "${std_source}/main.c" "${std_machine}" "${std_access}")
@@ -409,7 +400,7 @@ if(BUILD_TESTING)
                     --trait "${trait_vm_source}/trait.lizp" ${preload_args}
                     --out-dir "${trait_vm_generated}/${machine_name}"
             DEPENDS "${trait_vm_source}/${source_name}.lizp" "${trait_vm_source}/trait.lizp"
-                    "${trait_vm_source}/policy.lizp" ${native_generator_dependencies}
+                    "${trait_vm_source}/policy.lizp" ${BVM_LIZPC_DEPENDS}
             WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" VERBATIM)
         list(APPEND trait_vm_outputs ${outputs})
     endforeach()
@@ -422,7 +413,7 @@ if(BUILD_TESTING)
                 --out-dir "${trait_vm_generated}"
         DEPENDS "${trait_vm_source}/empty.lizp" "${trait_vm_source}/preloaded.lizp"
                 "${trait_vm_source}/sealed.lizp" "${trait_vm_source}/bad.lizp"
-                ${native_generator_dependencies}
+                ${BVM_LIZPC_DEPENDS}
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" VERBATIM)
     # Test-only corruption after host generation proves independent admission.
     add_custom_command(OUTPUT "${trait_vm_generated}/bad_corrupted.c"
@@ -440,7 +431,7 @@ if(BUILD_TESTING)
                 --trait "${trait_vm_source}/trait.lizp"
                 --out-dir "${trait_vm_generated}/standalone"
         DEPENDS "${trait_vm_source}/policy.lizp" "${trait_vm_source}/trait.lizp"
-                ${native_generator_dependencies}
+                ${BVM_LIZPC_DEPENDS}
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" VERBATIM)
     add_executable(bvm_trait_vm_test "${trait_vm_source}/test.c" ${trait_vm_outputs}
                    "${trait_vm_generated}/standalone/package.inc"
@@ -466,7 +457,7 @@ if(BUILD_TESTING)
         target_compile_options(bvm_package_test PRIVATE ${bvm_sanitizer_flags})
         target_compile_options(bvm_vm_test PRIVATE ${bvm_sanitizer_flags})
         target_compile_options(bvm_admission_adapter PRIVATE ${bvm_sanitizer_flags})
-        target_compile_options(bvm_host_proof_runner PRIVATE ${bvm_sanitizer_flags})
+        target_compile_options(bvm_lizp_runner PRIVATE ${bvm_sanitizer_flags})
         target_compile_options(bvm_setup_sample PRIVATE ${bvm_sanitizer_flags})
         target_compile_options(bvm_native_setup_test PRIVATE ${bvm_sanitizer_flags})
         target_compile_options(bvm_native_setup_conformance PRIVATE ${bvm_sanitizer_flags})
@@ -516,13 +507,13 @@ if(BUILD_TESTING)
     add_test(NAME counter COMMAND bvm_counter)
     add_test(NAME package COMMAND bvm_package_test)
     set_tests_properties(package PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/spec")
-    add_test(NAME host_proof_reference
+    add_test(NAME lizp_runtime_reference
              COMMAND "${Python3_EXECUTABLE}" -B -c
-                     "from tests.host_proof.run import verify_reference; verify_reference()")
-    add_test(NAME host_proof
-             COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/host_proof/run.py"
-                     --runner "$<TARGET_FILE:bvm_host_proof_runner>"
-                     --output "${PROJECT_BINARY_DIR}/generated/phase3c-proof.bvmp")
-    set_tests_properties(host_proof_reference host_proof PROPERTIES
+                     "from tests.lizp_runtime.run import verify_reference; verify_reference()")
+    add_test(NAME lizp_runtime
+             COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/lizp_runtime/run.py"
+                     --runner "$<TARGET_FILE:bvm_lizp_runner>"
+                     --output "${PROJECT_BINARY_DIR}/generated/lizp-counter.bvmp")
+    set_tests_properties(lizp_runtime_reference lizp_runtime PROPERTIES
                          WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
 endif()

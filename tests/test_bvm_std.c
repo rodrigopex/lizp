@@ -38,6 +38,32 @@ static bool rejects_missing_std_binding(void)
            loaded.status == BVM_ERR_ADMISSION && loaded.admission == BVM_PACKAGE_INTERFACE;
 }
 
+static bool rejects_wrong_frame_shape(void)
+{
+    uint32_t cells[4];
+    struct bvm vm = {.stack = cells, .stack_capacity = 4u};
+    /* Invoke with one arg, three args, or no space for a result as
+     * described by the frame. A prefix outside the frame stays live. */
+    const uint16_t args[] = {1u, 3u, 2u};
+    const uint16_t results[] = {1u, 1u, 0u};
+    for (size_t i = 0; i < sizeof(args) / sizeof(args[0]); ++i) {
+        if (bvm_push_i32(&vm, 17) != BVM_OK) {
+            return false;
+        }
+        for (uint16_t j = 0; j < args[i]; ++j) {
+            if (bvm_push_i32(&vm, 1) != BVM_OK) {
+                return false;
+            }
+        }
+        int32_t prefix;
+        if (bvm_call_native(&vm, bvm_std_i32_add, args[i], results[i]) != BVM_ERR_NATIVE ||
+            vm.result_count != 1u || bvm_pop_i32(&vm, &prefix) != BVM_OK || prefix != 17) {
+            return false;
+        }
+    }
+    return true;
+}
+
 int main(void)
 {
     const struct test_case tests[] = {
@@ -89,6 +115,10 @@ int main(void)
     }
     if (!rejects_missing_std_binding()) {
         fputs("std package was not rejected for a missing native binding\n", stderr);
+        return EXIT_FAILURE;
+    }
+    if (!rejects_wrong_frame_shape()) {
+        fputs("std wrapper accepted a mismatched frame or disturbed its prefix\n", stderr);
         return EXIT_FAILURE;
     }
     return EXIT_SUCCESS;

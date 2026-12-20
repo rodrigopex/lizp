@@ -1,0 +1,5 @@
+mainmenu "BVM interpreter cost probe"
+
+source "Kconfig.zephyr"
+
+rsource "../../../samples/zephyr/trusted_embedded.Kconfig"

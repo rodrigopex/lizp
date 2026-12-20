@@ -1,0 +1,22 @@
+(defmacro double (value) `(+ ,value ,value))
+(defmacro twice (value) `(double ,value))
+(import app)
+
+(behavior counter
+  (defvar total 3 :type u32)
+
+  (defentry-default () total)
+
+  (defentry update ((delta type.u32)) :returns u32
+    (setf total (app.add total (twice delta))))
+
+  (defentry choose ((flag type.bool)) :returns u32
+    (if flag
+        (progn (if flag (app.record 1) (app.record 2)) total)
+        (progn (if flag (app.record 2) (app.record 0)) 0)))
+
+  (defentry short-circuit () :returns bool
+    (and nil (app.predicate 1)))
+
+  (defentry checked-fault () :returns u32
+    (app.fail)))

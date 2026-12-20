@@ -1,5 +1,0 @@
-mainmenu "Environmental controller benchmark"
-
-source "Kconfig.zephyr"
-
-rsource "../trusted_embedded.Kconfig"

@@ -104,6 +104,24 @@ class CliOutputModeTests(unittest.TestCase):
         self.assertEqual(explicit.returncode, 0, explicit.stderr)
         self.assertEqual(self.artifacts(default_dir), self.artifacts(explicit_dir))
 
+    def test_trim_is_opt_in_and_matches_trusted_embedding(self):
+        self.source = self.root / "example.lizp"
+        self.source.write_text(
+            "(interface 5)\n(behavior example (defvar n 0) (setf n 2) n)\n",
+            encoding="utf-8")
+        common = ("--embedded-instance", "bvm_behavior_example")
+        packages = []
+        for name, options in (("default", ()), ("trim", ("--trim-discarded-reloads",)),
+                              ("trusted", ("--trusted-embedded", "--trim-discarded-reloads"))):
+            result, output = self.run_lizpc(name, *common, *options)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            packages.append((output / "package.bvmp").read_bytes())
+        original, trimmed, trusted = packages
+        self.assertEqual(original[:6], b"BVMP\x01\x00")
+        self.assertEqual(trimmed[:6], original[:6])
+        self.assertEqual(len(trimmed), len(original) - 4)
+        self.assertEqual(trimmed, trusted)
+
     def test_legacy_package_with_embedded_instance_matches_instance(self):
         grants = ("--grant", "11", "--grant", "12", "--grant", "13", "--grant", "21")
         instance, instance_dir = self.run_lizpc(
@@ -135,6 +153,10 @@ class CliOutputModeTests(unittest.TestCase):
             (("--emit", "instance", "--embedded-instance", "bvm_behavior_setup"),
              "instance output requires --declarations", False),
             (("--emit", "package"), "--emit package requires --declarations", False),
+            (("--emit", "raw", "--trim-discarded-reloads"),
+             "--trim-discarded-reloads requires package or instance output without --trait", False),
+            (("--emit", "package", "--trait", "example.lizp", "--trim-discarded-reloads"),
+             "--trim-discarded-reloads requires package or instance output without --trait", False),
             (("--emit", "raw", "--embedded-instance", "bvm_behavior_setup"),
              "package build options are not supported with --emit raw", False),
             (("--emit", "raw"), "package build options are not supported with --emit raw", True),

@@ -1,1 +1,7 @@
 core/bvm_isa_v0.h text eol=lf
+/.gitattributes export-ignore
+/.gitignore export-ignore
+AGENTS.md export-ignore
+/CONTRIBUTING.md export-ignore
+/experimental export-ignore
+/experimental/performance/runtime.patch text eol=lf whitespace=-blank-at-eol

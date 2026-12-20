@@ -128,12 +128,14 @@ def make_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParser
                         help="output a firmware-linked instance (default), a standalone package, "
                              "raw test bytecode, or a fixed machine")
     parser.add_argument("--out-dir", required=True, type=Path)
-    parser.add_argument("--declarations", help="relative trusted C header for instance, legacy package, or VM output")
+    parser.add_argument("--declarations", help="relative trusted C header for instance, non-trait package, or VM output")
     parser.add_argument("--tier", choices=("builtins", "templates", "programmable"))
     parser.add_argument("--embedded-instance", metavar="NAME",
                         help="generated C instance name (required for instance output)")
     parser.add_argument("--trusted-embedded", action="store_true",
                         help="emit build-checked linked data instead of embedding a target package")
+    parser.add_argument("--trim-discarded-reloads", action="store_true",
+                        help="omit unused assignment readbacks in non-trait package or instance output")
     parser.add_argument("--grant", action="append", type=int, default=[])
     parser.add_argument("--trait", type=Path, help="explicit VM trait for portable package or VM output")
     parser.add_argument("--behavior", help="named portable behavior to compile")
@@ -148,6 +150,8 @@ def analyze(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Analys
     """Validate options and compile without writing; usage errors go to parser.error."""
     if args.vm_source and args.emit != "vm-access":
         parser.error("--vm-source requires --emit vm-access")
+    if args.trim_discarded_reloads and (args.emit not in ("package", "instance") or args.trait):
+        parser.error("--trim-discarded-reloads requires package or instance output without --trait")
     if args.emit == "vm-access":
         if (args.declarations is not None or args.tier is not None
                 or args.trait is not None or args.behavior is not None
@@ -171,7 +175,7 @@ def analyze(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Analys
                                           behavior_name=args.behavior, tier=args.tier or "builtins")
     elif args.emit == "vm":
         if args.embedded_instance is not None or args.grant or args.trusted_embedded:
-            parser.error("machine builds do not accept legacy instance/grant/trust options")
+            parser.error("machine builds do not accept instance/grant/trust options")
         if args.emit == "vm" and not args.declarations:
             parser.error("--emit vm requires --declarations")
         outputs, warnings = analyze_vm(args.source, declarations=args.declarations,
@@ -193,7 +197,8 @@ def analyze(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Analys
         outputs, warnings = analyze_build(
             args.source, args.declarations, args.tier or "builtins",
             embedded_instance=args.embedded_instance,
-            grants=tuple(args.grant), trusted_embedded=args.trusted_embedded)
+            grants=tuple(args.grant), trusted_embedded=args.trusted_embedded,
+            trim_discarded_reloads=args.trim_discarded_reloads)
     return Analysis(args.out_dir, outputs, tuple(warnings))
 
 

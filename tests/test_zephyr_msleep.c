@@ -264,6 +264,6 @@ int main(int argc, char **argv)
     CHECK(qualification_checks == qualifiers_before + 1u);
     CHECK(bvm_machine_sleeper_init(&policy).status == TEST_INITIAL_STATUS);
     CHECK(bvm_vm_deinit(vm) == BVM_OK);
-    puts("generated CLI/package/adapter stub proof passed");
+    puts("generated CLI/package/adapter stub tests passed");
     return 0;
 }
