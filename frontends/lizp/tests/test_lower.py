@@ -2,7 +2,7 @@ import unittest
 
 from frontends.lizp.ir import Cell, Effects, Native, Op, Profile, Scalar
 from frontends.lizp.lower import lower_sources
-from frontends.lizp.reader import Diagnostic
+from frontends.lizp.reader import Diagnostic, Span
 from frontends.lizp.resolve import (
     ConstantExport, EntryBinding, FixtureExports, FixtureInterface, intrinsic_binding,
 )
@@ -340,6 +340,37 @@ class LowerTests(unittest.TestCase):
         self.assertEqual(result.behaviors[0].imports[0].name, "lizp.scalar.i32.to-u32")
         source = "(behavior demo (defvar x 1) (+ x 1))"
         self.reject(source, "missing host fixture intrinsic", fixtures=FixtureExports())
+
+    def test_scalar_errors_keep_operand_spans_and_expansion_trace(self):
+        for source, message, primary, call, definition in (
+            ("(defmacro bad (v) `(/ ,v 0))\n(behavior demo\n"
+             "  (defvar n 1)\n  (if nil (bad n) 3))",
+             "division by zero", (25, 26, 1, 26), (69, 76, 4, 11), (0, 28, 1, 1)),
+            ("(defmacro bad () `(+ i32.max 1))\n(behavior demo\n  (if t 3 (bad)))",
+             "checked arithmetic overflow for type.i32",
+             (18, 31, 1, 19), (58, 63, 3, 11), (0, 32, 1, 1)),
+            ("(defmacro bad () `4294967295)\n(behavior demo\n  (bad))",
+             "integer literal out of range for type.i32",
+             (18, 28, 1, 19), (47, 52, 3, 3), (0, 29, 1, 1)),
+        ):
+            with self.subTest(message=message):
+                with self.assertRaises(Diagnostic) as caught:
+                    lower(source, tier="templates")
+                error = caught.exception
+                self.assertEqual(error.message, message)
+                self.assertEqual(error.span, Span("test.lizp", *primary))
+                self.assertEqual(error.trace, (Span("test.lizp", *call), Span("test.lizp", *definition)))
+                self.assertEqual(error.span.call_origin, Span("test.lizp", *call))
+
+    def test_scalar_cast_warnings_keep_order_and_expansion_trace(self):
+        result = lower("(defmacro cast (v) `(u32 ,v))\n(behavior demo\n"
+                       "  (defvar n 1)\n  (cast n)\n  (cast -1))", tier="templates")
+        self.assertEqual(len(result.warnings), 2)
+        for warning, call in zip(result.warnings, ((62, 70, 4, 3), (73, 82, 5, 3))):
+            self.assertEqual(warning.message, "potentially lossy explicit cast to type.u32")
+            self.assertEqual(warning.span, Span("test.lizp", 20, 28, 1, 21))
+            self.assertEqual(warning.trace, (Span("test.lizp", *call), Span("test.lizp", 0, 29, 1, 1)))
+            self.assertEqual(warning.span.call_origin, Span("test.lizp", *call))
 
     def test_dynamic_numeric_operators_use_exact_fixture_signatures(self):
         b = lower("""

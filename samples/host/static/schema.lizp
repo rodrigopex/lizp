@@ -1,0 +1,9 @@
+(deffeature messaging.queue
+  (defprop capacity u32 :required t :min 1)
+  (defprop item-size u32 :required t :min 1)
+  (defprop double-buffer bool :default nil)
+  (defprop watermark u32)
+  (defvar size (* capacity item-size) :type u32)
+  (when double-buffer
+    (setf size (* size 2)))
+  (defconst storage-size size :type u32))

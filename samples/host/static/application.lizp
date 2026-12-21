@@ -1,0 +1,15 @@
+(feature events :compatible messaging.queue :label events :enabled t
+  :capacity 16 :item-size 32 :double-buffer t)
+(feature commands :compatible messaging.queue :label commands :enabled t
+  :capacity 8 :item-size 16)
+(defconst application-memory
+  (+ feat.events.storage-size feat.commands.storage-size) :type u32)
+(assert (= application-memory 1152))
+
+(feature-group diagnostics
+  (feature debug :compatible messaging.queue :label debug :enabled t
+    :capacity 1 :item-size 4))
+(feature spare :compatible messaging.queue :label spare :capacity 2
+  (defconst slot-count capacity :type u32))
+(when nil
+  (feature trace :compatible messaging.queue :label trace))

@@ -3,24 +3,7 @@ from dataclasses import dataclass
 from enum import Enum, IntEnum, auto
 
 from .reader import Diagnostic, Span
-
-
-class Scalar(Enum):
-    BOOL = "type.bool"
-    I32 = "type.i32"
-    U32 = "type.u32"
-
-    @property
-    def bounds(self) -> tuple[int, int]:
-        if self is Scalar.BOOL:
-            return (0, 1)
-        if self is Scalar.I32:
-            return (-(1 << 31), (1 << 31) - 1)
-        return (0, (1 << 32) - 1)
-
-    def fits(self, value: int) -> bool:
-        low, high = self.bounds
-        return low <= value <= high
+from .scalar import Cell as Cell, Scalar as Scalar
 
 
 class Profile(IntEnum):
@@ -41,16 +24,6 @@ class Native:
     args: tuple[Scalar, ...]
     result: Scalar | None
     effects: Effects
-
-
-@dataclass(frozen=True)
-class Cell:
-    type: Scalar
-    value: int  # mathematical value, bool is 0 or 1
-
-    @property
-    def bits(self) -> int:
-        return self.value & 0xFFFFFFFF
 
 
 @dataclass(frozen=True)

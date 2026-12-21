@@ -1,8 +1,8 @@
 """Lizp language server over stdio (pygls).
 
 As the user types, the server reports reader errors and serves semantic
-tokens, folding ranges and the outline. On open and save it runs every
-recorded lizpc invocation that reads the file (``lizp_commands.json``) with
+tokens, folding ranges and the outline. On open and save it checks each
+recorded build context that reads the file (``lizp_commands.json``) with
 the text of all open buffers, and reports the compiler's first error and its
 warnings in the files they belong to.
 """
@@ -16,10 +16,10 @@ from lsprotocol import types
 from pygls.lsp.server import LanguageServer
 from pygls.uris import from_fs_path, to_fs_path
 
-from ..analysis import Issue, Location, check
+from ..analysis import Issue, Location, check, check_static
 from ..reader import Diagnostic as ReaderDiagnostic
-from ..reader import read
-from .context import Command, Contexts
+from ..reader import Limits, read
+from .context import BuildContext, Contexts, StaticComposition
 from .syntax import TOKEN_TYPES, Lines, folding_ranges, outline, semantic_tokens
 
 LANGUAGE_ID = "lizp"
@@ -45,7 +45,8 @@ class LizpServer(LanguageServer):
         self.configured: tuple[str, ...] = ()
         # Diagnostics by real path: reader errors, and compiler results per command.
         self.syntax: dict[str, list[types.Diagnostic]] = {}
-        self.semantic: dict[str, dict[tuple, list[types.Diagnostic]]] = {}
+        self.semantic: dict[str, dict[BuildContext | str, list[types.Diagnostic]]] = {}
+        self.compositions: dict[str, set[StaticComposition]] = {}
         self.pending: dict[str, asyncio.Task] = {}
         self.check_lock = asyncio.Lock()
 
@@ -55,7 +56,7 @@ class LizpServer(LanguageServer):
         documents = {}
         for uri, document in self.workspace.text_documents.items():
             path = to_fs_path(uri)
-            if path is not None and path.endswith(".lizp"):
+            if path is not None and (document.language_id == LANGUAGE_ID or path.endswith(".lizp")):
                 documents[os.path.realpath(path)] = document
         return documents
 
@@ -64,8 +65,8 @@ class LizpServer(LanguageServer):
         if document is not None:
             return document.source
         try:
-            with open(path, encoding="utf-8", errors="replace") as stream:
-                return stream.read()
+            with open(path, encoding="utf-8", errors="replace", newline="") as stream:
+                return stream.read(Limits().source_bytes)
         except OSError:
             return ""
 
@@ -99,16 +100,22 @@ class LizpServer(LanguageServer):
         """Convert an issue to (real path, LSP diagnostic); unlocated issues go to ``fallback``."""
         location = issue.location
         path = os.path.realpath(location.file) if location else fallback
-        lines = Lines(self.text_of(path))
-        where = (self.range(lines, location.start, location.end) if location
-                 else types.Range(types.Position(0, 0), types.Position(0, 0)))
+        files = {}
+
+        def source_range(file: str, start: int, end: int) -> types.Range:
+            if start == end == 0:
+                return types.Range(types.Position(0, 0), types.Position(0, 0))
+            if file not in files:
+                files[file] = Lines(self.text_of(file))
+            return self.range(files[file], start, end)
+
+        where = source_range(path, location.start, location.end) if location else source_range(path, 0, 0)
         related = []
         for frame in issue.trace:
             frame_path = os.path.realpath(frame.file)
-            frame_lines = lines if frame_path == path else Lines(self.text_of(frame_path))
             related.append(types.DiagnosticRelatedInformation(
                 location=types.Location(uri=self.uri_of(frame_path),
-                                        range=self.range(frame_lines, frame.start, frame.end)),
+                                        range=source_range(frame_path, frame.start, frame.end)),
                 message="expanded from here"))
         severity = (types.DiagnosticSeverity.Error if issue.severity == "error"
                     else types.DiagnosticSeverity.Warning)
@@ -146,6 +153,15 @@ class LizpServer(LanguageServer):
                 self.window_log_message(types.LogMessageParams(types.MessageType.Warning, problem))
             touched = {path}
             self.semantic.setdefault(path, {}).pop(NO_CONTEXT, None)
+            for origin, previous in tuple(self.compositions.items()):
+                obsolete = previous.difference(self.contexts.compositions_at(origin))
+                for old in obsolete:
+                    for file in old.inputs:
+                        if self.semantic.get(file, {}).pop(old, None) is not None:
+                            touched.add(file)
+                previous.difference_update(obsolete)
+                if not previous:
+                    del self.compositions[origin]
             if not commands:
                 self.semantic[path][NO_CONTEXT] = [types.Diagnostic(
                     range=types.Range(types.Position(0, 0), types.Position(0, 0)),
@@ -156,8 +172,10 @@ class LizpServer(LanguageServer):
             overrides = {open_path: document.source
                          for open_path, document in self.open_documents().items()}
             for command in commands:
-                found = await self.run_check(command, overrides, path)
-                key = (command.origin, command.directory, command.arguments)
+                found = await self.run_check(command, overrides)
+                if isinstance(command, StaticComposition):
+                    self.compositions.setdefault(command.origin, set()).add(command)
+                key = command
                 by_file = {input_path: [] for input_path in command.inputs}
                 for issue in found:
                     file, diagnostic = self.diagnostic(issue, path, "lizpc")
@@ -168,8 +186,12 @@ class LizpServer(LanguageServer):
             for file in sorted(touched):
                 self.publish(file)
 
-    async def run_check(self, command: Command, overrides, path: str) -> tuple[Issue, ...]:
+    async def run_check(self, command: BuildContext, overrides) -> tuple[Issue, ...]:
         try:
+            if isinstance(command, StaticComposition):
+                return await asyncio.to_thread(check_static, command.sources,
+                                               directory=command.directory,
+                                               output_dir=command.out_dir, overrides=overrides)
             return await asyncio.to_thread(check, command.arguments,
                                            directory=command.directory, overrides=overrides)
         except Exception as exc:  # A compiler bug must not stop the server.

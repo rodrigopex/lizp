@@ -13,6 +13,7 @@ encoding and package versions. v0.1.0 does not promise a stable C ABI.
 | [Language server](frontends/lizp/lsp/) and [Zed extension](editors/zed/README.md) | Check editor buffers with the compiler's reader and semantic analysis using [recorded build arguments](spec/lizp-commands-v1.md). Only the optional server needs `pygls`. |
 | [Portable C11 core](core/) | Independently admit a package, initialize state, execute instructions and enforce native frame boundaries. No frontend, OS or Python dependency. |
 | [Scalar library](libraries/std/bvm_std.h) and [Zephyr integration](libraries/zephyr/) | Implement explicitly selected native operations outside the core. |
+| [Lizp static backend](frontends/lizp/README.md#static-configuration-header) | Evaluate static configuration on the host and emit a standalone C macro header; it does not instantiate or initialize C objects. |
 | Application C | Own storage, native functions and user objects, permissions, context, lifecycle and serialization. Decide when to run a policy and how to handle faults. |
 
 Compilation does not execute the behavior. On the device BVM runs synchronously
@@ -158,8 +159,13 @@ support or a certification for a board.
 - Private arithmetic opcodes, fused instructions, the hybrid slot ISA,
   private-slot pruning, forced frame inlining and the copy-and-patch JIT
   are not release features. No general speed advantage over Lua was shown.
-- Static feature configuration, device provisioning, structured events,
-  Zbus integration and on-device updates are not implemented here.
+- The static Lizp backend is implemented in this checkout as an independent
+  host-side configuration path; it is not a BVM runtime feature and is not
+  claimed as shipped in v0.1.0. It emits macros only. C still owns object
+  storage, instantiation, initialization and lifecycle. See the
+  [static provisioning sample](samples/host/static/README.md).
+- Device provisioning, structured events, Zbus integration and on-device
+  updates are not implemented here.
 
 The [test guide](tests/README.md) covers maintained regression checks.
 The Git checkout retains the evidence and disposition notes under

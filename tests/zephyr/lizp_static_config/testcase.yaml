@@ -1,0 +1,11 @@
+tests:
+  lizp.static_config:
+    platform_allow:
+      - qemu_cortex_m3
+      - nrf52833dk/nrf52833
+    integration_platforms:
+      - qemu_cortex_m3
+      - nrf52833dk/nrf52833
+    tags:
+      - lizp
+      - static_config

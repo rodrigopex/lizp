@@ -5,16 +5,19 @@ from enum import Enum, auto
 from typing import Mapping
 
 from . import facts as _facts
+from . import static_eval
 from .ir import (
-    Behavior, Cell, Effects, Entry, Instruction, Lowered, Native, Op, Profile,
-    Scalar, Slot,
+    Behavior, Effects, Entry, Instruction, Lowered, Native, Op, Profile, Slot,
 )
 from .macros import Expander, head, sym
 from .reader import Diagnostic, Fresh, FreshIdentity, Limits, ListNode, Literal, Span, Symbol, read
 from .resolve import (
-    ARITHMETIC, COMPARISONS, CORE, DEFERRED_TYPES, INTEGER_TYPES, LIMITS,
-    RESERVED_NAMES, TYPE_NAMES, Catalog, ConstantExport, EntryBinding, FileScope,
-    FixtureExports, FixtureInterface, builtin, valid_id,
+    CORE, DEFERRED_TYPES, LIMITS, RESERVED_NAMES, TYPE_NAMES, Catalog, EntryBinding,
+    FileScope, FixtureExports, FixtureInterface, builtin, valid_id,
+)
+from .scalar import (
+    ARITHMETIC, COMPARISONS, DEFAULT_INTEGER_TYPE, INTEGER_TYPES, Cell, Scalar,
+    check_divisor, integer_binary, integer_cast, literal, literal_types, representable_integer_types,
 )
 
 
@@ -81,8 +84,8 @@ class _Type:
 
     def default(self):
         root = self.root()
-        if root.representable is not None and not root.parameter and Scalar.I32 in root.choices:
-            root.choices = frozenset((Scalar.I32,))
+        if root.representable is not None and not root.parameter and DEFAULT_INTEGER_TYPE in root.choices:
+            root.choices = frozenset((DEFAULT_INTEGER_TYPE,))
 
     def concrete(self, span):
         self.default()
@@ -139,16 +142,17 @@ def _record_local(node, binding) -> None:
         recorder.reference(node.span, "local", node.name, binding.span)
 
 
-def _record_export(span, name, export) -> None:
+def _record_export(span, export) -> None:
     recorder = _facts.active()
     if recorder is None:
         return
-    if isinstance(export, ConstantExport):
-        recorder.reference(span, "constant", export.name, None,
-                           f"{export.cell.type.value.removeprefix('type.')} = {export.cell.value}")
-    else:
+    if isinstance(export, Native):
         fact = recorder.natives.get(export.name)
         recorder.reference(span, "native", export.name, fact.name_span if fact else None)
+    else:
+        target = export.span if isinstance(export, static_eval.ConstantExport) else None
+        recorder.reference(span, "constant", export.name, target,
+                           f"{export.cell.type.value.removeprefix('type.')} = {export.cell.value}")
 
 
 def _record_scope(filename, scope, expander) -> None:
@@ -184,6 +188,32 @@ def _decl_name(node, enclosing=None) -> str:
     if isinstance(name, FreshIdentity):
         raise Diagnostic("expected a source identifier for declaration", _span(node, enclosing))
     return name
+
+
+def split_behavior_constants(forms):
+    """Keep literal declarations ahead of all behaviors, even before selection."""
+    constants, remaining = [], []
+    seen_behavior = False
+    for form in forms:
+        op = head(form)
+        if op == "defconst":
+            if seen_behavior:
+                raise Diagnostic("defconst must precede all behavior declarations", form.span)
+            # lower_forms may receive a tree already passed through expansion.
+            # A rewritten initializer can have provenance even when the outer
+            # declaration does not; do not accept that tree as literal syntax.
+            pending = [form]
+            while pending:
+                node = pending.pop()
+                if node.span.trace:
+                    raise Diagnostic("defconst requires unexpanded reader syntax", node.span)
+                if isinstance(node, ListNode):
+                    pending.extend(reversed(node.items))
+            constants.append(form)
+        else:
+            seen_behavior |= op == "behavior"
+            remaining.append(form)
+    return constants, remaining
 
 
 def _type_name(node, enclosing):
@@ -230,10 +260,11 @@ def _routine(params, forms, span):
 
 
 class _Compiler:
-    def __init__(self, scope, interface, warnings):
+    def __init__(self, scope, interface, warnings, constants):
         self.scope = scope
         self.interface = interface
         self.warnings = warnings
+        self.constants: Mapping[str, static_eval.ConstantExport] = constants
         self.state: dict[str, _Binding] = {}
         self.state_names: set[str] = set()
         self.functions: dict[str, _Routine] = {}
@@ -369,10 +400,9 @@ class _Compiler:
 
     def _expression(self, node, env, discard, initializer, span):
         if isinstance(node, Literal):
-            typ = (_fixed(Scalar.BOOL) if type(node.value) is bool else
-                   _Type(INTEGER_TYPES,
-                         representable=frozenset(t for t in INTEGER_TYPES if t.fits(node.value))))
-            return _Expr("constant", typ, span, data=int(node.value))
+            choices = literal_types(node.value)
+            representable = representable_integer_types(node.value) if choices == INTEGER_TYPES else None
+            return _Expr("literal", _Type(choices, representable=representable), span, data=node.value)
         if isinstance(node, (Symbol, Fresh)):
             name = node.name if isinstance(node, Symbol) else node.identity
             if isinstance(name, str) and name.startswith("&"):
@@ -390,9 +420,11 @@ class _Compiler:
             elif key is not None:
                 raise Diagnostic(f"not a supported scalar value: {name}", span)
             else:
-                export = self.scope.resolve(name, span)
-                _record_export(node.span, name, export)
-                if not isinstance(export, ConstantExport):
+                export = self.constants.get(name)
+                if export is None:
+                    export = self.scope.resolve(name, span)
+                _record_export(node.span, export)
+                if isinstance(export, Native):
                     raise Diagnostic(f"native export is not a scalar value: {export.name}", span)
                 cell = export.cell
             return _Expr("constant", _fixed(cell.type), span, data=cell.value)
@@ -435,6 +467,8 @@ class _Compiler:
             name = _local_name(args[0], span)
             target_span = _span(args[0], span)
             if name not in env:
+                if name in self.constants:
+                    raise Diagnostic(f"cannot assign to immutable constant: {name}", target_span)
                 raise Diagnostic("unknown assignment target", target_span)
             binding = env[name]
             _record_local(args[0], binding)
@@ -479,6 +513,8 @@ class _Compiler:
             return _Expr("cast", _fixed(typ), span, (value,), key)
         if key is not None:
             raise Diagnostic(f"unsupported scalar operation or type: {op}", span)
+        if op == "defconst":
+            raise Diagnostic("defconst is allowed only as a direct top-level behavior constant", span)
         if op in CORE:
             raise Diagnostic(f"{op} is unsupported here in the scalar frontend", span)
         if op.startswith("&"):
@@ -497,7 +533,7 @@ class _Compiler:
                 value.type.require(param.type.root().choices, value.span)
             return _Expr("inline", _fixed(function.body.concrete), span, values, function)
         export = self.scope.resolve(op, span)
-        _record_export(node.items[0].span, op, export)
+        _record_export(node.items[0].span, export)
         if not isinstance(export, Native):
             raise Diagnostic(f"fixture constant is not callable: {export.name}", span)
         arity(len(export.args))
@@ -512,28 +548,27 @@ class _Compiler:
         expr.concrete = typ = expr.type.concrete(expr.span)
         op, args = expr.op, expr.args
         expr.pure = op not in ("load", "setf", "native", "inline") and all(a.pure for a in args)
-        if op == "constant":
-            if not typ.fits(expr.data):
-                raise Diagnostic(f"integer literal out of range for {typ.value}", expr.span)
+        if op == "literal":
+            expr.known = literal(expr.data, expr.span, expected=typ).value
+        elif op == "constant":
             expr.known = expr.data
         elif op in ("cast", "cast-literal"):
-            value = expr.data if op == "cast-literal" else args[0].known
-            same = op == "cast" and args[0].concrete is typ
-            if not same and (value is None or not typ.fits(value)):
-                self.warnings.append(Diagnostic(f"potentially lossy explicit cast to {typ.value}", expr.span))
-            if value is not None:
-                bits = value & 0xFFFFFFFF
-                expr.known = bits - (1 << 32) if typ is Scalar.I32 and bits >= 1 << 31 else bits
+            if op == "cast-literal":
+                result, warning = integer_cast(typ, expr.data, expr.span)
+            else:
+                result, warning = integer_cast(typ, args[0].known, expr.span, source=args[0].concrete)
+            if warning is not None:
+                self.warnings.append(warning)
+            if result is not None:
+                expr.known = result.value
         elif op == "numeric":
             left, right = args
             x, y, operator = left.known, right.known, expr.data
-            if operator == "/" and y == 0:
-                raise Diagnostic("division by zero", right.span)
             if x is not None and y is not None:
-                value = _calculate(operator, x, y)
-                if not typ.fits(value):
-                    raise Diagnostic(f"checked arithmetic overflow for {typ.value}", expr.span)
-                expr.known = value
+                expr.known = integer_binary(operator, Cell(left.concrete, x), Cell(right.concrete, y),
+                                            expr.span, right_span=right.span).value
+            elif operator == "/" and y is not None:
+                check_divisor(y, right.span)
         elif op == "not" and args[0].known is not None:
             expr.known = int(not args[0].known)
         elif op in ("and", "or"):
@@ -552,21 +587,6 @@ class _Compiler:
                 expr.known = yes.known
         elif op in ("let", "seq", "setf") and args:
             expr.known = args[-1].known
-
-
-def _calculate(op, x, y):
-    if op == "/":
-        magnitude = abs(x) // abs(y)
-        return -magnitude if (x < 0) != (y < 0) else magnitude
-    if op == "+":
-        return x + y
-    if op == "-":
-        return x - y
-    if op == "*":
-        return x * y
-    comparison = {"=": x == y, "/=": x != y, "<": x < y, "<=": x <= y,
-                  ">": x > y, ">=": x >= y}
-    return int(comparison[op])
 
 
 class _Emitter:
@@ -768,7 +788,7 @@ def lower_sources(sources: Mapping[str, str], *, fixtures: FixtureExports,
 def lower_forms(sources: Mapping[str, tuple], *, fixtures: FixtureExports,
                 interfaces: tuple[FixtureInterface, ...], tier: str = "builtins",
                 limits: Limits = Limits()) -> Lowered:
-    """Lower already-read syntax, retaining original spans in generated sections."""
+    """Lower unexpanded reader syntax, retaining original spans in generated sections."""
     return _lower_files(((name, sources[name]) for name in sorted(sources)),
                         fixtures, interfaces, tier, limits)
 
@@ -796,7 +816,18 @@ def _lower_files(files, fixtures, interfaces, tier, limits):
     behaviors, warnings, defined = [], [], set()
     for filename, source_forms in files:
         expander = Expander(tier, limits, reserved=RESERVED_NAMES, allow_qualified_macros=False)
-        forms = expander.expand(source_forms)
+        # Keep the original syntax and placement: expansion can neither turn
+        # an initializer into a valid scalar nor produce a shared declaration.
+        declarations, forms = split_behavior_constants(
+            expander.expand(source_forms, opaque_top_level=("defconst",)))
+        for declaration in declarations:
+            if len(declaration.items) > 1:
+                binder = declaration.items[1]
+                if sym(binder) and binder.name in RESERVED_NAMES:
+                    raise Diagnostic(f"reserved behavior constant name: {binder.name}", binder.span)
+        evaluated = static_eval.evaluate_constants(declarations)
+        constants = {export.name: export for export in evaluated.exports}
+        warnings.extend(evaluated.warnings)
         scope = FileScope(catalog, (f for f in forms if head(f) in ("import", "use")))
         scope.check_macro_names(expander.macro_definitions())
         _record_scope(filename, scope, expander)
@@ -812,7 +843,7 @@ def _lower_files(files, fixtures, interfaces, tier, limits):
             if name not in by_name:
                 raise Diagnostic(f"missing fixture interface for behavior: {name}", form.span)
             defined.add(name)
-            behaviors.append(_Compiler(scope, by_name[name], warnings).behavior(form))
+            behaviors.append(_Compiler(scope, by_name[name], warnings, constants).behavior(form))
     if by_name.keys() - defined:
         raise Diagnostic(f"missing source behavior: {', '.join(sorted(by_name.keys() - defined))}")
     return Lowered(tuple(behaviors), tuple(warnings))

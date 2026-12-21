@@ -496,9 +496,38 @@ if(BUILD_TESTING)
     add_test(NAME lizp_lsp
              COMMAND "${BVM_LSP_PYTHON}" -B
                      "${PROJECT_SOURCE_DIR}/frontends/lizp/lsp/tests/test_server.py")
-    set_tests_properties(lizp_lsp_syntax lizp_lsp PROPERTIES
+    execute_process(
+        COMMAND "${BVM_LSP_PYTHON}" -c
+                "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('pygls') else 1)"
+        RESULT_VARIABLE bvm_lsp_pygls_status
+        OUTPUT_QUIET ERROR_QUIET)
+    if(bvm_lsp_pygls_status EQUAL 0)
+        add_test(NAME lizp_lsp_composition
+                 COMMAND "${BVM_LSP_PYTHON}" -B -m unittest
+                         frontends.lizp.tests.test_static_compose.LspCompositionTests)
+    else()
+        add_test(NAME lizp_lsp_composition
+                 COMMAND "${BVM_LSP_PYTHON}" -c "import sys; sys.exit(77)")
+    endif()
+    set_tests_properties(lizp_lsp_syntax lizp_lsp lizp_lsp_composition PROPERTIES
                          WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
-    set_tests_properties(lizp_lsp PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(lizp_lsp lizp_lsp_composition PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME lizp_static
+             COMMAND "${Python3_EXECUTABLE}" -B -m unittest
+                     frontends.lizp.tests.test_scalar
+                     frontends.lizp.tests.test_behavior_constants
+                     frontends.lizp.tests.test_static_build
+                     frontends.lizp.tests.test_static_c_api
+                     frontends.lizp.tests.test_static_compose.CompositionTests
+                     frontends.lizp.tests.test_static_compose.CMakeCompositionTests
+                     frontends.lizp.tests.test_static_dependencies
+                     frontends.lizp.tests.test_static_eval
+                     frontends.lizp.tests.test_static_file
+                     frontends.lizp.tests.test_static_instances
+                     frontends.lizp.tests.test_static_nodes
+                     frontends.lizp.tests.test_static_schema
+                     frontends.lizp.tests.test_static_templates)
+    set_tests_properties(lizp_static PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
     add_test(NAME admission_conformance
              COMMAND "${Python3_EXECUTABLE}" -B
                      "${PROJECT_SOURCE_DIR}/tests/test_admission_conformance.py"
@@ -516,4 +545,6 @@ if(BUILD_TESTING)
                      --output "${PROJECT_BINARY_DIR}/generated/lizp-counter.bvmp")
     set_tests_properties(lizp_runtime_reference lizp_runtime PROPERTIES
                          WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+
+    add_subdirectory(samples/host/static)
 endif()

@@ -18,6 +18,7 @@ from . import facts as _facts
 from .cli import analyze, make_parser
 from .native_build import source_overrides
 from .reader import Diagnostic, Span
+from .static_compose import stage
 
 
 @dataclass(frozen=True)
@@ -134,9 +135,24 @@ def check(arguments: Sequence[str], *, directory: str | Path,
     """Check ``lizpc ARGUMENTS`` as if run in ``directory``.
 
     ``overrides`` maps file paths to unsaved text that replaces the file's
-    contents. ``--out-dir`` is accepted and ignored: nothing is written.
+    contents. ``--out-dir`` never causes writes; static checks use it to
+    reject a source/header path collision.
     """
     return _run(arguments, Path(directory), overrides)
+
+
+def check_static(sources: Sequence[str | Path], *, directory: str | Path,
+                 output_dir: str | Path,
+                 overrides: Mapping[str, str] | None = None) -> tuple[Issue, ...]:
+    """Check a build-side composition in memory, with paths relative to ``directory``."""
+    directory = Path(directory).absolute()
+    try:
+        with source_overrides(_absolute_overrides(directory, overrides)):
+            staged = stage([directory / path for path in sources], directory / output_dir)
+            _, warnings = staged.analyze()
+    except (OSError, ValueError) as exc:
+        return (_error(directory, exc),)
+    return _warnings(directory, warnings)
 
 
 def inspect(arguments: Sequence[str], *, directory: str | Path,
@@ -173,29 +189,39 @@ def _index(directory: Path, facts: _facts.Facts) -> Index:
                  {name: _location(directory, span) for name, span in facts.traits.items()})
 
 
+def _absolute_overrides(directory: Path, overrides: Mapping[str, str] | None) -> dict[str, str]:
+    return {str(directory / path): text for path, text in (overrides or {}).items()}
+
+
+def _error(directory: Path, exc: OSError | ValueError) -> Issue:
+    # Some build steps rewrap a located Diagnostic as a plain ValueError
+    # ("raise ... from"); recover the original to keep its span and trace.
+    cause = exc
+    while cause is not None and not isinstance(cause, Diagnostic):
+        cause = cause.__cause__
+    return _issue(directory, "error", cause) if cause is not None else Issue("error", str(exc))
+
+
+def _warnings(directory: Path, warnings: Sequence[Diagnostic | str]) -> tuple[Issue, ...]:
+    return tuple(_issue(directory, "warning", warning) if isinstance(warning, Diagnostic)
+                 else Issue("warning", str(warning))
+                 for warning in warnings)
+
+
 def _run(arguments: Sequence[str], directory: Path,
          overrides: Mapping[str, str] | None) -> tuple[Issue, ...]:
     parser = make_parser(_Parser)
     try:
         args = parser.parse_args(list(arguments))
         args.source = _absolute(directory, args.source)
+        args.out_dir = _absolute(directory, args.out_dir)
         args.trait = _absolute(directory, args.trait)
         args.behavior_source = _absolute(directory, args.behavior_source)
         args.vm_source = [_absolute(directory, path) for path in args.vm_source]
-        with source_overrides({str(_absolute(directory, Path(path))): text
-                               for path, text in (overrides or {}).items()}):
+        with source_overrides(_absolute_overrides(directory, overrides)):
             result = analyze(parser, args)
     except UsageError as exc:
         return (Issue("error", f"lizpc: {exc}"),)
     except (OSError, ValueError) as exc:
-        # Some build steps rewrap a located Diagnostic as a plain ValueError
-        # ("raise ... from"); recover the original to keep its span and trace.
-        cause = exc
-        while cause is not None and not isinstance(cause, Diagnostic):
-            cause = cause.__cause__
-        if cause is not None:
-            return (_issue(directory, "error", cause),)
-        return (Issue("error", str(exc)),)
-    return tuple(_issue(directory, "warning", warning) if isinstance(warning, Diagnostic)
-                 else Issue("warning", str(warning))
-                 for warning in result.warnings)
+        return (_error(directory, exc),)
+    return _warnings(directory, result.warnings)
