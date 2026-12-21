@@ -46,6 +46,7 @@ cmake --build build/core
 |---|---|
 | Run default or named entries in firmware | [Generated instances](frontends/lizp/README.md#compile-a-verified-package-or-embedded-instance) |
 | Run a single `u32` → `u32` policy against a fixed contract | [Trait-backed machines](samples/host/std/README.md) |
+| Generate standalone static configuration macros for C | [Static provisioning sample](samples/host/static/README.md) |
 | Connect typed C functions or handwritten wrappers | [Native declarations](spec/native-manifest-v1.md) |
 | Understand admission, memory and lifetime rules | [v0.1.0 architecture](PROJECT.md) |
 
@@ -64,10 +65,12 @@ sh tests/zephyr/workspace/setup.sh
 ```
 
 The [manifest](tests/zephyr/workspace/west.yml) selects Zephyr v4.5.0 and
-its `cmsis_6` revision. The script creates `ws/`, checks for depth-one
-checkouts and refuses to overwrite an existing workspace. Install Zephyr's
-Python requirements, SDK and QEMU separately for `qemu_cortex_m3`.
+its `cmsis_6` and `hal_nordic` revisions. The script creates `ws/`, checks
+for depth-one checkouts and refuses to overwrite an existing workspace.
+Install Zephyr's Python requirements, SDK and QEMU separately for `qemu_cortex_m3`.
 
+- [Static Lizp configuration](tests/zephyr/lizp_static_config/README.md)
+  tests native queue storage on QEMU and `nrf52833dk/nrf52833` without BVM.
 - [Hello World](samples/zephyr/hello/README.md) and the
   [calculator](samples/zephyr/calculator/README.md) opt into trusted embedding.
 - [Counters](samples/zephyr/counters/README.md) uses target verification

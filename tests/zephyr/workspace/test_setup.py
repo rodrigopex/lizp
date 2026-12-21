@@ -51,6 +51,7 @@ class SetupTest(unittest.TestCase):
 
     def use_local_repositories(self, allowlist=True):
         cmsis_url, cmsis_rev = self.repository("cmsis", {"fixture": "cmsis_6"})
+        nordic_url, nordic_rev = self.repository("nordic", {"fixture": "hal_nordic"})
         zephyr_url, zephyr_rev = self.repository("zephyr", {"west.yml": f"""\
 manifest:
   projects:
@@ -58,6 +59,10 @@ manifest:
       url: {cmsis_url}
       revision: {cmsis_rev}
       path: modules/hal/cmsis_6
+    - name: hal_nordic
+      url: {nordic_url}
+      revision: {nordic_rev}
+      path: modules/hal/nordic
     - name: extra
       url: {cmsis_url}
       revision: {cmsis_rev}
@@ -68,7 +73,11 @@ manifest:
         if not allowlist:
             zephyr["import"] = True
         (self.seed / "west.yml").write_text(yaml.safe_dump(manifest), encoding="utf-8")
-        return zephyr_rev, cmsis_rev
+        return {
+            "zephyr": zephyr_rev,
+            "modules/hal/cmsis_6": cmsis_rev,
+            "modules/hal/nordic": nordic_rev,
+        }
 
     def test_depth_one_bootstrap_ignores_inherited_zephyr_base(self):
         pins = self.use_local_repositories()
@@ -78,7 +87,7 @@ manifest:
         self.env["ZEPHYR_BASE"] = str(inherited / "zephyr")
         result = self.bootstrap()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        for path, pin in zip(("zephyr", "modules/hal/cmsis_6"), pins):
+        for path, pin in pins.items():
             repo = self.workspace / path
             self.assertEqual(self.command("git", "rev-parse", "HEAD", cwd=repo).stdout.strip(), pin)
             self.assertEqual(self.command("git", "rev-list", "--count", "HEAD", cwd=repo).stdout.strip(), "1")

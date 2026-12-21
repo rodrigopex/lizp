@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 from tools.bvm_package import SleepContract, validate_sleep_contract
 
 from . import facts as _facts
+from .lower import split_behavior_constants
 from .macros import head
 from .native_build import (
     Manifest, ManifestError, _report_json, _symbol, _uint, _unqualified,
@@ -154,14 +155,15 @@ def read_trait(path):
 def compile_trait_behavior(source, trait, *, behavior_name=None, tier="builtins"):
     """Compile selected source once, shared by standalone and VM preload builds."""
     text = read_source(source)
-    forms = read(text, str(source))
+    source_forms = read(text, str(source))
+    constants, forms = split_behavior_constants(source_forms)
     behaviors, prelude = {}, []
     for form in forms:
         if head(form) in ("import", "use", "defmacro"):
             prelude.append(form)
             continue
         if head(form) != "behavior" or len(form.items) < 2:
-            raise Diagnostic("portable source permits behavior, import, use and defmacro",
+            raise Diagnostic("portable source permits behavior, import, use, defmacro and defconst",
                              form.span)
         name = _name(form.items[1], "behavior name")
         if name in behaviors:
@@ -175,7 +177,7 @@ def compile_trait_behavior(source, trait, *, behavior_name=None, tier="builtins"
         _name(fields[":requires"], "required trait")
         _name(fields[":input"], "input binding")
         behaviors[name] = (form, fields, body)
-    location = forms[0].span if forms else Span(str(source), 0, 0, 1, 1)
+    location = source_forms[0].span if source_forms else Span(str(source), 0, 0, 1, 1)
     if not behaviors:
         raise Diagnostic("portable source requires at least one behavior", location)
     if behavior_name is None:
@@ -238,7 +240,7 @@ def compile_trait_behavior(source, trait, *, behavior_name=None, tier="builtins"
     manifest = replace(manifest, entries=(replace(manifest.entries[0], name=entry_name),))
     _, lowered, warnings = _source_signatures(
         manifest, text, tier, source_name=str(source),
-        forms=(*imports, *prelude, behavior, *trailing),
+        forms=(*constants, *imports, *prelude, behavior, *trailing),
         sleep_native=next((row.native for row in manifest.natives if row.library == "zephyr"),
                           None) if version == 2 else None)
     if (len(lowered.entries) != 1 or lowered.entries[0].args != (Scalar.U32,)

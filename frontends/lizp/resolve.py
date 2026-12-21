@@ -6,6 +6,7 @@ from . import facts as _facts
 from .ir import Cell, Effects, Native, Profile, Scalar
 from .macros import head
 from .reader import Diagnostic, ListNode, Span, Symbol, SYMBOL, read
+from .scalar import ARITHMETIC, COMPARISONS, INTEGER_TYPES, LIMIT_VALUES, SCALAR_NAMES
 
 
 @dataclass(frozen=True)
@@ -29,20 +30,11 @@ class FixtureInterface:
     sleep_native: Native | None = None
 
 
-ARITHMETIC = {"+": "add", "-": "sub", "*": "mul", "/": "div"}
-COMPARISONS = {"=": "eq", "/=": "ne", "<": "lt", "<=": "le", ">": "gt", ">=": "ge"}
-INTEGER_TYPES = frozenset((Scalar.I32, Scalar.U32))
 INTRINSIC_PREFIX = "lizp.scalar."
-TYPE_NAMES = {
-    "bool": Scalar.BOOL, "i32": Scalar.I32, "u32": Scalar.U32, "void": None,
-}
+TYPE_NAMES = {**SCALAR_NAMES, "void": None}
 DEFERRED_TYPES = frozenset(("i8", "u8", "i16", "u16", "i64", "u64", "f32", "f64",
                             "array", "ref", "string"))
-LIMITS = {
-    f"{typ.value[5:]}.{limit}": ConstantExport(f"{typ.value}.{limit}", Cell(typ, value))
-    for typ in (Scalar.I32, Scalar.U32)
-    for limit, value in zip(("min", "max"), typ.bounds)
-}
+LIMITS = {name: ConstantExport(f"type.{name}", cell) for name, cell in LIMIT_VALUES.items()}
 BUILTINS = frozenset(TYPE_NAMES) | DEFERRED_TYPES | LIMITS.keys() | {
     f"{typ}.{limit}" for typ in DEFERRED_TYPES - {"array", "ref", "string"}
     for limit in ("min", "max")

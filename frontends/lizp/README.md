@@ -11,6 +11,7 @@ separate output directory for each instance, package or machine.
 | `vm` | Fixed machine definitions in C and `vm_resources.json` |
 | `vm-access` | `lz_vms.h` for the listed machines |
 | `raw` | Trusted host fixtures only: `.bvm`, byte initializer and layout header |
+| `static` | Standalone `lizp_generated.h` with exported top-level constants |
 
 ## Compile a verified package or embedded instance
 
@@ -99,6 +100,138 @@ selects the library; `(import std)` makes it available in the source.
 The [Zephyr sleep binding](../../samples/zephyr/msleep/README.md) requires
 an explicit sleep contract, package v2 and dedicated init/run functions.
 
+## Static configuration header
+
+The explicit `static` backend evaluates one Lizp source file and emits only
+the standalone, macro-only `lizp_generated.h`. It does not emit a behavior,
+BVM package, runtime objects, platform settings or initialization code.
+Top-level `defconst` values are public; `defvar` state and other private
+bindings are not exported. The compiler checks schema templates and
+elaborates selected `feature` and `feature-group` declarations on the host.
+This implementation is available in the current checkout; it is not a
+statement that static support shipped in project release v0.1.0.
+
+The behavior backends also accept direct top-level scalar `defconst`
+declarations before behavior declarations. Those immutable values are
+shared within that source file, including with behavior expressions and
+persistent-state initializers, without runtime slots. This is a narrow
+constant-sharing route; it does not route feature declarations into a
+behavior build or behavior declarations into a static build.
+
+```lisp
+(defconst application-memory 1152 :type u32)
+(deffeature memory.block
+  (defprop size u32 :default application-memory :min 128))
+(deffeature memory.large-block :extends memory.block
+  (defprop size u32 :min 1024))
+(feature-group application :enabled t
+  (feature buffers :compatible memory.large-block :label buffers :enabled t :size 2048
+    (defconst payload (- size 128))
+    (assert (> payload 1024))))
+(defconst buffer-payload feat.buffers.payload)
+```
+
+Top-level `(assert test)` and assertions nested in static controls require
+a Boolean test and fail compilation only when reached with a false result.
+Assertions have no value and cannot occur in a pure expression, such as an
+initializer, property option or assertion test. Unselected branches still
+check syntax, names, types and purity.
+
+Schema templates support single inheritance, including a parent declared
+later. All properties at a schema level are visible, even before their
+`defprop`; other local declarations enter scope in source order. Derived
+schemas see inherited public constants but not ancestor private variables.
+Each level captures earlier global bindings at its own definition; those
+bindings are read-only in the schema. Integer `:min` and `:max` bounds are
+inclusive and cannot be weakened by refinements. A property assignment
+selects the value in place of its default; a replaced default is checked
+for local types, not evaluated. Unused templates still receive checks for
+decidable bounds and defaults, without running schema calculations.
+
+Both node kinds default to `:enabled nil`. Every existing node checks its
+own Boolean flag; the effective flag also requires all ancestors to be
+enabled. An unselected declaration creates no node. A disabled feature
+missing a required input still validates its supplied properties, defaults
+and bounds and runs its instance body and children, but does not run any
+schema calculations. Complete features run them even if disabled.
+Absent properties and inactive schema constants have no readable value.
+Static-file expressions can read `feat.label.member`, including forward
+references to public properties and constants on existing features or
+groups, even when disabled. Use the explicit `:label`; neither node names
+nor hierarchical paths are label lookups. Private bindings are not public.
+
+Captures retain values at their source position, even when a forward read
+delays calculation. Only selected reads form dependencies; a selected
+cycle is an error. Structural guards and node options must be pure, and
+neither node existence nor a node's own `:enabled` can depend on a dotted
+value, including indirectly through a mutable value or the test that
+selected it. An unconditional overwrite replaces the value dependency,
+not the binding's fixed type or any earlier validation.
+
+Instance values stay host-only; C owns all object storage and initialization.
+The generated header provides presence-aware global constant macros and a
+feature API for node lookup, existence, effective enablement, public
+properties/constants and schema-filtered count/iteration. Missing values
+must be guarded by presence checks; disabled and absent are distinct states.
+See the [static language contract](../../spec/lizp-static.md) for source
+rules, [C macro contract](../../spec/lizp-static-c-api.md) for the precise
+API and limits, and [static sample](../../samples/host/static/README.md) for
+a compiled C example.
+
+For explicit ordered composition, use the CMake
+[`bvm_lizp_static()` helper](../../cmake/bvm_lizp_static.cmake) with an
+existing target and non-empty `SOURCES` list. Repeated paths are meaningful
+and preserved. Relative sources are based on the calling source directory;
+relative `OUT_DIR` is based on the calling binary directory. For example:
+
+```cmake
+include("/path/to/bvm/cmake/bvm_lizp_static.cmake")
+add_executable(app main.c)
+bvm_lizp_static(app OUT_DIR generated SOURCES schema.lizp application.lizp)
+```
+
+The helper stages `lizp_combined.lizp` for ordinary CLI replay and generates
+the header as build outputs. Source paths and `OUT_DIR` must be concrete at
+configure time; output paths must be unique after physical-path, case and
+Unicode normalization checks. This is build-time composition, not language
+inclusion or module lookup. The helper adds the generated directory as a
+private include directory and makes the target depend on generation, but
+adds no BVM targets, BVM include paths or BVM link libraries. CMake must
+already know Python 3.10+ as an interpreter (or find it when invoked as a
+standalone static build).
+
+Editor checks compose unsaved fragment text in memory in the recorded order
+and do not write either staged source or generated header. Repeated fragment
+occurrences are retained. The staged file is for replay, not the editor's
+source of truth.
+
+For diagnostics, the compiler indexes schema declarations and resolves
+parents before checking scalar expressions. It then checks ordinary
+top-level forms in source order (which establishes the captured global
+types), followed by schema bodies in parent-first order, using source
+order within each body. A top-level expression error can therefore be
+reported before a schema body expression error on an earlier line.
+
+```sh
+python3 -B tools/lizpc config.lizp --emit static --out-dir build/config
+```
+
+Static mode accepts a single source and `--out-dir`; it rejects behavior,
+VM, trait, native-declaration, grant and optimization options rather than
+ignoring them. Use the CMake helper for multiple explicitly ordered files.
+
+Include `build/config/lizp_generated.h` from C11 code. `LZ_CONST(name)`
+expands to a present constant value and `LZ_CONST_EXISTS(name)` tests
+presence, including for zero and `nil`. Guard a value use with the matching
+presence test; an unavailable `LZ_CONST(name)` has no numeric fallback. C
+keys use lowercase names with `-` normalized to `_`; distinct constants
+that collide after normalization are rejected. Declared schema names are
+validated in a separate C key scope, with `.` also normalized to `_`.
+All access uses the documented C macros, not generated private identifiers.
+Values are C integer constant expressions, with `LL` for signed `i32` and
+`UL` for `u32`. See the [static C API](../../spec/lizp-static-c-api.md) for
+the macro and portability contract.
+
 ## Editor checks and language server
 
 `tools/lizp-lsp` serves editor requests over stdio. It uses the compiler's
@@ -120,6 +253,14 @@ the declarations, scopes and references resolved during that check.
   Integer literals are decimal or use `#x`, `#b` or `#o`. A literal takes
   the expected integer type if given; otherwise it must fit `i32`.
   Explicit integer casts retain the low 32 bits and warn on potential loss.
+- In package or instance behavior sources (including explicit VM preload
+  sources), write constants before the first `behavior`, for example
+  `(defconst batch-size (* 4 8) :type u32)`. Initializers use pure scalar
+  expressions and earlier constants, without macro expansion. Constants can
+  be read as values in behavior expressions and persistent initializers.
+  Locals, parameters and persistent names take precedence; a persistent
+  initializer still cannot read a persistent name. Constants are immutable
+  and take no runtime slots.
 - `defvar` declares persistent state with a constant initializer.
   `let` evaluates initializers left to right in the outer scope, then
   introduces all bindings together. `setf` updates a cell of the same
@@ -138,3 +279,53 @@ the declarations, scopes and references resolved during that check.
   with bounds 0–16. Each source is limited to 1,000,000 bytes, 100,000
   syntax nodes, depth 128 and 128 rewrites. Programmable macros run in a
   bounded interpreter without Python evaluation or plugin loading.
+
+## Static expression evaluator (developer API)
+
+`frontends.lizp.static_eval` implements the expression subset of the
+[static language](../../spec/lizp-static.md#4-expressions-captures-and-determinism).
+It takes one expression from the shared reader, and also provides the
+ordered-file evaluator used by `lizpc --emit static`. Only `evaluate_file`
+accepts schema and node declarations and dotted member reads. Its validated
+`nodes` result is an immutable preorder sequence with parent indexes,
+enablement and typed public values. An inactive, unannotated schema
+constant can have neither a value nor a locally known type. File evaluation
+shares work and storage limits across all instances, with a separate
+explicit demand stack (at most 1,024 frames). Neither entry point accepts
+behavior code. For example, from the repository root:
+
+```python
+from frontends.lizp.reader import read
+from frontends.lizp.scalar import Scalar
+from frontends.lizp.static_eval import evaluate
+
+expr, = read("(let ((count 16)) (u32 (* count 32)))", "example.lizp")
+result = evaluate(expr, expected=Scalar.U32, pure=True)
+assert result.value.type is Scalar.U32 and result.value.value == 512
+```
+
+`check(expr, ...)` returns the scalar type without evaluating any path.
+`evaluate(expr, ...)` first performs that same check, then returns a typed
+`Cell` and any selected cast warnings in evaluation order. Both raise a
+located `reader.Diagnostic` on source errors. With `effects_only=True`,
+the result type/value is `None`; discarded conditional branches need not
+have matching result types. Otherwise a value is required, optionally
+with an `expected` type. `pure=True` rejects `setf` and `assert` anywhere.
+Dead paths still check names, types and literal representability, but do
+not perform effects, arithmetic or casts.
+
+To supply names, pass `bindings={"name": Binding(cell)}` with canonical
+reader spellings and typed cells (Boolean payloads are integer 0 or 1).
+`Binding(cell, writable=True)` allows `setf` on that input. The caller's
+mapping and cells are never changed; `EvalResult.bindings` contains only
+the final values of the writable inputs on success.
+
+`EvalLimits` can lower the per-call ceilings of 1,000,000 work steps,
+128 expression frames, and 250,000 storage records. Work includes local
+checking, selected execution, slot setup, scope lookups and loop
+iterations. Storage charges the checked plan, binding slots, input
+bookkeeping and retained warnings. Loops reuse the checked body and slots,
+including the index slot, which receives a fresh `i32` value each iteration.
+Registration, inheritance and schema validation share the file evaluation
+budget. The reader independently bounds source bytes, tokens, syntax nodes
+and literal size.

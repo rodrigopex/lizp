@@ -45,12 +45,48 @@ UTF-8 JSON, one object:
 `--declarations` names a C header that generated code includes; `lizpc` does
 not read it, so it is not an input.
 
+## Build-side static compositions
+
+The build helper `bvm_lizp_static()` can also record an optional top-level
+`static_compositions` array in the same v1 file:
+
+```json
+{
+  "version": 1,
+  "commands": [],
+  "static_compositions": [
+    {
+      "directory": "/abs/build",
+      "sources": ["/abs/app/start.lizp", "/abs/app/add.lizp",
+                  "/abs/app/add.lizp", "/abs/app/export.lizp"],
+      "out_dir": "/abs/build/generated"
+    }
+  ]
+}
+```
+
+`directory` is the absolute working directory. `sources` is the nonempty
+ordered list of absolute fragment paths, including repeated occurrences.
+`out_dir` is the absolute directory for `lizp_combined.lizp` and
+`lizp_generated.h`. Each entry describes one build-side composition, not a
+`lizpc` invocation; `commands` and its unique `inputs` are unchanged.
+Consumers without composition support can ignore the optional array.
+The language server checks these sources in recorded order and uses unsaved
+text overrides for every occurrence. Standalone CLI replay uses the staged
+file as the single `lizpc` source; it does not preserve per-fragment editor
+overrides.
+
 ## Consumer rules
 
 - A file belongs to every command whose `inputs` contain it. A consumer checks
   each such command and reports each diagnostic against the file it names.
-- Checking must not write files: `--out-dir` is accepted for argument
-  compatibility and ignored.
+- A fragment belongs to every static composition whose `sources` contain it.
+  Check each such composition in memory in the recorded order, using any
+  unsaved text for every occurrence of the corresponding file. Do not read the
+  staged file instead: it lacks unsaved changes and original fragment locations.
+- Checking must not write files. The recorded `--out-dir` is used for
+  source/output path validation, but neither `lizp_combined.lizp` nor
+  `lizp_generated.h` is created or replaced.
 - Unknown fields are ignored. A malformed file or entry is reported once and
   skipped; it never disables syntax-only checking.
 - The file grants no trust. It only reproduces build options; the build that

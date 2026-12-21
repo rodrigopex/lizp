@@ -16,6 +16,21 @@ class Command:
     origin: str
 
 
+@dataclass(frozen=True)
+class StaticComposition:
+    directory: str
+    sources: tuple[str, ...]
+    out_dir: str
+    origin: str
+
+    @property
+    def inputs(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(map(_real, self.sources)))
+
+
+BuildContext = Command | StaticComposition
+
+
 def _real(path) -> str:
     return os.path.realpath(path)
 
@@ -24,8 +39,18 @@ def _strings(value) -> bool:
     return isinstance(value, list) and all(isinstance(item, str) for item in value)
 
 
-def load(path: str) -> tuple[tuple[Command, ...], tuple[str, ...]]:
-    """Read one commands file. Return its valid commands and a problem per rejected part."""
+def _absolute(path) -> bool:
+    if not isinstance(path, str) or "\0" in path or not os.path.isabs(path):
+        return False
+    try:
+        os.fsencode(path)
+    except UnicodeError:
+        return False
+    return True
+
+
+def load(path: str) -> tuple[tuple[BuildContext, ...], tuple[str, ...]]:
+    """Read valid build contexts and report each rejected part of the database."""
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError) as exc:
@@ -37,14 +62,31 @@ def load(path: str) -> tuple[tuple[Command, ...], tuple[str, ...]]:
         return (), (f"{path}: commands must be a list",)
     commands, problems = [], []
     for index, entry in enumerate(entries):
-        if (not isinstance(entry, dict) or not isinstance(entry.get("directory"), str)
-                or not os.path.isabs(entry["directory"]) or not _strings(entry.get("arguments"))
+        if (not isinstance(entry, dict) or not _absolute(entry.get("directory"))
+                or not _strings(entry.get("arguments"))
                 or not _strings(entry.get("inputs"))
-                or not all(os.path.isabs(item) for item in entry["inputs"])):
+                or not all(map(_absolute, entry["inputs"]))):
             problems.append(f"{path}: command {index} is malformed and was skipped")
             continue
         commands.append(Command(entry["directory"], tuple(entry["arguments"]),
                                 tuple(_real(item) for item in entry["inputs"]), path))
+    compositions = data.get("static_compositions", [])
+    if not isinstance(compositions, list):
+        problems.append(f"{path}: static_compositions must be a list")
+        return tuple(commands), tuple(problems)
+    seen_outputs = set()
+    for index, entry in enumerate(compositions):
+        if (not isinstance(entry, dict) or not _absolute(entry.get("directory"))
+                or not _absolute(entry.get("out_dir")) or not _strings(entry.get("sources"))
+                or not entry["sources"] or not all(map(_absolute, entry["sources"]))):
+            problems.append(f"{path}: static composition {index} is malformed and was skipped")
+            continue
+        if entry["out_dir"] in seen_outputs:
+            problems.append(f"{path}: static composition {index} repeats an output directory and was skipped")
+            continue
+        seen_outputs.add(entry["out_dir"])
+        commands.append(StaticComposition(entry["directory"], tuple(entry["sources"]),
+                                          entry["out_dir"], path))
     return tuple(commands), tuple(problems)
 
 
@@ -93,9 +135,9 @@ class Contexts:
     """Cache commands files by modification time; reload them when they change."""
 
     def __init__(self):
-        self._files: dict[str, tuple[int, tuple[Command, ...], tuple[str, ...]]] = {}
+        self._files: dict[str, tuple[int, tuple[BuildContext, ...], tuple[str, ...]]] = {}
 
-    def _load(self, path: str) -> tuple[tuple[Command, ...], tuple[str, ...]]:
+    def _load(self, path: str) -> tuple[tuple[BuildContext, ...], tuple[str, ...]]:
         try:
             stamp = os.stat(path).st_mtime_ns
         except OSError:
@@ -107,7 +149,7 @@ class Contexts:
             self._files[path] = cached
         return cached[1], cached[2]
 
-    def commands_for(self, file: str, roots=(), configured=()) -> tuple[list[Command], list[str]]:
+    def commands_for(self, file: str, roots=(), configured=()) -> tuple[list[BuildContext], list[str]]:
         """Every command that reads ``file``, from the nearest commands file that has one."""
         file = _real(file)
         problems = []
@@ -118,3 +160,8 @@ class Contexts:
             if matching:
                 return matching, problems
         return [], problems
+
+    def compositions_at(self, path: str) -> set[StaticComposition]:
+        """Current compositions in a database, including those not matching the active buffer."""
+        contexts, _ = self._load(path)
+        return {context for context in contexts if isinstance(context, StaticComposition)}

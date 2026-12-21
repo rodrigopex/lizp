@@ -76,16 +76,24 @@ class Expander:
     def macro_definitions(self):
         return ((name, definition[3]) for name, definition in self.macros.items())
 
-    def expand(self, forms):
+    def expand(self, forms, *, opaque_top_level=()):
+        """Keep selected original forms in order and bounded, without rewriting them."""
         out = []
         for form in forms:
-            if head(form) == "defmacro":
+            op = head(form)
+            if op == "defmacro":
                 if self.tier == "builtins": raise Diagnostic("macro-tier: defmacro requires templates or programmable", form.span)
                 self._define(form)
             else:
                 allowance = _NodeAllowance(self.limits.ast_nodes - self.nodes)
                 allowance_start = allowance.remaining
-                expanded = self._walk(form, 0, "expression", allowance)
+                if op in opaque_top_level:
+                    if node_height(form) - 1 > self.max_depth:
+                        raise Diagnostic("expansion depth limit exceeded", form.span)
+                    allowance.take(node_size(form), form.span)
+                    expanded = form
+                else:
+                    expanded = self._walk(form, 0, "expression", allowance)
                 self.nodes += allowance_start - allowance.remaining
                 out.append(expanded)
         return tuple(out)

@@ -43,7 +43,8 @@ west update --narrow --fetch-opt=--depth=1 zephyr
 projects=$(west list --all -f '{name} {path}')
 expected='manifest manifest
 zephyr zephyr
-cmsis_6 modules/hal/cmsis_6'
+cmsis_6 modules/hal/cmsis_6
+hal_nordic modules/hal/nordic'
 if [ "$projects" != "$expected" ]; then
     printf 'Unexpected west project set:\n%s\n' "$projects" >&2
     exit 1
@@ -51,7 +52,7 @@ fi
 # West only updates imported projects as part of an unrestricted update.
 west update --narrow --fetch-opt=--depth=1
 
-for checkout in zephyr modules/hal/cmsis_6; do
+for checkout in zephyr modules/hal/cmsis_6 modules/hal/nordic; do
     shallow=$(git -C "$checkout" rev-parse --is-shallow-repository)
     count=$(git -C "$checkout" rev-list --count HEAD)
     if [ "$shallow" != true ] || [ "$count" != 1 ]; then

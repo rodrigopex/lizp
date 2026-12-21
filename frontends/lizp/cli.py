@@ -1,4 +1,4 @@
-"""Compile Lizp to a linked instance, fixed machine, standalone package, or raw bytecode."""
+"""Compile Lizp to a BVM artifact or a standalone static configuration header."""
 
 import argparse
 import re
@@ -17,6 +17,7 @@ from .reader import Diagnostic, Symbol, read
 from .resolve import EntryBinding, FixtureExports, FixtureInterface
 from .vm_build import analyze_access, analyze_vm
 from .trait_build import analyze_trait
+from .static_build import analyze_static, write_static_header
 
 
 C_IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9_]*\Z", re.ASCII)
@@ -54,6 +55,8 @@ def _raw_program(source: Path, warnings: list):
             native_forms.append(form)
         elif head(form) == "defnative":
             raise Diagnostic("defnative requires instance or package output", form.span)
+        elif head(form) == "defconst":
+            raise Diagnostic("defconst requires instance or package output, not raw mode", form.span)
         elif head(form) == "behavior":
             behaviors.append(form)
     if len(behaviors) != 1:
@@ -119,14 +122,15 @@ class Analysis:
     outputs: tuple[Output, ...]
     warnings: tuple
     raw: bool = False
+    static: bool = False
 
 
 def make_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser = parser_class(prog="lizpc", description=__doc__, allow_abbrev=False)
     parser.add_argument("source", type=Path)
-    parser.add_argument("--emit", choices=("instance", "package", "raw", "vm", "vm-access"), default="instance",
+    parser.add_argument("--emit", choices=("instance", "package", "raw", "static", "vm", "vm-access"), default="instance",
                         help="output a firmware-linked instance (default), a standalone package, "
-                             "raw test bytecode, or a fixed machine")
+                             "raw test bytecode, a static configuration header, or a fixed machine")
     parser.add_argument("--out-dir", required=True, type=Path)
     parser.add_argument("--declarations", help="relative trusted C header for instance, non-trait package, or VM output")
     parser.add_argument("--tier", choices=("builtins", "templates", "programmable"))
@@ -148,6 +152,15 @@ def make_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParser
 
 def analyze(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Analysis:
     """Validate options and compile without writing; usage errors go to parser.error."""
+    if args.emit == "static":
+        if (args.declarations is not None or args.tier is not None
+                or args.embedded_instance is not None or args.trusted_embedded
+                or args.trim_discarded_reloads or args.grant or args.trait is not None
+                or args.behavior is not None or args.behavior_source is not None
+                or args.vm_source):
+            parser.error("--emit static accepts only source and --out-dir")
+        outputs, warnings = analyze_static(args.source, args.out_dir)
+        return Analysis(args.out_dir, outputs, tuple(warnings), static=True)
     if args.vm_source and args.emit != "vm-access":
         parser.error("--vm-source requires --emit vm-access")
     if args.trim_discarded_reloads and (args.emit not in ("package", "instance") or args.trait):
@@ -211,7 +224,10 @@ def main(argv=None) -> int:
             # Raw output reports warnings before writing, as it always has.
             for warning in result.warnings:
                 print(warning, file=sys.stderr)
-        write_outputs(result.out_dir, result.outputs)
+        if result.static:
+            write_static_header(result.out_dir, result.outputs, args.source)
+        else:
+            write_outputs(result.out_dir, result.outputs)
         if not result.raw:
             for warning in result.warnings:
                 print(f"warning: {warning}", file=sys.stderr)

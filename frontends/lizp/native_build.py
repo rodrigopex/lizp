@@ -182,8 +182,8 @@ def write_outputs(output_dir: str | Path, outputs: tuple[Output, ...]) -> None:
             (output / name).write_text(content, encoding=encoding)
 
 
-def read_source(path: str | Path) -> str:
-    limit = Limits().source_bytes
+def read_source(path: str | Path, *, limit: int = Limits().source_bytes) -> str:
+    """Read bounded UTF-8 without translating newlines."""
     overrides = _SOURCE_OVERRIDES.get()
     text = overrides.get(os.path.realpath(path)) if overrides else None
     if text is not None:
