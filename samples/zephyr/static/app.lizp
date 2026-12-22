@@ -1,0 +1,23 @@
+;; SERIAL is a resolved Zephyr capability requirement, not a request to turn
+;; the subsystem on. The application config enables it in prj.conf.
+(assert (and kconfig.SERIAL kconfig.UART_CONSOLE)
+  :message "telemetry sample requires SERIAL with UART_CONSOLE")
+(defconst log-enabled kconfig.LOG :type bool)
+
+(feature telemetry :compatible telemetry.ring :label telemetry :enabled t
+  :slots 8 :slot-size 32)
+
+;; Include a second independent buffer only when the resolved Zephyr image
+;; has logging. This is composition-time selection, not a target branch.
+(when kconfig.LOG
+  (feature diagnostics :compatible telemetry.ring :label diagnostics :enabled t
+    :slots 4 :slot-size 12))
+
+(defconst application-memory
+  (+ feat.telemetry.storage-bytes
+     (if kconfig.LOG feat.diagnostics.storage-bytes (u32 0)))
+  :type u32)
+
+(assert (= application-memory (if kconfig.LOG (u32 304) (u32 256)))
+  :message (format "expected selected storage total, got {} bytes"
+                   application-memory))
