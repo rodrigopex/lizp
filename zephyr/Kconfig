@@ -1,0 +1,5 @@
+config LIZP_STATIC
+    bool "Generate a static Lizp configuration header"
+    help
+      Expose the image's resolved Kconfig to the host Lizp compiler and
+      generate a C macro header for the application. Does not link BVM.

@@ -1,0 +1,6 @@
+name: lizp_cp5_kconfig_hook_fixture
+build:
+  cmake: zephyr
+  kconfig: zephyr/Kconfig
+  settings:
+    module_ext_root: .

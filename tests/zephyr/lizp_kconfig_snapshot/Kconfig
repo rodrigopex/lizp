@@ -1,0 +1,40 @@
+mainmenu "Lizp Kconfig snapshot test"
+source "Kconfig.zephyr"
+
+# A test flag such as -DCP5_TEST_Q=1 makes the original process environment
+# visible in the set of declared symbols without adding a .config assignment.
+config LIZP_CP5_CFLAGS_$(substring,$(CFLAGS),11,12)
+    bool
+    default n
+
+config OFF
+    bool
+    default y
+
+config CP5_USER_FUNCTION
+    bool
+    default y if $(cp5_user_probe)
+
+config APPEND
+    bool
+    default y
+
+config APPEND_STRING
+    bool
+    default y
+
+config PROPERTY
+    bool
+    default y
+
+config CACHE
+    bool
+    default y
+
+config PARENT_SCOPE
+    bool
+    default y
+
+config CP5_FRAGMENT_PROBE
+    bool "CP5 fragment alias probe"
+    default n
