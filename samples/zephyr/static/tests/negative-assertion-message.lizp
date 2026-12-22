@@ -1,0 +1,2 @@
+;; This deliberately fails and must retain the operands and formatted message.
+(assert (<= 12 10) :message (format "{} exceeds {} bytes" 12 10))

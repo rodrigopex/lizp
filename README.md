@@ -71,6 +71,9 @@ Install Zephyr's Python requirements, SDK and QEMU separately for `qemu_cortex_m
 
 - [Static Lizp configuration](tests/zephyr/lizp_static_config/README.md)
   tests native queue storage on QEMU and `nrf52833dk/nrf52833` without BVM.
+- [Static Lizp on Zephyr](samples/zephyr/static/README.md) combines resolved
+  platform capabilities with application-owned static buffers, runs on QEMU,
+  and builds for `nrf52833dk/nrf52833` without flashing.
 - [Hello World](samples/zephyr/hello/README.md) and the
   [calculator](samples/zephyr/calculator/README.md) opt into trusted embedding.
 - [Counters](samples/zephyr/counters/README.md) uses target verification

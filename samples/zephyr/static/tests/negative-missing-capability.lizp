@@ -1,0 +1,3 @@
+;; Replaying without the matching resolved snapshot must fail at this
+;; reference rather than treating the missing capability as false.
+(assert kconfig.SERIAL :message "serial capability is required")
