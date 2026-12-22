@@ -27,7 +27,9 @@ For `lizp_lsp` and `lizp_lsp_composition`, configure with
 `-DBVM_LSP_PYTHON=/path/to/venv/bin/python3`, using an environment with the
 [server dependencies](../frontends/lizp/lsp/requirements.txt). Without
 `pygls`, those optional protocol checks are skipped; core-only and static C
-sample builds do not require that dependency.
+sample builds do not require that dependency. The composition protocol test
+uses synthetic snapshots to test multiple configurations, source-position
+hover, completion, diagnostics and refresh; no Zephyr checkout is required.
 
 The independent [static C sample](../samples/host/static/README.md) can be
 built directly without configuring BVM tests or requiring Ninja:
@@ -52,6 +54,55 @@ ctest --test-dir build/san --output-on-failure
 `PYENV_VERSION=zephyr python3 -B tests/zephyr/workspace/test_setup.py`
 tests workspace creation offline using Git, west and PyYAML in temporary
 directories. It does not install an SDK or change `ws/`.
+
+The CP5 focused tests exercise the [live-model adapter](../spec/lizp-zephyr-static.md#cp5-implementation-and-qualified-extraction-seam)
+with the pinned workspace's Kconfiglib, including source replacement, path
+aliases, redaction and publication failure. Run from the BVM root:
+
+```sh
+export PYENV_VERSION=zephyr CCACHE_DISABLE=1 ZEPHYR_BASE=/path/to/ws/zephyr
+python3 -B tests/zephyr/workspace/test_lizp_zephyr_kconfig.py
+```
+
+Add `--build-dir build/cp5-configure-checks` (a new directory) to also
+exercise Zephyr's real configure transaction. These checks cover reverting
+configuration after an invalid redaction, fragment checksum aliases, and
+separator-bearing caller environment on both enabled and disabled images.
+They also exercise single-key redactions that have special meaning in CMake.
+
+The separate `tests/zephyr/lizp_kconfig_snapshot` application discovers a
+test-only Zephyr module and enables it with `CONFIG_LIZP_STATIC=y`. The
+app's Kconfig and a user function exercise original environment handling
+and auxiliary model isolation. For example, build from the pinned workspace
+root, with `repo` set to the absolute BVM checkout:
+
+```sh
+CFLAGS=-DCP5_TEST_Q=1 LIZP_KCONFIG_REDACT='OFF;CACHE' west build --cmake \
+  -b qemu_cortex_m3 -d "$repo/build/cp5-qemu" \
+  "$repo/tests/zephyr/lizp_kconfig_snapshot" \
+  -- -DUSER_CACHE_DIR="$repo/build/cp5-cache"
+```
+
+Repeat the command for a cached configure. Use a separate build directory
+for `nrf52833dk/nrf52833`; optionally pass
+`'-DSHIELD=max7219_8x8;x_nucleo_iks01a3'` to exercise multiple shields.
+Do not print the generated `lizp-static/lizp_kconfig.json` or flash hardware.
+
+The production module suite is independent of the CP5 fixture. It invokes
+`west` from the pinned workspace and puts all outputs under a new, private
+build directory:
+
+```sh
+python3 -B tests/zephyr/workspace/test_lizp_zephyr_static.py \
+  --build-dir build/cp6-module -v
+```
+
+With the environment above, it builds QEMU and DK images, checks ordered
+discovery and command records, exercises incremental changes, missing
+output recovery and configure failures, and compares the generated headers
+with standalone replay. It does not run QEMU or flash the DK. The host
+static composition tests separately exercise the optional `KCONFIG` argument
+without Zephyr.
 
 After [workspace setup](../README.md#set-up-the-zephyr-test-workspace):
 

@@ -1,0 +1,6 @@
+name: bvm_lizp_static
+build:
+  cmake: zephyr
+  kconfig: zephyr/Kconfig
+  settings:
+    module_ext_root: .

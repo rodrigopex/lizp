@@ -1,0 +1,2 @@
+config LIZP_STATIC
+    bool "Enable Lizp static configuration"
