@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 import json
 import os
-from pathlib import Path
+import stat
 
 FILE_NAME = "lizp_commands.json"
 
@@ -22,6 +22,11 @@ class StaticComposition:
     sources: tuple[str, ...]
     out_dir: str
     origin: str
+    kconfig: str | None = None
+
+    @property
+    def identity(self) -> tuple[str, str]:
+        return self.origin, _real(self.out_dir)
 
     @property
     def inputs(self) -> tuple[str, ...]:
@@ -43,20 +48,40 @@ def _absolute(path) -> bool:
     if not isinstance(path, str) or "\0" in path or not os.path.isabs(path):
         return False
     try:
+        path.encode("utf-8")
         os.fsencode(path)
     except UnicodeError:
         return False
     return True
 
 
+def stamp(path: str):
+    """A read dependency's identity and change times, not just mtime."""
+    try:
+        info = os.stat(path)
+    except OSError as error:
+        return error.errno,
+    return (_real(path), info.st_dev, info.st_ino, info.st_mode, info.st_size,
+            info.st_ctime_ns, info.st_mtime_ns)
+
+
 def load(path: str) -> tuple[tuple[BuildContext, ...], tuple[str, ...]]:
     """Read valid build contexts and report each rejected part of the database."""
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError) as exc:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return (), (f"{path}: expected a regular commands file",)
+            with open(fd, encoding="utf-8", closefd=False) as stream:
+                data = json.load(stream)
+        finally:
+            os.close(fd)
+    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
         return (), (f"{path}: cannot read: {exc}",)
-    if not isinstance(data, dict) or data.get("version") != 1:
-        return (), (f"{path}: unsupported version {data.get('version') if isinstance(data, dict) else None!r}",)
+    version = data.get("version") if isinstance(data, dict) else None
+    if type(version) is not int or version != 1:
+        description = f" {version}" if type(version) is int else " (expected integer 1)"
+        return (), (f"{path}: unsupported version{description}",)
     entries = data.get("commands")
     if not isinstance(entries, list):
         return (), (f"{path}: commands must be a list",)
@@ -78,15 +103,17 @@ def load(path: str) -> tuple[tuple[BuildContext, ...], tuple[str, ...]]:
     for index, entry in enumerate(compositions):
         if (not isinstance(entry, dict) or not _absolute(entry.get("directory"))
                 or not _absolute(entry.get("out_dir")) or not _strings(entry.get("sources"))
-                or not entry["sources"] or not all(map(_absolute, entry["sources"]))):
+                or not entry["sources"] or not all(map(_absolute, entry["sources"]))
+                or ("kconfig" in entry and not _absolute(entry["kconfig"]))):
             problems.append(f"{path}: static composition {index} is malformed and was skipped")
             continue
-        if entry["out_dir"] in seen_outputs:
+        composition = StaticComposition(entry["directory"], tuple(entry["sources"]),
+                                        entry["out_dir"], path, entry.get("kconfig"))
+        if composition.identity in seen_outputs:
             problems.append(f"{path}: static composition {index} repeats an output directory and was skipped")
             continue
-        seen_outputs.add(entry["out_dir"])
-        commands.append(StaticComposition(entry["directory"], tuple(entry["sources"]),
-                                          entry["out_dir"], path))
+        seen_outputs.add(composition.identity)
+        commands.append(composition)
     return tuple(commands), tuple(problems)
 
 
@@ -132,36 +159,35 @@ def candidates(file: str, roots=(), configured=()) -> list[str]:
 
 
 class Contexts:
-    """Cache commands files by modification time; reload them when they change."""
+    """Reuse unchanged databases during discovery."""
 
     def __init__(self):
-        self._files: dict[str, tuple[int, tuple[BuildContext, ...], tuple[str, ...]]] = {}
+        self._files: dict[str, tuple[tuple[BuildContext, ...], tuple[str, ...]]] = {}
+        self._stamps: dict[str, tuple] = {}
 
     def _load(self, path: str) -> tuple[tuple[BuildContext, ...], tuple[str, ...]]:
-        try:
-            stamp = os.stat(path).st_mtime_ns
-        except OSError:
-            self._files.pop(path, None)
-            return (), ()
-        cached = self._files.get(path)
-        if cached is None or cached[0] != stamp:
-            cached = (stamp, *load(path))
-            self._files[path] = cached
-        return cached[1], cached[2]
+        revision = stamp(path)
+        if self._stamps.get(path) != revision:
+            self._stamps[path] = revision
+            self._files[path] = load(path)
+        return self._files[path]
+
+    def revision(self, path: str) -> tuple:
+        return self._stamps[path]
 
     def commands_for(self, file: str, roots=(), configured=()) -> tuple[list[BuildContext], list[str]]:
-        """Every command that reads ``file``, from the nearest commands file that has one."""
+        """Ordinary commands from the nearest match, compositions from all matches."""
         file = _real(file)
-        problems = []
+        found, problems = [], []
+        ordinary_found = False
         for path in candidates(file, roots, configured):
             commands, rejected = self._load(path)
             problems.extend(rejected)
-            matching = [command for command in commands if file in command.inputs]
-            if matching:
-                return matching, problems
-        return [], problems
-
-    def compositions_at(self, path: str) -> set[StaticComposition]:
-        """Current compositions in a database, including those not matching the active buffer."""
-        contexts, _ = self._load(path)
-        return {context for context in contexts if isinstance(context, StaticComposition)}
+            ordinary = [command for command in commands
+                        if isinstance(command, Command) and file in command.inputs]
+            if not ordinary_found and ordinary:
+                found.extend(ordinary)
+                ordinary_found = True
+            found.extend(command for command in commands
+                         if isinstance(command, StaticComposition) and file in command.inputs)
+        return found, problems

@@ -4,6 +4,8 @@
 import sys
 from pathlib import Path
 
+# Editor checks are read-only, including imports of in-tree modules.
+sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 try:

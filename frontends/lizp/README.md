@@ -131,11 +131,16 @@ behavior build or behavior declarations into a static build.
 (defconst buffer-payload feat.buffers.payload)
 ```
 
-Top-level `(assert test)` and assertions nested in static controls require
-a Boolean test and fail compilation only when reached with a false result.
-Assertions have no value and cannot occur in a pure expression, such as an
-initializer, property option or assertion test. Unselected branches still
-check syntax, names, types and purity.
+Use `(format "template" arg...)` to produce a string in a static expression.
+The [bounded Python-style subset](../../spec/lizp-static.md#format-cp3) accepts
+automatic or numbered positional fields and a written template. It does not
+provide named fields or runtime interpolation.
+
+Static `(assert test)` and `(assert test :message pure-string-expr)` require
+a Boolean test. A false result reports the test span, evaluated operands and
+optional message (which is evaluated only on failure). Assertions have no
+value and cannot occur inside pure expressions. Unselected paths still check
+syntax, names, locally decidable types and purity.
 
 Schema templates support single inheritance, including a parent declared
 later. All properties at a schema level are visible, even before their
@@ -182,7 +187,9 @@ For explicit ordered composition, use the CMake
 [`bvm_lizp_static()` helper](../../cmake/bvm_lizp_static.cmake) with an
 existing target and non-empty `SOURCES` list. Repeated paths are meaningful
 and preserved. Relative sources are based on the calling source directory;
-relative `OUT_DIR` is based on the calling binary directory. For example:
+relative `OUT_DIR` and optional `KCONFIG <snapshot>` are based on the calling
+binary directory. If supplied, the snapshot is a build dependency and its
+absolute path is recorded for the composition. For example:
 
 ```cmake
 include("/path/to/bvm/cmake/bvm_lizp_static.cmake")
@@ -203,7 +210,14 @@ standalone static build).
 Editor checks compose unsaved fragment text in memory in the recorded order
 and do not write either staged source or generated header. Repeated fragment
 occurrences are retained. The staged file is for replay, not the editor's
-source of truth.
+source of truth. When a composition records `KCONFIG`, the editor reads its
+snapshot; it does not run a build to create or replace one.
+
+For automatic Zephyr builds, make the repository available as a Zephyr module
+and set `CONFIG_LIZP_STATIC=y`. The default entry is `app.lizp` at the
+application root. Use `lizp_static_sources()` for ordered fragments and
+`lizp_static_entry()` to replace the default. See the
+[Zephyr static build contract](../../spec/lizp-zephyr-static.md#zephyr-module-and-build-composition-cp6).
 
 For diagnostics, the compiler indexes schema declarations and resolves
 parents before checking scalar expressions. It then checks ordinary
@@ -216,21 +230,51 @@ reported before a schema body expression error on an earlier line.
 python3 -B tools/lizpc config.lizp --emit static --out-dir build/config
 ```
 
-Static mode accepts a single source and `--out-dir`; it rejects behavior,
-VM, trait, native-declaration, grant and optimization options rather than
-ignoring them. Use the CMake helper for multiple explicitly ordered files.
+Static mode accepts a single source, `--out-dir` and optional `--kconfig PATH`;
+it rejects behavior, VM, trait, native-declaration, grant and optimization
+options rather than ignoring them. Use the CMake helper for multiple
+explicitly ordered files.
+
+`--kconfig` reads one resolved [snapshot v1](../../spec/lizp-zephyr-static.md#snapshot-v1-cp4-and-cp5)
+without a Zephyr installation. In static expressions, `kconfig.SERIAL` reads
+the exact `SERIAL` key (omit `CONFIG_`). Its type comes from the snapshot:
+`bool` → `bool`, `int` → `i32`, `hex` → `u32`, and `string` → `string`.
+A missing, unavailable or unsupported reference is an error even on an
+unselected branch. Literal names such as `:compatible kconfig.device`
+are not imports. No snapshot values are exported to C automatically.
+Snapshots can contain sensitive data; keep them private and use only
+non-sensitive values in exported or diagnostic expressions.
+
+For explicit host-side staging with the same snapshot, run:
+
+```sh
+python3 -B tools/lizp_static_build.py --out-dir build/config \
+  --kconfig build/resolved.json defaults.lizp config.lizp
+python3 -B tools/lizpc build/config/lizp_combined.lizp --emit static \
+  --kconfig build/resolved.json --out-dir build/replay
+```
+
+The staged file retains the original source, not substituted values. Use
+the same snapshot to reproduce the generated header. The optional Kconfig
+parameter on the CMake helper and automatic Zephyr integration are separate
+checkpoints.
 
 Include `build/config/lizp_generated.h` from C11 code. `LZ_CONST(name)`
 expands to a present constant value and `LZ_CONST_EXISTS(name)` tests
-presence, including for zero and `nil`. Guard a value use with the matching
+presence, including for zero, `nil` and `""`. Guard a value use with the matching
 presence test; an unavailable `LZ_CONST(name)` has no numeric fallback. C
 keys use lowercase names with `-` normalized to `_`; distinct constants
 that collide after normalization are rejected. Declared schema names are
 validated in a separate C key scope, with `.` also normalized to `_`.
 All access uses the documented C macros, not generated private identifiers.
-Values are C integer constant expressions, with `LL` for signed `i32` and
-`UL` for `u32`. See the [static C API](../../spec/lizp-static-c-api.md) for
-the macro and portability contract.
+Scalar values are C integer constant expressions, with `LL` for signed
+`i32` and `UL` for `u32`. The static-only `string` type is available in
+bindings and properties. `=` and `/=` compare exact UTF-8 contents without
+normalization. Direct C accessors emit a single ordinary string literal
+whose octal escapes preserve every byte. Strings are not available in
+behaviors or their shared constants. See the [string syntax and
+limits](../../spec/lizp-static.md#static-strings-cp2) and the
+[static C API](../../spec/lizp-static-c-api.md#string-values-cp2).
 
 ## Editor checks and language server
 
@@ -238,11 +282,25 @@ the macro and portability contract.
 scanner and the [build commands](../../spec/lizp-commands-v1.md) recorded by
 `bvm_lizpc()`. Only the server needs `pygls`; see [Zed setup](../../editors/zed/README.md).
 
+For static compositions, the server checks all matching build contexts.
+Hover on a Kconfig reference for its declared and mapped types and its value
+or state. Binding and `feat.label.member` hover shows values at the written
+occurrence, not after subsequent assignment. Completion after `kconfig.`
+lists resolved keys from the available snapshots and labels the supplying
+builds. Missing or broken snapshots do not block syntax checks or other
+build contexts. Updates to open fragments, databases and snapshots refresh
+automatically. A snapshot may contain private values: review the
+[redaction guidance](../../spec/lizp-zephyr-static.md#handling-sensitive-data)
+before using them in source expressions.
+
 `frontends.lizp.analysis.check(arguments, directory=..., overrides=...)`
 checks a `lizpc` invocation without writing files. Overrides supply unsaved
 text by path. It reports warnings and at most the first error, with source
 locations and macro expansion frames. `inspect()` also returns an index of
 the declarations, scopes and references resolved during that check.
+`inspect_static()` checks an ordered composition and returns immutable
+snapshot data and compiler observations for hover, without evaluating
+unselected paths to obtain values.
 
 ## Evaluation and typing
 
@@ -304,9 +362,9 @@ result = evaluate(expr, expected=Scalar.U32, pure=True)
 assert result.value.type is Scalar.U32 and result.value.value == 512
 ```
 
-`check(expr, ...)` returns the scalar type without evaluating any path.
+`check(expr, ...)` returns the static value type without evaluating any path.
 `evaluate(expr, ...)` first performs that same check, then returns a typed
-`Cell` and any selected cast warnings in evaluation order. Both raise a
+`Cell` (scalar) or `StringValue` and any selected cast warnings in evaluation order. Both raise a
 located `reader.Diagnostic` on source errors. With `effects_only=True`,
 the result type/value is `None`; discarded conditional branches need not
 have matching result types. Otherwise a value is required, optionally

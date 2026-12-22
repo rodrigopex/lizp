@@ -504,7 +504,8 @@ if(BUILD_TESTING)
     if(bvm_lsp_pygls_status EQUAL 0)
         add_test(NAME lizp_lsp_composition
                  COMMAND "${BVM_LSP_PYTHON}" -B -m unittest
-                         frontends.lizp.tests.test_static_compose.LspCompositionTests)
+                         frontends.lizp.tests.test_static_compose.LspCompositionTests
+                         frontends.lizp.tests.test_lsp_kconfig.LspKconfigTests)
     else()
         add_test(NAME lizp_lsp_composition
                  COMMAND "${BVM_LSP_PYTHON}" -c "import sys; sys.exit(77)")
