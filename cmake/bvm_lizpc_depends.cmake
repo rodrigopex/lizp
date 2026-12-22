@@ -1,7 +1,7 @@
-# Every repository input that lizpc reads: the CLI, every compiler module, the
-# assembler and package tools and the ISA specification. Set BVM_ROOT to the
-# repository root before including. The host tests and the Zephyr sample share
-# this list so generated C is rebuilt whenever any of these inputs changes.
+# Shared repository inputs: the CLI, compiler modules, assembler and package
+# tools and the ISA specification. Static rules obtain the additional prelude
+# files from _bvm_lizpc_prelude; behavior rules do not read them. Set BVM_ROOT
+# to the repository root before including.
 file(GLOB BVM_LIZPC_FRONTEND_MODULES CONFIGURE_DEPENDS
     "${BVM_ROOT}/frontends/lizp/*.py")
 set(BVM_LIZPC_DEPENDS

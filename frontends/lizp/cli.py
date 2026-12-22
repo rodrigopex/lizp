@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .ir import Effects, Native
 from .lower import lower_sources
-from .macros import head
+from .macros import MACRO_TIERS, head
 from .native_build import (
     Output, analyze_build, native_signature, read_source, without_declarations, write_outputs,
 )
@@ -18,6 +18,7 @@ from .resolve import EntryBinding, FixtureExports, FixtureInterface
 from .vm_build import analyze_access, analyze_vm
 from .trait_build import analyze_trait
 from .static_build import analyze_static, write_static_header
+from .static_prelude import PreludeOptions, add_prelude_options, revision_valid
 
 
 C_IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9_]*\Z", re.ASCII)
@@ -135,7 +136,8 @@ def make_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParser
     parser.add_argument("--kconfig", type=Path, action="append", default=[],
                         help="resolved Kconfig snapshot for --emit static")
     parser.add_argument("--declarations", help="relative trusted C header for instance, non-trait package, or VM output")
-    parser.add_argument("--tier", choices=("builtins", "templates", "programmable"))
+    parser.add_argument("--tier", choices=MACRO_TIERS)
+    add_prelude_options(parser)
     parser.add_argument("--embedded-instance", metavar="NAME",
                         help="generated C instance name (required for instance output)")
     parser.add_argument("--trusted-embedded", action="store_true",
@@ -156,16 +158,23 @@ def analyze(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Analys
     """Validate options and compile without writing; usage errors go to parser.error."""
     if args.kconfig and args.emit != "static":
         parser.error("--kconfig requires --emit static")
+    if (args.no_prelude or args.prelude_revision is not None) and args.emit != "static":
+        parser.error("--no-prelude and --prelude-revision require --emit static")
+    if args.prelude_revision is not None and not revision_valid(args.prelude_revision):
+        parser.error("--prelude-revision requires a lowercase SHA-256 digest")
     if len(args.kconfig) > 1:
         parser.error("--kconfig may be given only once")
     if args.emit == "static":
-        if (args.declarations is not None or args.tier is not None
+        if (args.declarations is not None
                 or args.embedded_instance is not None or args.trusted_embedded
                 or args.trim_discarded_reloads or args.grant or args.trait is not None
                 or args.behavior is not None or args.behavior_source is not None
                 or args.vm_source):
-            parser.error("--emit static accepts only source and --out-dir, with optional --kconfig")
-        outputs, warnings = analyze_static(args.source, args.out_dir, kconfig=next(iter(args.kconfig), None))
+            parser.error("--emit static accepts only source and --out-dir, with optional --kconfig, --tier "
+                         "and --no-prelude or --prelude-revision")
+        outputs, warnings = analyze_static(args.source, args.out_dir, kconfig=next(iter(args.kconfig), None),
+                                           tier=args.tier or "builtins",
+                                           prelude=PreludeOptions(not args.no_prelude, args.prelude_revision))
         return Analysis(args.out_dir, outputs, tuple(warnings), static=True)
     if args.vm_source and args.emit != "vm-access":
         parser.error("--vm-source requires --emit vm-access")

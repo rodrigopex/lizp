@@ -29,7 +29,7 @@ Agreed direction:
 - `feat.label.member` reads public properties **and** constants.
   `:enabled` takes a Boolean expression and defaults to `nil` on features
   and groups; the implicit root has no switch. `:status` is not supported.
-- Schemas support single inheritance. Only `deffeature` takes `:extends`.
+- Schemas support single inheritance through `:include`.
   A `feature` selects its schema with `:compatible`, never another instance.
 - [C counts and iteration](lizp-static-c-api.md#count-and-iteration-by-schema)
   match only the exact `:compatible` schema, not its ancestors.
@@ -66,11 +66,12 @@ binding    := (defvar name expr [:type type])
 constant   := (defconst name expr [:type type])
 property   := (defprop name type
                 [:required t | :default expr] [:min expr] [:max expr])
-schema     := (deffeature qualified-name [:extends qualified-name] schema-form*)
+schema     := (deffeature qualified-name [:include qualified-name] schema-form*)
 instance   := (feature name :compatible qualified-name
                 [:label label] [:enabled expr] (:property expr)* node-form*)
 group      := (feature-group name [:label label] [:enabled expr] node-form*)
 assertion  := (assert expr)
+decl-group := (progn declaration-sequence-form*)
 control    := (progn form*) | (when expr form*)
             | (if expr form [form]) | (let ((name expr)*) form*)
             | (dotimes (name integer-literal) form*)
@@ -82,14 +83,27 @@ body forms; order among options is immaterial. Duplicate/unknown options
 are errors. `:compatible` is exactly one literal schema name, never an
 expression; labels and declaration names are literal identifiers.
 Omitting `:enabled` on either node form is equivalent to `:enabled nil`.
-`deffeature` itself must occur literally at top level, not under control.
+
+At static top level and in schema and node bodies, a direct `(progn ...)`
+splices its contents in place: no new scope, node, or value is introduced.
+Groups may be nested or empty. The resulting forms must be legal in the
+same sequence; a group cannot supply header options or make `deffeature`
+legal outside the top level. Elsewhere, including operands and the bodies
+of `if`, `when`, `let` and `dotimes`, `progn` remains a control form and
+keeps the ordinary expression and placement rules.
+
+The static prelude's `(defproperties (name type options...) ...)` expands
+into a `progn` of `defprop` forms in written order. Use it in schema bodies;
+groups may be empty or mixed with direct declarations. Expansion adds no
+scope and cannot put a property where `defprop` is illegal.
 
 | Form | Static top level | Schema body | Feature/group body | Control body |
 |---|---|---|---|---|
 | `deffeature` | Yes | No | No | No |
-| `defprop` | No | Literal direct form only | No | No |
+| `defprop` | No | Yes | No | No |
 | `feature`, `feature-group` | Yes | No | Yes | In top/node contexts only |
 | `defvar`, `defconst` | Yes | Yes | Yes | No |
+| `defmacro` (opt-in macro tier) | Yes | No | No | No |
 | `assert`, `setf`, scalar/control expressions | Yes | Yes | Yes | Yes |
 | Behavior, VM, native/import declarations | No | No | No | No |
 
@@ -101,6 +115,10 @@ feature name more than once is a duplicate-name error; there are no
 computed declaration names. Behaviors continue to use their existing
 grammar, not this matrix.
 
+For source-defined static macros, the [tier and expansion contract](lizp-static-metaprogramming.md)
+applies before this grammar. It does not introduce definitions in control
+bodies or turn literal positions into expressions.
+
 ## 3. Schemas, instances and visibility
 
 `deffeature` defines a literal schema template, not an instance or export.
@@ -110,8 +128,10 @@ untyped hierarchy container: no `:compatible` or property assignments.
 Features and groups may contain explicitly written features/groups.
 
 Each `defprop` declares or refines an immutable typed public member. The
-option names `compatible`, `extends`, `label`, `enabled` and `status` are
-reserved and cannot be public member names. With neither `:required t`
+option names `compatible`, `label`, `enabled` and `status` are
+reserved and cannot be public member names. `include` is not reserved:
+if the selected schema defines a property named `include`, a feature
+can assign it with `:include expr`. With neither `:required t`
 nor `:default` after inheritance, the property is optional and remains **absent**
 if not supplied; it does not become zero or `nil`. The two options are
 mutually exclusive; `:required nil` is not an alternative spelling.
@@ -160,9 +180,11 @@ Reads of present public members on disabled nodes are allowed.
 
 ### Single schema inheritance
 
-`:extends` names one literal parent schema before the body. The parent may
-be declared later or itself extend a schema. Reject unknown parents, repeated
-`:extends` and inheritance cycles, even for unused schemas. A schema chain
+`:include` names one literal parent schema immediately after the schema
+name. The parent may be declared later or itself include a schema.
+Old `:extends` headers are rejected; replace them with `:include`.
+Repeating `:include` is an error. Reject unknown parents and inheritance
+cycles, even for unused schemas. A schema chain
 describes **one** feature, not a parent node or a set of extra instances.
 It has no effect on labels, tree ancestry or `:enabled`.
 
@@ -172,7 +194,7 @@ It has no effect on labels, tree ancestry or `:enabled`.
   (defprop tx-buffer-size u32 :default 2048)
   (defconst total-buffer-size (+ rx-buffer-size tx-buffer-size)))
 
-(deffeature network.ethernet :extends network.interface
+(deffeature network.ethernet :include network.interface
   (defprop rx-buffer-size u32 :default 4096 :min 64)
   (defprop mtu u32 :default 1500))
 
@@ -450,8 +472,8 @@ An indirect structural dependency is also invalid:
 | `(defconst n feat.events.size)` | Error: private member |
 | A second label `events`, or instance constant `capacity` | Error: duplicate public identity/member |
 | A feature without `:compatible`, or with `:status nil` | Error: missing schema or unsupported option |
-| `(feature copy :compatible network.ethernet :extends ethernet)` or `(feature-group copy :extends ethernet)` | Error: only `deffeature` accepts `:extends` |
-| `(deffeature a :extends b)` and `(deffeature b :extends a)` | Error: inheritance cycle `a -> b -> a` |
+| `(deffeature copy :extends network.ethernet)` | Error: unknown schema option `:extends`; use `:include` |
+| `(deffeature a :include b)` and `(deffeature b :include a)` | Error: inheritance cycle `a -> b -> a` |
 | Refine `rx-buffer-size` in `network.ethernet` with `i32` or `:min 8` | Error: changed type or weakened minimum |
 | Redeclare `total-buffer-size` in `network.ethernet` | Error: inherited constant cannot be overridden |
 | `(when t (defconst n 1))` | Error: forbidden declaration context |
@@ -520,7 +542,7 @@ existing valid input.
 (deffeature service
   (defprop title string :default "")
   (defconst public-title title))
-(deffeature named-service :extends service
+(deffeature named-service :include service
   (defprop title string :default previous))
 (feature station :compatible named-service :label station :title profile)
 (feature fallback :compatible named-service :label fallback)
@@ -665,7 +687,7 @@ target code.
 
 **Status:** implemented in the host compiler and ordered static composition.
 
-`lizpc SOURCE --emit static [--kconfig PATH] --out-dir DIR` accepts at most
+`lizpc SOURCE --emit static [--kconfig PATH] [--tier TIER] --out-dir DIR` accepts at most
 one snapshot, relative to the invocation directory if not absolute. Other
 backends reject this option. Validate the [snapshot v1 wire
 contract](lizp-zephyr-static.md#snapshot-v1-cp4-and-cp5) in full if supplied,
@@ -686,7 +708,7 @@ literal such as a `dotimes` bound or format template. These position
 errors do not depend on snapshot contents. All non-static name rules
 remain unchanged.
 
-After reading, walk syntax in its grammatical context and replace references
+After reading and static macro expansion, walk syntax in its grammatical context and replace references
 only in expression positions with typed literal nodes (not text, source
 casts or context-inferred numerals). Do this **before** static semantic
 analysis and structural selection, even in unselected expressions and unused

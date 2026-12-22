@@ -12,7 +12,11 @@ from types import MappingProxyType
 from .reader import (
     STRING_VALUE_BYTES, Diagnostic, Limits, ListNode, Literal, Span, Symbol, read, scan,
 )
-from .scalar import ARITHMETIC, COMPARISONS, Cell, Scalar
+from .macros import MACRO_TIERS
+from .scalar import Cell, Scalar
+from .static_expand import STATIC_LIMITS, at_macro_use, expand_static
+from .static_prelude import PRELUDE_EXPORT, PreludeOptions
+from .static_syntax import Site, _Syntax, map_operands, property_value_positions
 from .static_values import STRING, StaticType, StaticValue, StringValue
 
 
@@ -292,11 +296,7 @@ class KconfigLiteral(Literal):
     value: StaticValue = field(repr=False)
 
 
-_Syntax = ListNode | Literal | Symbol
 _PREFIX = "kconfig."
-_SCALAR_FORMS = {"progn", "when", "if", "and", "or", "not", "i32", "u32", *ARITHMETIC, *COMPARISONS}
-_PROPERTY_VALUES = {":default", ":min", ":max"}
-_NODE_NON_VALUES = {":compatible", ":label", ":extends", ":status"}
 
 
 def _is_reference(node: _Syntax) -> bool:
@@ -311,25 +311,32 @@ class KconfigReference:
 
 
 def _reference(node: Symbol, snapshot: Snapshot | None,
-               observe: Callable[[KconfigReference], None] | None) -> KconfigLiteral:
+               observe: Callable[[KconfigReference], None] | None,
+               reject: Callable[[str, Span], None]) -> KconfigLiteral | None:
     key = (node.spelling or node.name)[len(_PREFIX):]
     record = snapshot.symbols.get(key) if snapshot is not None else None
     origin = KconfigOrigin(snapshot.path, key, snapshot.board, record) if record is not None else None
     if observe is not None:
         observe(KconfigReference(node.span, key, origin))
     if key.startswith("CONFIG_"):
-        raise Diagnostic("Kconfig reference must omit the CONFIG_ prefix", node.span)
+        reject("Kconfig reference must omit the CONFIG_ prefix", node.span)
+        return None
     if not _KEY.fullmatch(key):
-        raise Diagnostic("invalid Kconfig reference key", node.span)
+        reject("invalid Kconfig reference key", node.span)
+        return None
     if snapshot is None:
-        raise Diagnostic(f"Kconfig configuration unavailable for {key}; supply --kconfig", node.span)
+        reject(f"Kconfig configuration unavailable for {key}; supply --kconfig", node.span)
+        return None
     if record is None:
-        raise Diagnostic(f"unknown Kconfig symbol {key} in snapshot {snapshot.path}", node.span)
+        reject(f"unknown Kconfig symbol {key} in snapshot {snapshot.path}", node.span)
+        return None
     span = replace(node.span, kconfig=origin)
     if record.state == "unsupported":
-        raise Diagnostic(f"{origin.describe()} has an unsupported type", span)
+        reject(f"{origin.describe()} has an unsupported type", span)
+        return None
     if record.state == "unavailable":
-        raise Diagnostic(f"{origin.describe()} is unavailable ({record.reason})", span)
+        reject(f"{origin.describe()} is unavailable ({record.reason})", span)
+        return None
     assert record.value is not None
     return KconfigLiteral(record.value, span)
 
@@ -342,7 +349,9 @@ class Substitution:
 
 
 def substitute_kconfig(forms: Iterable[_Syntax], snapshot: Snapshot | None = None, *,
-                       observe: Callable[[KconfigReference], None] | None = None) -> Substitution:
+                       observe: Callable[[KconfigReference], None] | None = None,
+                       stop_at_bad_options: bool = False,
+                       complete_prelude: bool = False) -> Substitution:
     """Visit expression slots in bounded reader trees before semantic analysis.
 
     The evaluator remains responsible for checking grammar. Nothing in a name,
@@ -351,19 +360,19 @@ def substitute_kconfig(forms: Iterable[_Syntax], snapshot: Snapshot | None = Non
     references: list[KconfigLiteral] = []
     first_error = None
 
-    def reject(error: Diagnostic):
+    def reject(message: str, span: Span):
         nonlocal first_error
-        if observe is None:
-            raise error
+        # Editor observations continue after the first error. Do not format
+        # full traceback text for errors we will not retain or report.
         if first_error is None:
-            first_error = error
+            first_error = Diagnostic(message, span)
+            if observe is None:
+                raise first_error
 
-    def visit(node: _Syntax) -> _Syntax:
+    def visit(node: _Syntax, site: Site = Site.TOP, _levels: int = 0) -> _Syntax:
         if isinstance(node, Symbol) and _is_reference(node):
-            try:
-                ref = _reference(node, snapshot, observe)
-            except Diagnostic as error:
-                reject(error)
+            ref = _reference(node, snapshot, observe, reject)
+            if ref is None:
                 return node
             references.append(ref)
             return ref
@@ -374,70 +383,26 @@ def substitute_kconfig(forms: Iterable[_Syntax], snapshot: Snapshot | None = Non
         head = items[0]
         op, count = head.name, len(items)
         if _is_reference(head):
-            reject(Diagnostic("a Kconfig reference cannot be used as an operator", head.span))
+            reject("a Kconfig reference cannot be used as an operator", head.span)
         if op == "setf" and count > 1 and _is_reference(items[1]):
-            reject(Diagnostic("cannot assign to an immutable Kconfig input", items[1].span))
+            reject("cannot assign to an immutable Kconfig input", items[1].span)
         if op == "format" and count > 1 and _is_reference(items[1]):
-            reject(Diagnostic("format requires a written string literal template", items[1].span))
-
-        changes: dict[int, _Syntax] = {}
-        body = count
-
-        def operand(index: int):
-            child = items[index]
-            updated = visit(child)
-            if updated is not child:
-                changes[index] = updated
-
-        if op in _SCALAR_FORMS:
-            body = 1
-        elif op in ("setf", "defconst", "defvar") and count > 2:
-            operand(2)
-        elif op == "assert" and count > 1:
-            operand(1)
-            if count > 3 and isinstance(items[2], Symbol) and items[2].name == ":message":
-                operand(3)
-        elif op == "format":
-            body = 2
-        elif op == "deffeature":
-            body = 2
-            if count > 2 and isinstance(items[2], Symbol) and items[2].name.startswith(":"):
-                body = 4  # literal :extends and parent name
-        elif op == "defprop":
-            for i in range(3, count - 1, 2):
-                if isinstance(items[i], Symbol) and items[i].name in _PROPERTY_VALUES:
-                    operand(i + 1)
-        elif op in ("feature", "feature-group"):
-            body = 2
-            while body < count and isinstance(items[body], Symbol) and items[body].name.startswith(":"):
-                key = items[body].name
-                if body + 1 < count and (key == ":enabled" or
-                                         (op == "feature" and key not in _NODE_NON_VALUES)):
-                    operand(body + 1)
-                body += 2
-        elif op in ("let", "dotimes") and count > 1 and isinstance(items[1], ListNode):
-            body = 2
-            binder = items[1]
-            if op == "dotimes":
-                if len(binder.items) == 2 and _is_reference(binder.items[1]):
-                    reject(Diagnostic("dotimes bound must be a written integer literal", binder.items[1].span))
-            else:
-                rows = list(binder.items)
-                changed = False
-                for i, row in enumerate(rows):
-                    if isinstance(row, ListNode) and len(row.items) == 2:
-                        value = visit(row.items[1])
-                        if value is not row.items[1]:
-                            rows[i] = ListNode((row.items[0], value), row.span)
-                            changed = True
-                if changed:
-                    changes[1] = ListNode(tuple(rows), binder.span)
-
-        for index in range(body, count):
-            operand(index)
-        if not changes:
+            reject("format requires a written string literal template", items[1].span)
+        if complete_prelude and site is Site.SCHEMA and op == PRELUDE_EXPORT:
+            # Only classify the known public surface for completion. Do not
+            # execute an incomplete macro or substitute in any literal slot.
+            for row in items[1:]:
+                if isinstance(row, ListNode):
+                    for index in property_value_positions(row.items, 2, strict=True):
+                        visit(row.items[index], Site.EXPRESSION)
             return node
-        return ListNode(tuple(changes.get(i, child) for i, child in enumerate(items)), node.span)
+
+        return map_operands(node, site, visit, check_bound=check_bound,
+                            stop_at_bad_options=stop_at_bad_options)
+
+    def check_bound(node: _Syntax):
+        if _is_reference(node):
+            reject("dotimes bound must be a written integer literal", node.span)
 
     substituted = tuple(map(visit, forms))
     if first_error is not None:
@@ -445,13 +410,36 @@ def substitute_kconfig(forms: Iterable[_Syntax], snapshot: Snapshot | None = Non
     return Substitution(substituted, tuple(references), snapshot)
 
 
-def prepare_static_forms(forms: Iterable[_Syntax], kconfig: str | Path | None) -> Substitution:
-    """The shared build/replay preparation step, also usable without writing outputs."""
-    snapshot = None if kconfig is None else load_snapshot(kconfig)
-    return substitute_kconfig(forms, snapshot)
+def prepare_static_forms(forms: Iterable[_Syntax], kconfig: str | Path | Snapshot | None, *,
+                         tier: str = MACRO_TIERS[0], limits: Limits = STATIC_LIMITS,
+                         prelude: PreludeOptions = PreludeOptions(),
+                         observe: Callable[[KconfigReference], None] | None = None) -> Substitution:
+    """Expand one ordered input, then substitute typed Kconfig values.
+
+    If expansion fails, recover written reference observations for the editor
+    without executing macros or replacing the expansion diagnostic.
+    """
+    snapshot = kconfig if kconfig is None or isinstance(kconfig, Snapshot) else load_snapshot(kconfig)
+
+    def recover(written: Iterable[_Syntax]) -> None:
+        try:
+            substitute_kconfig(written, snapshot, observe=observe,
+                               stop_at_bad_options=True, complete_prelude=prelude.enabled)
+        except Diagnostic:
+            pass  # Recovery is for observations, not diagnostics.
+
+    try:
+        expanded = tuple(expand_static(forms, tier, limits, prelude,
+                                       on_source_error=recover if observe is not None else None))
+        return substitute_kconfig(expanded, snapshot, observe=observe)
+    except Diagnostic as error:
+        mapped = at_macro_use(error)
+        if mapped is error:
+            raise
+        raise mapped from error
 
 
-def completion_prefix(text: str, offset: int) -> tuple[str, int] | None:
+def completion_prefix(text: str, offset: int, *, prelude: bool = False) -> tuple[str, int] | None:
     """Exact key prefix and token end, if the cursor is in a reference slot.
 
     Parse only through the cursor, closing unfinished lists. The substitution
@@ -479,7 +467,7 @@ def completion_prefix(text: str, offset: int) -> tuple[str, int] | None:
         return None
     refs = []
     try:
-        substitute_kconfig(forms, observe=refs.append)
+        substitute_kconfig(forms, observe=refs.append, stop_at_bad_options=True, complete_prelude=prelude)
     except Diagnostic:
         pass
     if not any(ref.span.start == last.span.start for ref in refs):

@@ -122,7 +122,7 @@ behavior build or behavior declarations into a static build.
 (defconst application-memory 1152 :type u32)
 (deffeature memory.block
   (defprop size u32 :default application-memory :min 128))
-(deffeature memory.large-block :extends memory.block
+(deffeature memory.large-block :include memory.block
   (defprop size u32 :min 1024))
 (feature-group application :enabled t
   (feature buffers :compatible memory.large-block :label buffers :enabled t :size 2048
@@ -130,6 +130,12 @@ behavior build or behavior declarations into a static build.
     (assert (> payload 1024))))
 (defconst buffer-payload feat.buffers.payload)
 ```
+
+`:include` selects a single parent schema, not a parent feature. Replace old
+schema `:extends` headers with `:include`. `progn` groups declarations
+without introducing a scope at static top level or directly in schema and
+node bodies. Inside an expression or control body, `progn` keeps its usual
+sequencing rules.
 
 Use `(format "template" arg...)` to produce a string in a static expression.
 The [bounded Python-style subset](../../spec/lizp-static.md#format-cp3) accepts
@@ -230,10 +236,58 @@ reported before a schema body expression error on an earlier line.
 python3 -B tools/lizpc config.lizp --emit static --out-dir build/config
 ```
 
-Static mode accepts a single source, `--out-dir` and optional `--kconfig PATH`;
+Static mode accepts a single source, `--out-dir`, optional `--kconfig PATH`
+and optional `--tier builtins|templates|programmable` and `--no-prelude`;
 it rejects behavior, VM, trait, native-declaration, grant and optimization
 options rather than ignoring them. Use the CMake helper for multiple
 explicitly ordered files.
+
+The compiler-owned static prelude exports `defproperties` even in the
+default `builtins` tier:
+
+```lisp
+(deffeature queue
+  (defproperties
+    (capacity u32 :default 16)
+    (active bool :default t))
+  (defprop watermark u32))
+```
+
+Groups may be empty or mixed with direct properties; each row has the
+same syntax and semantics as a `defprop` without its operator. With the
+default recursion limit, a group accepts up to 19 simple rows. Split larger
+groups or use direct `defprop` declarations. The default tier does not
+allow user-defined macros. Opt in with `--tier templates`
+to define source-order templates, for example:
+
+```lisp
+(defmacro properties (&body declarations) `(progn ,@declarations))
+(deffeature queue
+  (properties
+    (defprop capacity u32 :default 16)
+    (defprop active bool :default t)))
+```
+
+`templates` only permits parameter references in quasiquote escapes;
+`programmable` uses the bounded host evaluator with static syntax helpers.
+Static definitions are legal only at static top level, including direct
+declaration groups. Macros do not rewrite static `when` or `dotimes`.
+
+In `programmable` static sources, `defun` defines a helper for macro
+evaluation, not static scalar evaluation. A helper takes required positional
+parameters and one body expression. A macro or helper sees only previously
+defined helpers; a helper also sees itself, subject to the evaluator limits.
+Compiler-owned prelude helpers are private. Static defaults, guards,
+initializers, assertions and `defconst` expressions cannot call these helpers
+directly.
+
+The compiler prelude and `programmable` static sources also support
+`defstruct`. The generated constructor, predicate, accessors and shallow
+copier operate only during macro evaluation. Records are immutable, can
+include an earlier record type, and must not appear in emitted syntax.
+For structure syntax, `symbolp`, `keywordp`, `consp`, symbol `eq` and
+located `error`, see the
+[static metaprogramming contract](../../spec/lizp-static-metaprogramming.md).
 
 `--kconfig` reads one resolved [snapshot v1](../../spec/lizp-zephyr-static.md#snapshot-v1-cp4-and-cp5)
 without a Zephyr installation. In static expressions, `kconfig.SERIAL` reads
@@ -254,10 +308,15 @@ python3 -B tools/lizpc build/config/lizp_combined.lizp --emit static \
   --kconfig build/resolved.json --out-dir build/replay
 ```
 
-The staged file retains the original source, not substituted values. Use
-the same snapshot to reproduce the generated header. The optional Kconfig
-parameter on the CMake helper and automatic Zephyr integration are separate
-checkpoints.
+The staged file retains the original source, not expanded forms or substituted
+values. Use the same tier, prelude mode/revision and snapshot to reproduce the
+header. `bvm_lizp_static()` accepts `TIER` and `NO_PRELUDE`; its
+[command record](../../spec/lizp-commands-v1.md#build-side-static-compositions)
+contains the flags for pinned `lizpc` replay. Automatic Zephyr static
+registration uses the default tier and prelude. Keep `stdlib/prelude.lizp`
+with the frontend when distributing the in-tree compiler. If installing a
+replacement that preserves its file timestamps, explicitly reconfigure
+the build; CMake uses timestamps to schedule its content check.
 
 Include `build/config/lizp_generated.h` from C11 code. `LZ_CONST(name)`
 expands to a present constant value and `LZ_CONST_EXISTS(name)` tests

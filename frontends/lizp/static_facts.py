@@ -6,6 +6,14 @@ from .reader import Span
 from .static_values import StaticType
 
 
+def placement(span: Span | None) -> tuple:
+    if span is None:
+        return ()
+    # Source spans compare by physical coordinates. Expanded occurrences
+    # additionally carry a distinct object for each placement in the AST.
+    return span, span.fragment, id(span) if span.trace else None
+
+
 @dataclass(frozen=True, slots=True)
 class StaticReference:
     span: Span
@@ -24,14 +32,14 @@ class StaticFacts:
         self.evaluated = {}
 
     def add(self, span, name, kind, typ, *, value=None, target=None, instance=None, indices=()):
-        site = span, span.fragment, name, kind
+        site = placement(span), name, kind
         fact = StaticReference(span, name, kind, typ if isinstance(typ, StaticType) else None,
                                value, target, instance, indices)
         if value is None and instance is None and not indices:
             self.checked[site] = fact
         else:
             # Memoized values can be reached through several dependency paths.
-            origin = instance, instance.fragment if instance is not None else None, indices
+            origin = placement(instance), indices
             found = self.evaluated.setdefault(site, {})
             if value is not None or origin not in found:
                 found[origin] = fact

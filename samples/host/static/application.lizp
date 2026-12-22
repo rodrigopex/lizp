@@ -7,8 +7,9 @@
 (assert (= application-memory 1152))
 
 (feature-group diagnostics
-  (feature debug :compatible messaging.queue :label debug :enabled t
-    :capacity 1 :item-size 4))
+  (progn
+    (feature debug :compatible messaging.queue :label debug :enabled t
+      :capacity 1 :item-size 4)))
 (feature spare :compatible messaging.queue :label spare :capacity 2
   (defconst slot-count capacity :type u32))
 (when nil

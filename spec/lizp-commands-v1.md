@@ -43,10 +43,13 @@ UTF-8 JSON, one object:
 | `commands` | Every `lizpc` invocation, in CMake call order. May be empty. |
 | `directory` | Absolute working directory of the invocation. Relative paths in `arguments` resolve against it. |
 | `arguments` | Exactly the argument list `lizpc` receives, without the interpreter or `tools/lizpc` path. |
-| `inputs` | Absolute paths of every `.lizp` file the invocation reads: the positional source plus any `--trait`, `--behavior-source` and `--vm-source`. Unique, in argument order. |
+| `inputs` | Absolute application `.lizp` paths: the positional source plus any `--trait`, `--behavior-source` and `--vm-source`. Unique, in argument order. |
 
 `--declarations` names a C header that generated code includes; `lizpc` does
 not read it, so it is not an input.
+For static invocations, `arguments` includes the effective `--tier` and
+either `--prelude-revision SHA256` or `--no-prelude`. The prelude is a
+compiler dependency, not an application source listed in `inputs`.
 
 ## Build-side static compositions
 
@@ -62,7 +65,9 @@ The build helper `bvm_lizp_static()` can also record an optional top-level
       "directory": "/abs/build",
       "sources": ["/abs/app/start.lizp", "/abs/app/add.lizp",
                   "/abs/app/add.lizp", "/abs/app/export.lizp"],
-      "out_dir": "/abs/build/generated"
+      "out_dir": "/abs/build/generated",
+      "tier": "builtins",
+      "prelude": false
     }
   ]
 }
@@ -78,6 +83,28 @@ The language server checks these sources in recorded order and uses unsaved
 text overrides for every occurrence. Standalone CLI replay uses the staged
 file as the single `lizpc` source; it does not preserve per-fragment editor
 overrides.
+
+A composition records its effective `tier`: `builtins`, `templates` or
+`programmable`. Older records may omit the field (implicit `builtins`).
+`prelude` is a Boolean. When true, it requires `prelude_revision`, a
+lowercase 64-digit SHA-256 digest of the ordered compiler-owned input.
+When false (`bvm_lizp_static(NO_PRELUDE ...)`), the revision must be absent.
+Legacy compositions without either field are analyzed without prelude
+exports, matching builds from before the static prelude was introduced.
+Neither field accepts a path. To replay with
+`lizpc`, pass `--tier` and either `--prelude-revision` with the recorded
+digest (true), or `--no-prelude` (false/legacy), along with the same snapshot.
+Regenerate the build record if the digest does not match the installed
+prelude. The editor rechecks the compiler input and never uses unsaved
+buffers for its contents.
+
+CMake registers the ordered files as configure and generation dependencies
+and computes their content revision when it configures. A normal edit
+triggers incremental regeneration. As with other CMake inputs, replacing
+files while preserving their timestamps requires an explicit configure
+(`cmake -S ... -B ...` or `west build --cmake`) before using generated
+outputs. Editor analysis and pinned replay compare content and report a
+mismatch even when timestamps are unchanged.
 
 ## Consumer rules
 

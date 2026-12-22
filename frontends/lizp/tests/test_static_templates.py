@@ -26,7 +26,7 @@ class StaticTemplateTests(unittest.TestCase):
     def test_reverse_order_inheritance_and_distinct_global_captures(self):
         source = """\
 (defvar mark 5 :type u32)
-(deffeature net.child :extends net.parent
+(deffeature net.child :include net.parent
   (defprop width u32 :min (let ((copy mark)) copy))
   (defprop dependent u32 :default inherited)
   (defvar private (+ later inherited))
@@ -121,13 +121,13 @@ class StaticTemplateTests(unittest.TestCase):
              "read-only assignment target: global", "global", 1),
             ("(deffeature demo (defprop item i32) (when nil (setf item 1)))",
              "read-only assignment target: item", "item", 1),
-            ("(deffeature child :extends base (setf public nil))\n"
+            ("(deffeature child :include base (setf public nil))\n"
              "(deffeature base (defconst public t))",
              "read-only assignment target: public", "public", 0),
-            ("(deffeature child :extends base (defconst use secret))\n"
+            ("(deffeature child :include base (defconst use secret))\n"
              "(deffeature base (defvar secret 1))",
              "unknown static name: secret", "secret", 0),
-            ("(deffeature child :extends base (defprop derived i32))\n"
+            ("(deffeature child :include base (defprop derived i32))\n"
              "(deffeature base (defconst use derived))",
              "unknown static name: derived", "derived", 1),
             ("(deffeature demo (defprop prop i32 :max later))\n(defconst later 16)",
@@ -152,28 +152,28 @@ class StaticTemplateTests(unittest.TestCase):
             ("(deffeature demo (defprop p i32 :min 8 :max 7))", "empty bounds", "7"),
             ("(deffeature demo (defprop p i32 :max 5 :default 6))", "default.*violates :max", "6"),
             ("(deffeature base (defprop p i32 :min 3 :max 8))\n"
-             "(deffeature child :extends base (defprop p i32 :min 1))",
+             "(deffeature child :include base (defprop p i32 :min 1))",
              "cannot weaken inherited :min", "1"),
-            ("(deffeature child :extends base (defprop p i32 :max 9))\n"
+            ("(deffeature child :include base (defprop p i32 :max 9))\n"
              "(deffeature base (defprop p i32 :max 8))",
              "cannot weaken inherited :max", "9"),
             ("(deffeature base (defprop p i32 :max 8))\n"
-             "(deffeature child :extends base (defprop p i32 :min 9))", "empty bounds", "9"),
+             "(deffeature child :include base (defprop p i32 :min 9))", "empty bounds", "9"),
             ("(deffeature base (defprop p i32 :max 8 :default 8))\n"
-             "(deffeature child :extends base (defprop p i32 :max 7))",
+             "(deffeature child :include base (defprop p i32 :max 7))",
              "default.*violates :max", "7"),
             ("(deffeature base (defprop p i32 :max 8 :default 8))\n"
-             "(deffeature child :extends base (defprop p i32 :max 7 :default 6))",
+             "(deffeature child :include base (defprop p i32 :max 7 :default 6))",
              None, None),
             ("(deffeature base (defprop p i32 :max 8 :default 8))\n"
-             "(deffeature child :extends base (defprop p i32 :max 7 :required t))",
+             "(deffeature child :include base (defprop p i32 :max 7 :required t))",
              None, None),
             ("(deffeature base (defprop p i32 :min 3) (defprop flag i32))\n"
-             "(deffeature child :extends base (defprop p i32 :min flag))\n"
-             "(deffeature leaf :extends child (defprop p i32 :min 1))",
+             "(deffeature child :include base (defprop p i32 :min flag))\n"
+             "(deffeature leaf :include child (defprop p i32 :min 1))",
              "cannot weaken inherited :min", "1"),
             ("(deffeature base (defprop p i32 :max 8) (defprop cap i32))\n"
-             "(deffeature child :extends base (defprop p i32 :max cap :default 9))",
+             "(deffeature child :include base (defprop p i32 :max cap :default 9))",
              "default.*violates :max", "9"),
         )
         for source, error, highlight in cases:
@@ -225,14 +225,14 @@ class StaticTemplateTests(unittest.TestCase):
                 with self.assertRaisesRegex(Diagnostic, f"static evaluation {name} limit exceeded") as caught:
                     self.evaluate(scalar + "\n" + template, limits=limits)
                 self.assertEqual(caught.exception.span.source, SOURCE)
-        chain = "(deffeature base)\n(deffeature child :extends base)\n(deffeature leaf :extends child)"
+        chain = "(deffeature base)\n(deffeature child :include base)\n(deffeature leaf :include child)"
         self.assert_error(chain, "static schema inheritance depth limit exceeded", "child",
                           occurrence=1, limits=EvalLimits(depth=2))
 
     def test_inherited_constraint_cache_hits_and_deferred_misses_charge_work(self):
         for operand, work in (("1", 75), ("p", 77)):
             source = (f"(deffeature b (defprop p i32 :min {operand} :max 9 :default 8))\n"
-                      "(deffeature c :extends b (defprop p i32))")
+                      "(deffeature c :include b (defprop p i32))")
             with self.subTest(operand=operand):
                 self.evaluate(source, limits=EvalLimits(work=work))
                 self.assert_error(source, "static evaluation work limit exceeded", "8",
@@ -241,11 +241,11 @@ class StaticTemplateTests(unittest.TestCase):
     def test_schema_index_errors_precede_local_checking(self):
         self.assert_error("unknown\n(deffeature duplicate)\n(deffeature duplicate)",
                           "duplicate schema: duplicate", "duplicate", occurrence=1)
-        self.assert_error("(deffeature child :extends missing)\n(assert unknown)",
+        self.assert_error("(deffeature child :include missing)\n(assert unknown)",
                           "unknown parent schema: missing", "missing")
         self.assert_error("(deffeature a (assert template-name))\n(assert global-name)",
                           "unknown static name: global-name", "global-name")
-        self.assert_error("(deffeature child :extends base (assert child-name))\n"
+        self.assert_error("(deffeature child :include base (assert child-name))\n"
                           "(deffeature base (assert base-name))",
                           "unknown static name: base-name", "base-name")
 

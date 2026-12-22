@@ -17,6 +17,7 @@ from .static_schema import (
     _BINDINGS, _NODES, _OTHER_DECLARATIONS, _Position, _children, _head, _keyword,
     _schema_name,
 )
+from .static_syntax import DeclarationSite, PROPERTY_FORMS, SCHEMA_FORMS, declaration_sequence
 
 
 _MAX_NODES = 4096
@@ -32,7 +33,7 @@ class NodeDecl:
     label: Symbol | None
     enabled: _SYNTAX | None  # None means omitted, not an evaluated flag
     assignments: Mapping[str, PropertyOption]  # canonical property names, in option order
-    body: tuple[_SYNTAX, ...]
+    body: tuple[_SYNTAX, ...]  # written sequence, retained for context and evaluator checks
 
 
 def _literal_name(node: _SYNTAX, role: str) -> Symbol:
@@ -59,8 +60,6 @@ def _parse_node(form: ListNode, head: Symbol, schemas: Mapping[str, ResolvedSche
         first = options.get(key)
         if first is not None:
             raise DuplicateDeclaration(f"node option: {key}", keyword.span, first.keyword.span)
-        if key == ":extends":
-            raise Diagnostic("only deffeature accepts :extends", keyword.span)
         if group and key not in (":label", ":enabled"):
             raise Diagnostic(f"option is not allowed on a feature-group: {key}", keyword.span)
         if key == ":status":
@@ -131,12 +130,15 @@ class NodeSyntax:
         return id(form) in self._structural
 
 
-def index_node_syntax(forms: Iterable[_SYNTAX], schemas: Mapping[str, ResolvedSchema], *,
-                      budget: _Budget) -> NodeSyntax:
+def index_node_syntax(sites: Iterable[DeclarationSite], schemas: Mapping[str, ResolvedSchema], *,
+                      budget: _Budget, removed_head: tuple[int, Span] | None = None) -> NodeSyntax:
     """Index original source sites after indexing and resolving all schemas.
 
     The caller supplies the same invocation budget used for schema setup.
-    Registered schema bodies have already received their placement check.
+    Top-level groups have already been spliced and registered schema
+    bodies have already received their placement check. ``removed_head``
+    gives the position and span of the first removed top-level group head
+    that exceeds this syntax index's depth limit, if any.
     All other scopes are visited, even zero-trip and unselected control
     bodies. The scalar checker still owns scalar grammar, names and types.
     """
@@ -159,14 +161,14 @@ def index_node_syntax(forms: Iterable[_SYNTAX], schemas: Mapping[str, ResolvedSc
             for key, option in options.items():
                 if key not in (":compatible", ":label"):
                     visit(option.operand, depth + 1, _Site.EXPRESSION)
-            for child in decl.body:
+            for child, level in declaration_sequence(decl.body, budget, depth + 1, check_head_depth=True):
                 if _keyword(child):
                     raise Diagnostic("node options must precede the body", child.span)
-                visit(child, depth + 1, _Site.NODE)
+                visit(child, level, _Site.NODE)
             return True
-        if op == "deffeature":
+        if op in SCHEMA_FORMS:
             if site is not _Site.TOP:
-                raise Diagnostic("deffeature must be a direct top-level declaration", head.span)
+                raise Diagnostic(f"{op} must be a direct top-level declaration", head.span)
             # Skip only a known, already checked schema site, not just any
             # declaration that happens to have a matching name.
             name = form.items[1] if len(form.items) > 1 else None
@@ -174,8 +176,8 @@ def index_node_syntax(forms: Iterable[_SYNTAX], schemas: Mapping[str, ResolvedSc
             if schema is None or schema.declaration.form is not form:
                 raise Diagnostic("expected a registered top-level schema declaration", form.span)
             return False
-        if op == "defprop":
-            raise Diagnostic("defprop must be a direct schema member declaration", head.span)
+        if op in PROPERTY_FORMS:
+            raise Diagnostic(f"{op} must be a direct schema member declaration", head.span)
         if op in _OTHER_DECLARATIONS:
             raise Diagnostic(f"{op} is not permitted in static source", head.span)
         if op in _BINDINGS and site not in (_Site.TOP, _Site.NODE):
@@ -194,8 +196,16 @@ def index_node_syntax(forms: Iterable[_SYNTAX], schemas: Mapping[str, ResolvedSc
             structural[id(form)] = form
         return contains_node
 
-    for form in forms:
-        visit(form, 1, _Site.TOP)
+    def check_removed_head(index):
+        if removed_head is not None and removed_head[0] == index:
+            budget.visit(removed_head[1], budget.depth + 1)
+
+    count = 0
+    for form, depth in sites:
+        check_removed_head(count)
+        visit(form, depth, _Site.TOP)
+        count += 1
+    check_removed_head(count)
     return NodeSyntax(MappingProxyType(declarations), MappingProxyType(structural), budget)
 
 

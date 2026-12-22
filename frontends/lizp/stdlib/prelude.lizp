@@ -1,0 +1,8 @@
+; Compiler-owned macros for static configuration.
+(defmacro defproperties (&rest properties)
+  (labels ((expand (slots)
+             (if (null slots)
+                 nil
+                 (cons (cons 'defprop (car slots))
+                       (expand (cdr slots))))))
+    (cons 'progn (expand properties))))

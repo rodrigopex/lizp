@@ -117,6 +117,30 @@ function(_bvm_lizpc_protect_paths base)
     endforeach()
 endfunction()
 
+# Static rules pin the exact distributed bytes both in their invocation and
+# their editor record. Read the compiler-owned manifest to keep one path list.
+function(_bvm_lizpc_prelude revision_out paths_out)
+    set(manifest "${BVM_ROOT}/frontends/lizp/static_prelude.py")
+    execute_process(
+        COMMAND "${Python3_EXECUTABLE}" -B -m frontends.lizp.static_prelude
+        WORKING_DIRECTORY "${BVM_ROOT}"
+        RESULT_VARIABLE status OUTPUT_VARIABLE metadata ERROR_VARIABLE error)
+    if(NOT status STREQUAL "0")
+        message(FATAL_ERROR "bvm_lizpc: cannot identify static prelude (${status}): ${error}")
+    endif()
+    string(JSON revision GET "${metadata}" revision)
+    string(JSON count LENGTH "${metadata}" paths)
+    math(EXPR last "${count} - 1")
+    set(paths "")
+    foreach(index RANGE 0 ${last})
+        string(JSON path GET "${metadata}" paths ${index})
+        list(APPEND paths "${path}")
+    endforeach()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${manifest}" ${paths})
+    set(${revision_out} "${revision}" PARENT_SCOPE)
+    set(${paths_out} "${paths}" PARENT_SCOPE)
+endfunction()
+
 function(bvm_lizpc)
     cmake_parse_arguments(PARSE_ARGV 0 arg "" "WORKING_DIRECTORY"
                           "OUTPUT;BYPRODUCTS;ARGS;INPUTS;DEPENDS")
@@ -151,6 +175,41 @@ function(bvm_lizpc)
 
     get_filename_component(BVM_ROOT "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/.." ABSOLUTE)
     include("${BVM_ROOT}/cmake/bvm_lizpc_depends.cmake")
+    set(prelude_paths "")
+    # Add compiler-owned static flags within the option prefix, not after
+    # an end-of-options separator preceding the application's source.
+    list(FIND arg_ARGS "--" options_end)
+    if(options_end EQUAL -1)
+        list(LENGTH arg_ARGS options_end)
+    endif()
+    list(SUBLIST arg_ARGS 0 ${options_end} options)
+    set(emit "")
+    set(emit_value FALSE)
+    foreach(option IN LISTS options)
+        if(emit_value)
+            set(emit "${option}")
+            set(emit_value FALSE)
+        elseif(option STREQUAL "--emit")
+            set(emit_value TRUE)
+        elseif(option MATCHES "^--emit=(.*)$")
+            set(emit "${CMAKE_MATCH_1}")
+        endif()
+    endforeach()
+    if(emit STREQUAL "static")
+        set(static_args "")
+        if(NOT "--no-prelude" IN_LIST options)
+            _bvm_lizpc_prelude(prelude_revision prelude_paths)
+            if(NOT "${options}" MATCHES "(^|;)--prelude-revision(;|=)")
+                list(APPEND static_args --prelude-revision "${prelude_revision}")
+            endif()
+        endif()
+        if(NOT "${options}" MATCHES "(^|;)--tier(;|=)")
+            list(APPEND static_args --tier builtins)
+        endif()
+        if(static_args)
+            list(INSERT arg_ARGS ${options_end} ${static_args})
+        endif()
+    endif()
     set(byproducts "")
     if(arg_BYPRODUCTS)
         set(byproducts BYPRODUCTS ${arg_BYPRODUCTS})
@@ -159,7 +218,7 @@ function(bvm_lizpc)
         OUTPUT ${arg_OUTPUT}
         ${byproducts}
         COMMAND "${Python3_EXECUTABLE}" -B "${BVM_ROOT}/tools/lizpc" ${arg_ARGS}
-        DEPENDS ${inputs} ${arg_DEPENDS} ${BVM_LIZPC_DEPENDS}
+        DEPENDS ${inputs} ${arg_DEPENDS} ${BVM_LIZPC_DEPENDS} ${prelude_paths}
         WORKING_DIRECTORY "${directory}"
         VERBATIM)
 

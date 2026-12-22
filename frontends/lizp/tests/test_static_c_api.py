@@ -265,7 +265,7 @@ int main(void)
         self.generate(
             "(deffeature base (defprop capacity u32 :default 17) "
             "(defconst bytes (* capacity 2) :type u32))\n"
-            "(deffeature derived :extends base (defprop extra u32 :default 3))\n"
+            "(deffeature derived :include base (defprop extra u32 :default 3))\n"
             "(feature instance :compatible derived :label instance)\n")
         self.compile_and_run(
             '#include "lizp_generated.h"\n'
@@ -333,7 +333,7 @@ int main(void)
             ("(feature-group first :label rx-queue)\n"
              "(feature-group second :label rx_queue)\n", "label key collision"),
             ("(deffeature base (defprop rx-queue u32))\n"
-             "(deffeature derived :extends base (defprop rx_queue u32))\n"
+             "(deffeature derived :include base (defprop rx_queue u32))\n"
              "(feature node :compatible derived)\n", "public member key collision"),
         ):
             with self.subTest(source=source):

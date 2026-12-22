@@ -10,6 +10,7 @@ commands refer to the reconstructed study tree, not the v0.1.0 checkout.
 | [Performance](performance/README.md) | [Board comparison and JIT findings](performance/tests/benchmarks/RESULTS.md), workloads, Lua controls, timing tools, private ISA and compiler experiments. |
 | [Macro prototype](lizp-macro-experiment/README.md) | The original Python expander, 39 migration fixtures and [Python/SBCL comparison](lizp-macro-experiment/REPORT.md). The production compiler does not import it. |
 | [History](history/PLAN.md) | The former [architecture](history/PROJECT.md), phase records, [type design](history/TYPE_SYSTEM.md), [static configuration](history/STATIC_CONFIGURATION.md) and [proposals](history/spec/). Historical statements of status or priority are not release commitments. |
+| [Lizp static prelude](history/lizp-prelude/lizp-prelude-roadmap.md) | Implementation checkpoints, [resource measurements](history/lizp-prelude/lizp-static-resource-evidence.md), and the [schema parser trial decision](history/lizp-prelude/lizp-prelude-cp5b-decision.md). |
 | Compiler and verification notes | [Compiler internals](history/lizp-compiler.md), [C binding cases](history/spec/native-manifest-v1.md), [wire vectors](history/spec/package-v1-vectors.md) and [host replay](history/host-replay.md). |
 | Zephyr records | [Setup test](history/zephyr-setup.md), [counter memory comparison](history/zephyr-counters.md) and [sleep qualification](history/zephyr-msleep.md). |
 

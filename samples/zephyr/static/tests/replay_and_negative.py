@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import pathlib
 import re
 import subprocess
@@ -32,9 +33,20 @@ def main() -> int:
     if not all(path.is_file() for path in (snapshot, combined, header)):
         print(f"required current build outputs missing under {generated}", file=sys.stderr)
         return 2
+    try:
+        database = json.loads((build / "lizp_commands.json").read_bytes())
+        record, = (row for row in database["static_compositions"] if row["out_dir"] == str(generated))
+        if record["kconfig"] != str(snapshot) or type(record["prelude"]) is not bool:
+            raise ValueError("unexpected static composition context")
+        macro_args = ["--tier", record["tier"]]
+        macro_args += (["--prelude-revision", record["prelude_revision"]]
+                       if record["prelude"] else ["--no-prelude"])
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        print(f"cannot replay static composition record: {exc}", file=sys.stderr)
+        return 2
     replay = run(
         [sys.executable, "-B", str(compiler), str(combined), "--emit", "static",
-         "--kconfig", str(snapshot), "--out-dir", str(replay_dir)],
+         "--kconfig", str(snapshot), "--out-dir", str(replay_dir), *macro_args],
         cwd=repo,
     )
     if replay.returncode != 0:

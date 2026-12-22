@@ -5,6 +5,9 @@ import json
 import os
 import stat
 
+from ..macros import MACRO_TIERS
+from ..static_prelude import PreludeOptions, revision_valid
+
 FILE_NAME = "lizp_commands.json"
 
 
@@ -15,6 +18,12 @@ class Command:
     inputs: tuple[str, ...]
     origin: str
 
+    @property
+    def uses_prelude(self) -> bool:
+        return "--no-prelude" not in self.arguments and (
+            "--emit=static" in self.arguments
+            or ("--emit", "static") in zip(self.arguments, self.arguments[1:]))
+
 
 @dataclass(frozen=True)
 class StaticComposition:
@@ -23,6 +32,12 @@ class StaticComposition:
     out_dir: str
     origin: str
     kconfig: str | None = None
+    tier: str = "builtins"
+    prelude: PreludeOptions = PreludeOptions(False)
+
+    @property
+    def uses_prelude(self) -> bool:
+        return self.prelude.enabled
 
     @property
     def identity(self) -> tuple[str, str]:
@@ -104,11 +119,16 @@ def load(path: str) -> tuple[tuple[BuildContext, ...], tuple[str, ...]]:
         if (not isinstance(entry, dict) or not _absolute(entry.get("directory"))
                 or not _absolute(entry.get("out_dir")) or not _strings(entry.get("sources"))
                 or not entry["sources"] or not all(map(_absolute, entry["sources"]))
+                or entry.get("tier", "builtins") not in MACRO_TIERS
+                or type(entry.get("prelude", False)) is not bool
+                or (not revision_valid(entry.get("prelude_revision")) if entry.get("prelude", False)
+                    else "prelude_revision" in entry)
                 or ("kconfig" in entry and not _absolute(entry["kconfig"]))):
             problems.append(f"{path}: static composition {index} is malformed and was skipped")
             continue
         composition = StaticComposition(entry["directory"], tuple(entry["sources"]),
-                                        entry["out_dir"], path, entry.get("kconfig"))
+                                        entry["out_dir"], path, entry.get("kconfig"), entry.get("tier", "builtins"),
+                                        PreludeOptions(entry.get("prelude", False), entry.get("prelude_revision")))
         if composition.identity in seen_outputs:
             problems.append(f"{path}: static composition {index} repeats an output directory and was skipped")
             continue

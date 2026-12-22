@@ -12,7 +12,6 @@ import argparse
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from itertools import chain
 from pathlib import Path
 
 from . import facts as _facts
@@ -21,7 +20,8 @@ from .native_build import source_overrides
 from .reader import Diagnostic, Span
 from .static_compose import stage
 from .static_facts import StaticFacts, StaticReference
-from .static_kconfig import KconfigReference, Snapshot, SnapshotInput, load_snapshot, substitute_kconfig
+from .static_kconfig import KconfigReference, Snapshot, SnapshotInput, load_snapshot, prepare_static_forms
+from .static_prelude import PreludeOptions
 
 
 @dataclass(frozen=True)
@@ -164,13 +164,15 @@ def check(arguments: Sequence[str], *, directory: str | Path,
 def check_static(sources: Sequence[str | Path], *, directory: str | Path,
                  output_dir: str | Path,
                  kconfig: str | Path | None = None,
+                 tier: str = "builtins",
+                 prelude: PreludeOptions = PreludeOptions(),
                  overrides: Mapping[str, str] | None = None) -> tuple[Issue, ...]:
     """Check a build-side composition in memory, with paths relative to ``directory``."""
     directory = Path(directory).absolute()
     try:
         with source_overrides(_absolute_overrides(directory, overrides)):
             staged = stage([directory / path for path in sources], directory / output_dir,
-                           kconfig=None if kconfig is None else directory / kconfig)
+                           kconfig=None if kconfig is None else directory / kconfig, tier=tier, prelude=prelude)
             _, warnings = staged.analyze()
     except (OSError, ValueError) as exc:
         return (_error(directory, exc),)
@@ -179,6 +181,8 @@ def check_static(sources: Sequence[str | Path], *, directory: str | Path,
 
 def inspect_static(sources: Sequence[str | Path], *, directory: str | Path,
                    output_dir: str | Path, kconfig: str | Path | None = None,
+                   tier: str = "builtins",
+                   prelude: PreludeOptions = PreludeOptions(),
                    overrides: Mapping[str, str] | None = None,
                    snapshot_input: SnapshotInput | None = None) -> StaticAnalysis:
     """Check one composition, retaining observations even when analysis stops.
@@ -201,11 +205,11 @@ def inspect_static(sources: Sequence[str | Path], *, directory: str | Path,
     try:
         with source_overrides(_absolute_overrides(directory, overrides)):
             staged = stage([directory / path for path in sources], directory / output_dir,
-                           kconfig=snapshot_path)
+                           kconfig=snapshot_path, tier=tier, prelude=prelude)
             try:
-                prepared = substitute_kconfig(
-                    chain.from_iterable(part.forms for part in staged.origins),
-                    snapshot, observe=references.append)
+                prepared = prepare_static_forms(staged.forms(), snapshot, tier=staged.tier,
+                                                limits=staged.limits, prelude=staged.prelude,
+                                                observe=references.append)
             except Diagnostic:
                 if not unavailable:
                     raise

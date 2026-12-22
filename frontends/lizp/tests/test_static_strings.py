@@ -97,7 +97,7 @@ class StaticStringTests(unittest.TestCase):
   (defprop title string :default "")
   (defprop optional string)
   (defconst public-title title))
-(deffeature named-service :extends service (defprop title string :default previous))
+(deffeature named-service :include service (defprop title string :default previous))
 (feature-group services :label services
   (defconst banner profile)
   (feature station :label station :compatible named-service :title profile)

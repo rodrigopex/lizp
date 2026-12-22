@@ -204,7 +204,7 @@ class StaticBuildTests(unittest.TestCase):
         header = self.output / "lizp_generated.h"
         baseline = header.read_bytes()
         self.assertEqual(self.run_cli(
-            "(deffeature board.demo :extends board.base (defprop sample u32 :min 3))\n"
+            "(deffeature board.demo :include board.base (defprop sample u32 :min 3))\n"
             "(defconst board_demo 7 :type u32)\n"
             "(deffeature board.base (defprop sample u32 :default board_demo :max 9)\n"
             "  (defconst private-to-header sample) (assert nil))\n"
@@ -233,7 +233,7 @@ class StaticBuildTests(unittest.TestCase):
         issues = check(args, directory=self.root, overrides={source.name: valid})
         self.assertEqual(issues, ())
         cases = (
-            ("(deffeature child :extends parent (defprop sample i32 :min 4))",
+            ("(deffeature child :include parent (defprop sample i32 :min 4))",
              "default for property sample violates :min", 60),
             ("(assert nil)", "static assertion failed", 9),
             ("(deffeature un.used)\n(deffeature un_used)",

@@ -28,9 +28,9 @@ def uri(path: Path) -> str:
 
 
 class Client:
-    def __init__(self, encodings=None):
+    def __init__(self, encodings=None, *, server=SERVER):
         self.process = subprocess.Popen(
-            [sys.executable, "-B", str(SERVER)], stdin=subprocess.PIPE,
+            [sys.executable, "-B", str(server)], stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.messages: queue.Queue = queue.Queue()
         self.diagnostics: dict[str, list] = {}

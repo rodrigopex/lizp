@@ -1,6 +1,6 @@
 """Check and evaluate static reader forms, without behavior lowering."""
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from itertools import chain
 from typing import TYPE_CHECKING
@@ -9,19 +9,20 @@ if TYPE_CHECKING:
     from .static_instances import StaticNodeResult
 
 from .reader import (
-    FLOAT, INTEGER, STATIC_STRINGS_ONLY, SYMBOL, TOKEN_LENGTH_LIMIT, Diagnostic, Limits, ListNode,
-    Literal, Span, Symbol,
+    FLOAT, INTEGER, STATIC_STRINGS_ONLY, SYMBOL, TOKEN_LENGTH_LIMIT, Diagnostic, Fresh,
+    FreshIdentity, Limits, ListNode, Literal, Span, Symbol,
 )
 from .scalar import (
     ARITHMETIC, COMPARISONS, DEFAULT_INTEGER_TYPE, INTEGER_TYPES, LIMIT_VALUES, SCALAR_NAMES,
     Cell, Scalar, integer_binary, integer_cast, literal, representable_integer_types,
 )
 from .static_diagnostics import (
-    AssertionOperands, assertion_message, assertion_message_error, bounded_text, location,
+    AssertionOperands, _StaticWarning, assertion_message, assertion_message_error, bounded_text, location,
 )
 from .static_format import MAX_ARGUMENTS, parse as parse_format
 from .static_kconfig import KconfigLiteral
 from .static_facts import StaticFacts
+from .static_syntax import DeclarationSite, SCHEMA_FORMS, declaration_sequence
 from .static_values import STRING, STATIC_TYPE_NAMES, StaticType, StaticValue, StringValue
 
 
@@ -30,8 +31,26 @@ _MAX_DEPTH = 128
 _MAX_DEMAND_DEPTH = 1024
 _MAX_PROBE_DEPTH = 4 * _MAX_DEPTH + 1  # raw reader rows can outnumber expression levels
 _MAX_STORAGE = 250_000
+_MAX_WARNING_TRACE_FRAMES = 4096
 _INTEGER_BITS = Limits().integer_bits
 _DOTIMES_MAX = 16
+
+
+def _format_warnings(warnings: Iterable[_StaticWarning]) -> tuple[Diagnostic, ...]:
+    # Warnings may be speculative or revisit the same generated location.
+    # Budget presentation only after semantic evaluation has kept them.
+    remaining = _MAX_WARNING_TRACE_FRAMES
+    rendered = []
+    for warning in warnings:
+        span, message = warning.span, warning.message
+        count = len(span.trace)
+        kept = min(count, remaining)
+        remaining -= kept
+        if kept < count:
+            message += f" ({count - kept} expansion frames omitted)"
+            span = replace(span, trace=span.trace[:kept])
+        rendered.append(Diagnostic(message, span, related=warning.related))
+    return tuple(rendered)
 
 
 @dataclass(frozen=True)
@@ -134,7 +153,8 @@ _PENDING_TYPES = (_DEFERRED, _DEFERRED_INT)
 _INTEGER_RESULTS = (*INTEGER_TYPES, _INT, _DEFERRED_INT)
 _INTEGER_CHOICES = {typ: frozenset((typ,)) for typ in INTEGER_TYPES}
 _ResultType = StaticType | _Type | None
-_SYNTAX = Symbol | Literal | ListNode
+_SYNTAX = Symbol | Literal | ListNode | Fresh
+_BindingKey = str | FreshIdentity
 
 
 @dataclass(slots=True)
@@ -237,6 +257,14 @@ def _binding_name(node: _SYNTAX) -> str:
     return node.name
 
 
+def _local_key(node: _SYNTAX) -> _BindingKey:
+    return node.identity if isinstance(node, Fresh) else _binding_name(node)
+
+
+def _local_display(key: _BindingKey) -> str:
+    return key if isinstance(key, str) else "<generated>"
+
+
 def _check_literal(value: object, span: Span):
     if type(value) not in (bool, int):
         raise Diagnostic("expected a Boolean or integer literal", span)
@@ -252,7 +280,7 @@ class _Checker:
         self.constants_only = constants_only
         self.public_reads = public_reads
         self.graph_probe_exhausted = False
-        self.scopes: list[dict[str, _Slot]] = [{}]
+        self.scopes: list[dict[_BindingKey, _Slot]] = [{}]
         self.slots = 0
 
     def slot(self, typ: StaticType | _Type, writable: bool, span: Span) -> _Slot:
@@ -261,7 +289,7 @@ class _Checker:
         self.slots += 1
         return _Slot(index, typ, writable, span)
 
-    def lookup(self, name: str, span: Span) -> _Slot | None:
+    def lookup(self, name: _BindingKey, span: Span) -> _Slot | None:
         for scope in reversed(self.scopes):
             self.budget.step(span)
             if name in scope:
@@ -358,12 +386,15 @@ class _Checker:
                             self.budget.facts.add(span, node.name, "member", None)
                         return _Expr("dotted", span, _DEFERRED, data=(parts[1], parts[2]))
                 raise Diagnostic("unsupported static reference", span)
-            slot = self.lookup(node.name, span)
+        if isinstance(node, (Symbol, Fresh)):
+            key = node.identity if isinstance(node, Fresh) else node.name
+            name = _local_display(key)
+            slot = self.lookup(key, span)
             if slot is None:
-                raise Diagnostic(f"unknown static name: {node.name}", span)
+                raise Diagnostic(f"unknown static name: {name}", span)
             if self.budget.facts is not None:
-                self.budget.facts.add(span, node.name, "binding", slot.type, target=slot.span)
-            return _Expr("load", span, slot.type, data=slot.index, binding_name=node.name,
+                self.budget.facts.add(span, name, "binding", slot.type, target=slot.span)
+            return _Expr("load", span, slot.type, data=slot.index, binding_name=name,
                          binding_origin=slot.span)
         if not isinstance(node, ListNode) or not node.items or not isinstance(node.items[0], Symbol):
             raise Diagnostic("expected a scalar expression or a named static form", span)
@@ -397,14 +428,14 @@ class _Checker:
                 if not isinstance(row, ListNode) or len(row.items) != 2:
                     raise Diagnostic("expected (name initializer) binding", row.span)
                 binder, initializer = row.items
-                name = _binding_name(binder)
-                if name in scope:
-                    first = scope[name].span
-                    raise Diagnostic(f"duplicate let binding: {name} "
+                key = _local_key(binder)
+                if key in scope:
+                    first = scope[key].span
+                    raise Diagnostic(f"duplicate let binding: {_local_display(key)} "
                                      f"(first at {first.source}:{first.line}:{first.column})", binder.span)
                 value = self.expr(initializer, False, depth + 1)
                 _require_value(value)
-                scope[name] = self.slot(_concrete(value.type), True, binder.span)
+                scope[key] = self.slot(_concrete(value.type), True, binder.span)
                 values.append(value)
             body = self.body(node, discard, depth + 1, scope)
             self.budget.step(span, len(scope))
@@ -413,10 +444,10 @@ class _Checker:
                 self.budget.step(span, len(scope))
                 self.budget.reserve(span, 2 * len(scope))
             if self.public_reads or self.budget.facts is not None:
-                names = tuple((name, slot.span) for name, slot in scope.items())
+                names = tuple((_local_display(key), slot.span) for key, slot in scope.items())
             if self.budget.facts is not None:
-                for name, slot in scope.items():
-                    self.budget.facts.add(slot.span, name, "binding", slot.type)
+                for key, slot in scope.items():
+                    self.budget.facts.add(slot.span, _local_display(key), "binding", slot.type)
             return _Expr("let", span, body.type, (*values, body),
                          tuple(slot.index for slot in scope.values()), discard_result=discard,
                          local_names=names)
@@ -425,8 +456,9 @@ class _Checker:
             if self.pure:
                 raise Diagnostic("setf is not allowed in a pure static expression", span)
             target = node.items[1]
-            name = _binding_name(target)
-            slot = self.lookup(name, target.span)
+            key = _local_key(target)
+            name = _local_display(key)
+            slot = self.lookup(key, target.span)
             if slot is None:
                 raise Diagnostic(f"unknown assignment target: {name}", target.span)
             if not slot.writable:
@@ -497,7 +529,8 @@ class _Checker:
             if not count or not isinstance(node.items[1], ListNode) or len(node.items[1].items) != 2:
                 raise Diagnostic("expected (dotimes (name integer-literal) body ...)", span)
             target, bound = node.items[1].items
-            name = _binding_name(target)
+            key = _local_key(target)
+            name = _local_display(key)
             if (not isinstance(bound, Literal) or type(bound.value) is not int
                     or not 0 <= bound.value <= _DOTIMES_MAX):
                 raise Diagnostic(f"dotimes bound must be an integer literal in 0..{_DOTIMES_MAX}", bound.span)
@@ -505,7 +538,7 @@ class _Checker:
             if self.budget.facts is not None:
                 self.budget.facts.add(target.span, name, "binding", Scalar.I32)
             return _Expr(op, span, None,
-                         (self.body(node, True, depth + 1, {name: slot}),), (slot.index, bound.value),
+                         (self.body(node, True, depth + 1, {key: slot}),), (slot.index, bound.value),
                          binding_name=name, reference_span=target.span)
         if op in ("and", "or", "not"):
             if op == "not":
@@ -647,7 +680,7 @@ class _Runner:
     def __init__(self, budget: _Budget, values: list[StaticValue | None]):
         self.budget = budget
         self.values = values
-        self.warnings: list[Diagnostic] = []
+        self.warnings: list[_StaticWarning] = []
         self.indices: tuple[int, ...] = ()
 
     def load(self, expr: _Expr) -> StaticValue:
@@ -676,7 +709,7 @@ class _Runner:
                                   value.type, value=value.value, target=expr.binding_origin,
                                   indices=self.indices)
 
-    def warn(self, warning: Diagnostic):
+    def warn(self, warning: _StaticWarning):
         self.budget.reserve(warning.span)
         self.warnings.append(warning)
 
@@ -766,11 +799,13 @@ class _Runner:
                 return Cell(Scalar.BOOL, _string_compare(operator, operands[0].value, operands[1].value))
             return integer_binary(operator, *operands, expr.span, right_span=expr.args[1].span)
         if op == "cast-literal":
-            result, warning = integer_cast(expr.type, data, expr.span)
+            result, warning = integer_cast(expr.type, data, expr.span,
+                                           warning_diagnostic=_StaticWarning)
         else:
             assert op == "cast"
             value = operands[0]
-            result, warning = integer_cast(expr.type, value.value, expr.span, source=value.type)
+            result, warning = integer_cast(expr.type, value.value, expr.span, source=value.type,
+                                           warning_diagnostic=_StaticWarning)
         if warning is not None:
             self.warn(warning)
         return result
@@ -847,7 +882,7 @@ def evaluate(form: _SYNTAX, *, expected: StaticType | None = None, effects_only:
     runner = _Runner(budget, values)
     value = runner.run(expr)
     budget.step(form.span, len(writable) + len(runner.warnings))
-    return EvalResult(None if effects_only else value, tuple(runner.warnings),
+    return EvalResult(None if effects_only else value, _format_warnings(runner.warnings),
                       {name: values[index] for name, index in writable.items()})
 
 
@@ -883,8 +918,10 @@ def _declare(checker: _Checker, form: ListNode, op: str, depth: int = 1) -> _Dec
     root = checker.scopes[0]
     if name in root:
         first = root[name].span
+        first_site = first.call_origin or first
         raise Diagnostic(f"duplicate static binding: {name} "
-                         f"(first at {first.source}:{first.line}:{first.column})", binder.span)
+                         f"(first at {first_site.source}:{first_site.line}:{first_site.column})", binder.span,
+                         related=((first_site, "First binding"),) if binder.span.trace or first.trace else ())
     expected = _declared_binding_type(form, op, constants_only=checker.constants_only)
     checker.pure = True
     expr = _checked_expr(checker, initializer, expected=expected,
@@ -924,17 +961,18 @@ def _run_file(plan, checker: _Checker, schema_checks=None) -> StaticFileResult:
         schema_checks.validate_constraints()
     if runner.warnings:
         budget.step(runner.warnings[-1].span, len(runner.warnings))
-    return StaticFileResult(tuple(exports), tuple(runner.warnings),
+    return StaticFileResult(tuple(exports), _format_warnings(runner.warnings),
                             schema_checks.names if schema_checks else ())
 
 
-def _check_file_form(checker: _Checker, form: _SYNTAX, op: str | None) -> _Expr | _Declaration:
+def _check_file_form(checker: _Checker, form: _SYNTAX, op: str | None,
+                     depth: int = 1) -> _Expr | _Declaration:
     first_slot = checker.slots
     if op in ("defconst", "defvar"):
-        checked = _declare(checker, form, op)
+        checked = _declare(checker, form, op, depth)
     else:
         checker.pure = False
-        checked = _checked_expr(checker, form, effects_only=True, entered=True)
+        checked = _checked_expr(checker, form, effects_only=True, depth=depth, entered=True)
     checker.budget.step(form.span, checker.slots - first_slot)
     return checked
 
@@ -950,50 +988,60 @@ def evaluate_file(forms: Iterable[_SYNTAX], *,
     checker = _Checker(budget, pure=False)
     # Reserve each top-level plan entry before buffering it. Replace ordinary
     # source forms in place after indexing; the root charge is not repeated.
-    plan: list[_SYNTAX | _Declaration | _Expr] = []
-    schema_forms: list[ListNode] = []
-    stage_limit = min(budget.work, budget.storage)
+    plan: list[DeclarationSite | ListNode | _Declaration | _Expr] = []
+    schema_sites: list[DeclarationSite] = []
     # Keep the scalar/template-only path and its existing limit accounting.
     # Bound lookahead even for caller-built trees. Only graph inputs charge
     # this extra pass; the scalar/template checks visit the same source.
     graph_input = False
     probe_left = budget.work
-    for form in forms:
-        if not schema_forms and not graph_input and len(plan) == stage_limit:
+    graph_head_at_limit: tuple[int, Span] | None = None
+
+    def note_group(form: ListNode, depth: int) -> None:
+        nonlocal graph_head_at_limit
+        # Only the graph syntax index checks top-level list heads at their
+        # written depth. Remember the first one past its limit until we
+        # know which evaluation route we need.
+        if depth == budget.depth and graph_head_at_limit is None:
+            graph_head_at_limit = (len(plan), form.items[0].span)
+
+    for form, depth in declaration_sequence(forms, budget, 1, on_group=note_group):
+        if not schema_sites and not graph_input and min(budget.work, budget.storage) == 0:
             # This prefix cannot fit, even with one record per form. Replay
             # only the bounded prefix in the scalar check's charging order
             # to locate the error without reading any further input.
             budget.work += len(plan)
             budget.storage += len(plan)
             checker.graph_probe_exhausted = probe_left == 0
-            for item in chain(plan, (form,)):
-                budget.enter(item.span, 1)
-                _check_file_form(checker, item, _form_name(item))
+            for item, level in chain(plan, ((form, depth),)):
+                budget.enter(item.span, level)
+                _check_file_form(checker, item, _form_name(item), level)
             raise AssertionError("top-level plan exceeded its reserved budget")
-        budget.enter(form.span, 1)
-        plan.append(form)
-        if _form_name(form) == "deffeature":
+        budget.enter(form.span, depth)
+        site = (form, depth)
+        plan.append(site)
+        if _form_name(form) in SCHEMA_FORMS:
             budget.reserve(form.span)
-            schema_forms.append(form)
+            schema_sites.append(site)
         if not graph_input and probe_left:
             graph_input, probe_left = _probe_graph_sites(form, probe_left)
 
     if graph_input:
         from .static_instances import elaborate
 
-        budget.step(plan[-1].span, limits.work - probe_left)
-        return elaborate(plan, schema_forms, budget)
+        budget.step(plan[-1][0].span, limits.work - probe_left)
+        return elaborate(plan, schema_sites, budget, graph_head_at_limit)
 
     # A small caller budget may stop lookahead before the graph syntax. If
     # subsequently encountered, it is not an unsupported static construct.
     checker.graph_probe_exhausted = probe_left == 0
     schema_checks = None
-    if schema_forms:
+    if schema_sites:
         # The registrar accepts a sequence of schema sites; ordinary forms
         # receive their context checks from the scalar checker below.
-        from .static_schema import _SchemaChecks, register_schemas, resolve_schemas
+        from .static_schema import _SchemaChecks, register_schema_sites, resolve_schemas
 
-        registry = register_schemas(schema_forms, budget=budget)
+        registry = register_schema_sites(schema_sites, budget=budget)
         schema_checks = _SchemaChecks(registry, resolve_schemas(registry, budget=budget), budget,
                                      graph_probe_exhausted=checker.graph_probe_exhausted)
     else:
@@ -1003,16 +1051,17 @@ def evaluate_file(forms: Iterable[_SYNTAX], *,
         budget.storage += len(plan)
 
     captures = []
-    for index, form in enumerate(plan):
+    for index, (form, depth) in enumerate(plan):
         op = _form_name(form)
         if schema_checks is None:
-            budget.enter(form.span, 1)
-        if op == "deffeature":
+            budget.enter(form.span, depth)
+        if op in SCHEMA_FORMS:
             budget.step(form.span)
             budget.reserve(form.span)
             captures.append(checker.slots)
+            plan[index] = form
         else:
-            plan[index] = _check_file_form(checker, form, op)
+            plan[index] = _check_file_form(checker, form, op, depth)
     if schema_checks is not None:
         schema_checks.check_bodies(captures, checker.scopes[0], checker.slots)
     return _run_file(plan, checker, schema_checks)

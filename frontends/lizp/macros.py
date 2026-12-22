@@ -6,15 +6,55 @@ from .reader import (
     Limits,
     ListNode,
     Literal,
+    Span,
     STATIC_STRINGS_ONLY,
     Symbol,
+    TOKEN_LENGTH_LIMIT,
     merge_traces,
     node_height,
     node_size,
     node_string_span,
 )
+from .static_diagnostics import bounded_text, duplicate_definition
+from .static_structures import Operation, Record, Structure, operations, parse_structure
 from dataclasses import replace
 from itertools import chain, islice
+from typing import NamedTuple
+
+
+MACRO_TIERS = ("builtins", "templates", "programmable")
+_EVALUATOR_OPERATORS = frozenset({
+    "if", "quote", "quasiquote", "let", "labels", "list", "cons", "car", "cdr",
+    "null", "gensym", "+", "-", "=", "<", ">",
+})
+STATIC_SYNTAX_OPERATORS = frozenset({"symbolp", "keywordp", "consp", "eq", "error"})
+_DEFINITION_RESERVED = frozenset({
+    "quote", "quasiquote", "let", "behavior", "defvar", "defentry", "defentry-default",
+    "defun", "on", "setf", "if", "progn", "defmacro", "when", "dotimes",
+    "import", "use", "nil",
+})
+
+
+class _Helper(NamedTuple):
+    params: tuple[str, ...]
+    body: ListNode | Literal | Symbol | Fresh
+    span: Span
+    order: int
+
+
+class _Functions(NamedTuple):
+    locals: dict
+    bindings: dict[str, _Helper | Operation]
+    visible_through: int  # Inclusive prefix of an append-only definition table.
+
+
+class _Definition(NamedTuple):
+    required: tuple[str, ...]
+    rest: str | None
+    body: ListNode | Literal | Symbol | Fresh
+    span: Span
+    template: bool
+    functions: _Functions
 
 
 def sym(node, value=None):
@@ -63,20 +103,23 @@ class _NodeAllowance:
 
 class Expander:
     def __init__(self, tier="builtins", limits=Limits(), *, reserved=(),
-                 allow_qualified_macros=True):
-        if tier not in ("builtins", "templates", "programmable"):
+                 allow_qualified_macros=True, static_syntax=False):
+        if tier not in MACRO_TIERS:
             raise ValueError("unknown macro tier")
         self.tier, self.limits = tier, limits
         self.max_depth=min(limits.depth,HOST_RECURSION_DEPTH_LIMIT)
         self.max_evaluator_recursion=min(limits.evaluator_recursion,HOST_RECURSION_DEPTH_LIMIT)
         self.rewrites = self.nodes = self.work = self.value_nodes = 0
         self.macros = {}
+        self._bindings: dict[str, _Helper | Operation] = {}
+        self._structures: dict[str, Structure] = {}
         self.trace = ()
-        self.reserved = frozenset(reserved)
+        self.reserved = frozenset(reserved) | (STATIC_SYNTAX_OPERATORS if static_syntax else frozenset())
         self.allow_qualified_macros = allow_qualified_macros
+        self.static_syntax = static_syntax
 
     def macro_definitions(self):
-        return ((name, definition[3]) for name, definition in self.macros.items())
+        return ((name, definition.span) for name, definition in self.macros.items())
 
     def expand(self, forms, *, opaque_top_level=()):
         """Keep selected original forms in order and bounded, without rewriting them."""
@@ -118,7 +161,7 @@ class Expander:
             children.append(child)
         return ListNode(tuple(children),span)
 
-    def _define(self, form):
+    def _define(self, form, *, related_duplicate=False):
         x = form.items
         if len(x) != 4 or not sym(x[1]) or x[1].name.startswith(("&",":")) or not isinstance(x[2], ListNode):
             raise Diagnostic("macro-definition: expected (defmacro name (params...) body)", form.span)
@@ -136,16 +179,76 @@ class Expander:
             required.append(p.name)
         allp = required + ([rest] if rest else [])
         if len(set(allp)) != len(allp): raise Diagnostic("macro-definition: duplicate parameter", form.span)
-        if name in self.macros or name in self.reserved or name in {
-            "quote","quasiquote","let","behavior","defvar","defentry","defentry-default",
-            "defun","on","setf","if","progn","defmacro","when","dotimes",
-            "import","use","nil",
-        }:
-            raise Diagnostic("macro-definition: duplicate or reserved name", x[1].span)
+        self._check_definition_name(x[1], "macro", related_duplicate)
         if self.tier == "templates":
             if head(body) != "quasiquote" or len(body.items) != 2: raise Diagnostic("computed-template: expected one quasiquoted template", body.span)
             self._validate_template(body.items[1],set(allp),False)
-        self.macros[name] = (tuple(required), rest, body, form.span)
+        scope = _Functions({}, self._bindings, len(self._bindings))
+        self.macros[name] = _Definition(tuple(required), rest, body, form.span,
+                                        self.tier == "templates", scope)
+
+    def _define_helper(self, form, *, prelude_export=None):
+        x = form.items
+        if len(x) != 4 or not sym(x[1]) or x[1].name.startswith(("&", ":")) or not isinstance(x[2], ListNode):
+            raise Diagnostic("helper-definition: expected (defun name (params...) body)", form.span)
+        name = x[1].name
+        if "." in name:
+            raise Diagnostic("helper-definition: qualified helper names are not supported", x[1].span)
+        required = set()
+        for param in x[2].items:
+            if not sym(param) or param.name.startswith(("&", ":")):
+                raise Diagnostic("helper-definition: expected required positional parameter", param.span)
+            if param.name in required:
+                raise Diagnostic("helper-definition: duplicate parameter", param.span)
+            required.add(param.name)
+        self._check_definition_name(x[1], "helper", related_duplicate=True)
+        if name == prelude_export:
+            raise Diagnostic("helper-definition: reserved name", x[1].span)
+        self._bindings[name] = _Helper(tuple(p.name for p in x[2].items), x[3],
+                                       form.span, len(self._bindings) + 1)
+
+    def _define_structure(self, form):
+        prefix = len(self._bindings)
+        structure = parse_structure(form, self._structures, prefix, self._reserve_work)
+        name = structure.name
+        self._check_definition_name(Symbol(name, structure.span), "structure", True)
+        family = {}
+        for key, operation in operations(structure, prefix + 1):
+            if len(key) > TOKEN_LENGTH_LIMIT:
+                raise Diagnostic("structure-definition: generated operation exceeds token length limit",
+                                 structure.span)
+            if key == name or key in family:
+                first = structure.span if key == name else family[key].span
+                label = "First generated name"
+                inherited = operation.inherited_slot
+                if inherited is not None:
+                    # The inclusion introduced the collision here, but the
+                    # slot spelling comes from an earlier declaration.
+                    first, label = inherited.span, "Inherited slot declaration"
+                raise duplicate_definition(f"structure-definition: duplicate generated operation {key}",
+                                           operation.span, first, label)
+            self._check_definition_name(Symbol(key, operation.span), "structure", True)
+            family[key] = operation
+        # All names in the family become visible together, after validation.
+        self._structures[name] = structure
+        self._bindings.update(family)
+
+    def _check_definition_name(self, symbol, kind, related_duplicate):
+        name = symbol.name
+        duplicate = self.macros.get(name) or self._bindings.get(name) or self._structures.get(name)
+        if duplicate is not None and related_duplicate:
+            if name in self.macros:
+                first_kind = "macro"
+            elif isinstance(duplicate, Structure):
+                first_kind = "structure"
+            elif isinstance(duplicate, Operation):
+                first_kind = "structure operation"
+            else:
+                first_kind = "helper"
+            raise duplicate_definition(f"{kind}-definition: duplicate {first_kind} {name}",
+                                       symbol.span, duplicate.span, f"First {first_kind} definition")
+        if duplicate is not None or name in self.reserved or name in _DEFINITION_RESERVED:
+            raise Diagnostic(f"{kind}-definition: duplicate or reserved name", symbol.span)
 
     def _validate_template(self,node,params,in_list):
         if not isinstance(node,ListNode):
@@ -196,7 +299,7 @@ class Expander:
             self.rewrites += 1
             call_span=n.span
             macro_info=self.macros.get(op)
-            frame=(call_span,*((macro_info[3],) if macro_info else ()))
+            frame=(call_span,*((macro_info.span,) if macro_info else ()))
             self.trace=(*merge_traces(self.trace, call_span.trace),*frame)
             n = self._builtin(n,allowance) if op in ("when", "dotimes") else self._invoke(op, n.items,call_span,allowance)
             if depth + node_height(n) - 1 > self.max_depth:
@@ -311,27 +414,31 @@ class Expander:
             return self._seq(chain((Symbol("progn",sp),),rows(),(lit(False,sp),)),sp)
         raise Diagnostic(f"unsupported built-in macro {head(n)}", sp)
 
-    def _invoke(self, name, form_items, call_span, allowance):
-        required, rest, body, definition = self.macros[name]
+    def _invoke(self, name, form_items, call_span, allowance, *, attribute=True):
+        required, rest, body, definition, template, functions = self.macros[name]
         arg_count=len(form_items)-1
         try:
             if arg_count<len(required) or (rest is None and arg_count!=len(required)):
                 raise Diagnostic(f"macro-arity: {name}",call_span)
+            if self.static_syntax:
+                self._reserve_work(arg_count,call_span)
             env=dict(zip(required,islice(form_items,1,1+len(required))))
             if rest:
                 rest_args=islice(form_items,1+len(required),None)
                 # Account before constructing the rest syntax list.
-                self._reserve_values(1+sum(node_size(arg) for arg in rest_args),call_span)
+                slots=arg_count-len(required) if self.static_syntax else sum(map(node_size,rest_args))
+                self._reserve_values(1+slots,call_span)
                 rest_args=islice(form_items,1+len(required),None)
-                env[rest]=self._seq(rest_args,body.span,node_limit=self.limits.value_nodes)
-            if self.tier == "templates":
+                env[rest]=self._seq(rest_args,body.span,node_limit=self._value_tree_limit())
+            if template:
                 if head(body) != "quasiquote": raise Diagnostic("computed-template: expected quasiquote",body.span)
                 ast_cap=min(allowance.remaining,self.limits.ast_nodes-self.nodes)
                 quote_allowance=_NodeAllowance(ast_cap)
                 result = self._quote(body.items[1],env,depth=0,placement=quote_allowance)
             else:
-                result = self._eval(body,env,0)
-            return self._attribute_generated(result, definition, call_span)
+                result = self._eval(body,env,0,functions)
+            self._reject_record_syntax(result,body.span)
+            return self._attribute_generated(result, definition, call_span) if attribute else result
         except Diagnostic as exc:
             traced = exc.in_expansion(self.trace, fallback=body.span)
             if traced is exc:
@@ -378,12 +485,12 @@ class Expander:
                 # after resolving the operand, even when remaining is zero.
                 placement.take(node_size(n) if not isinstance(n,ListNode) else 1,
                                getattr(n,"span",None))
-        self.work += 1
-        if self.work > self.limits.evaluator_work: raise Diagnostic("macro-eval: work limit exceeded",getattr(n,"span",None))
+        self._reserve_work(1,getattr(n,"span",None))
         if depth > self.max_depth: raise Diagnostic("quasiquote depth limit exceeded",getattr(n,"span",None))
         if isinstance(n,ListNode):
             if op=="quote":
-                self._reserve_values(node_size(n),n.span)
+                if not self.static_syntax:
+                    self._reserve_values(node_size(n),n.span)
                 return n
             if op=="quasiquote": raise Diagnostic("nested-quasiquote: not supported",n.span)
             if op in ("unquote","splice"):
@@ -394,6 +501,7 @@ class Expander:
                 else:
                     if not sym(target) or target.name not in env: raise Diagnostic("template-unbound: expected macro parameter",target.span)
                     value=env[target.name]
+                self._reject_record_syntax(value, target.span)
                 if op=="splice":
                     if evaluator is not None and (value is False or (isinstance(value,Literal) and value.value is False)):
                         return _Splice(())
@@ -401,35 +509,40 @@ class Expander:
                         code="splice-value" if evaluator is not None else "template-splice"
                         raise Diagnostic(f"{code}: expected syntax list",target.span)
                     if isinstance(value,ListNode): value=value.items
-                    for child in value:
-                        if placement is not None:
-                            placement.take(node_size(child),getattr(child,"span",target.span))
-                        self._reserve_values(node_size(child),getattr(child,"span",target.span))
+                    if placement is not None or not self.static_syntax:
+                        for child in value:
+                            if placement is not None:
+                                placement.take(node_size(child),getattr(child,"span",target.span))
+                            if not self.static_syntax:
+                                self._reserve_values(node_size(child),getattr(child,"span",target.span))
                     return _Splice(value)
                 if placement is not None:
                     placement.take(node_size(value),target.span)
-                self._reserve_values(node_size(value),target.span)
+                if not self.static_syntax or isinstance(value, Fresh):
+                    self._reserve_values(node_size(value),target.span)
                 if isinstance(value, Fresh):
-                    trace = merge_traces(self.trace, value.span.trace)
-                    return replace(value, span=n.span.in_expansion(trace))
+                    return replace(value, span=self._fresh_insertion_span(n.span, value.span))
                 return value
             out=[]
             self._reserve_values(1,n.span)
             for c in n.items:
                 v=self._quote(c,env,True,depth+1,evaluator,placement)
                 if isinstance(v,_Splice):
+                    if self.static_syntax:
+                        self._reserve_values(len(v.items),c.span)
                     out.extend(v.items)
                 else:
+                    if self.static_syntax:
+                        self._reserve_values(1,c.span)
                     out.append(v)
-            cap=self.limits.ast_nodes if placement is not None else self.limits.value_nodes
+            cap=self.limits.ast_nodes if placement is not None else self._value_tree_limit()
             return self._seq(out,n.span,node_limit=cap)
-        self._reserve_values(1,getattr(n,"span",None))
+        if not self.static_syntax:
+            self._reserve_values(1,getattr(n,"span",None))
         return n
 
-    def _eval(self,n,env,depth,functions=None):
-        if functions is None: functions={}
-        self.work+=1
-        if self.work>self.limits.evaluator_work: raise Diagnostic("macro-eval: work limit exceeded",getattr(n,"span",None))
+    def _eval(self,n,env,depth,functions):
+        self._reserve_work(1,n.span)
         if depth>self.max_evaluator_recursion: raise Diagnostic("macro-eval: recursion limit exceeded",getattr(n,"span",None))
         if sym(n):
             if n.name.startswith(":") or n.name.startswith("&"): return n
@@ -437,9 +550,14 @@ class Expander:
             return env[n.name]
         if not isinstance(n,ListNode): return n
         if not n.items: return n
+        if self.static_syntax:
+            # Charge scanning/copying operand slots even for special forms
+            # that will not evaluate all those operands.
+            self._reserve_work(len(n.items)-1,n.span)
         op=head(n); args=n.items[1:]
         if op=="quote" and len(args)==1:
-            self._reserve_values(node_size(args[0]),args[0].span)
+            if not self.static_syntax:
+                self._reserve_values(node_size(args[0]),args[0].span)
             return args[0]
         if op=="quasiquote" and len(args)==1:
             evaluator=lambda x,quote_depth:self._eval(x,env,quote_depth,functions)
@@ -452,6 +570,8 @@ class Expander:
             self._reserve_values(1,n.span)
             return Fresh(n.span)
         if op=="let" and len(args)==2 and isinstance(args[0],ListNode):
+            if self.static_syntax:
+                self._reserve_work(len(env)+len(args[0].items),n.span)
             additions={}
             for row in args[0].items:
                 if not isinstance(row,ListNode) or len(row.items)!=2 or not sym(row.items[0]) or row.items[0].name.startswith(("&",":")) or row.items[0].name in additions:
@@ -459,41 +579,51 @@ class Expander:
                 additions[row.items[0].name]=self._eval(row.items[1],env,depth+1,functions)
             return self._eval(args[1],env|additions,depth+1,functions)
         if op=="labels" and len(args)==2 and isinstance(args[0],ListNode):
-            funcs=functions.copy()
+            if self.static_syntax:
+                self._reserve_work(len(functions.locals)+len(args[0].items),n.span)
+            local_functions=functions.locals.copy()
+            scope=functions._replace(locals=local_functions)
             local_names=set()
-            reserved={"if","quote","quasiquote","let","labels","list","cons","car","cdr","null",
-                      "gensym","+","-","=","<",">"}
+            reserved=_EVALUATOR_OPERATORS | STATIC_SYNTAX_OPERATORS if self.static_syntax else _EVALUATOR_OPERATORS
             for row in args[0].items:
                 if not isinstance(row,ListNode) or len(row.items)!=3 or not sym(row.items[0]) or not isinstance(row.items[1],ListNode):
                     raise Diagnostic("macro-eval: invalid local function declaration",row.span)
                 key=row.items[0].name; params=row.items[1].items
+                if self.static_syntax:
+                    self._reserve_work(len(params)+len(env),row.span)
                 if (key.startswith(("&",":")) or key in reserved or key in local_names
                         or any(not sym(p) or p.name.startswith(("&",":")) for p in params)
                         or len({p.name for p in params})!=len(params)):
                     raise Diagnostic("macro-eval: invalid function parameters",row.span)
                 local_names.add(key)
-                funcs[key]=(tuple(p.name for p in params),row.items[2],env.copy(),funcs)
+                local_functions[key]=(tuple(p.name for p in params),row.items[2],env.copy(),scope)
             if len(local_names)!=len(args[0].items): raise Diagnostic("macro-eval: duplicate local function",args[0].span)
-            return self._eval(args[1],env,depth+1,funcs)
+            return self._eval(args[1],env,depth+1,scope)
         if op=="list":
             return self._eval_list(args,env,depth,functions,n.span)
         if op in ("cons","car","cdr","null"):
             vals=[self._eval(x,env,depth+1,functions) for x in args]
+            for value, arg in zip(vals, args):
+                self._reject_record_syntax(value, arg.span)
             if op=="cons" and len(vals)==2 and (isinstance(vals[1],ListNode) or self._nil(vals[1])):
                 tail=vals[1].items if isinstance(vals[1],ListNode) else ()
-                self._reserve_values(1+sum(node_size(x) for x in tail)+node_size(vals[0]),n.span)
-                return self._seq((vals[0],*tail),n.span,node_limit=self.limits.value_nodes)
+                units=2+len(tail) if self.static_syntax else 1+sum(map(node_size,tail))+node_size(vals[0])
+                self._reserve_values(units,n.span)
+                return self._seq((vals[0],*tail),n.span,node_limit=self._value_tree_limit())
             if op in ("car","cdr","null") and len(vals)==1 and (isinstance(vals[0],ListNode) or self._nil(vals[0])):
                 items=vals[0].items if isinstance(vals[0],ListNode) else ()
                 if op=="car":
+                    if self.static_syntax and items:
+                        return items[0]
+                    self._reserve_values(1 if not items else node_size(items[0]),n.span)
                     value=items[0] if items else lit(False,n.span)
-                    self._reserve_values(node_size(value),n.span)
                     return value
                 if op=="cdr":
-                    size=(vals[0].nodes-node_size(items[0])) if items else 1
-                    self._reserve_values(size,n.span)
+                    units=(len(items) if self.static_syntax
+                           else vals[0].nodes-node_size(items[0])) if items else 1
+                    self._reserve_values(units,n.span)
                     rest=items[1:]
-                    return self._seq(rest,n.span,node_limit=self.limits.value_nodes)
+                    return self._seq(rest,n.span,node_limit=self._value_tree_limit())
                 self._reserve_values(1,n.span)
                 return lit(not items,n.span)
             raise Diagnostic("macro-eval: list operation expects syntax list",n.span)
@@ -507,12 +637,124 @@ class Expander:
             if type(value) is int and value.bit_length()>self.limits.integer_bits: raise Diagnostic("macro-eval: integer value limit exceeded",n.span)
             self._reserve_values(1,n.span)
             return lit(value,n.span)
-        if op in functions:
-            params,body,closed_env,closed_functions=functions[op]
+        if self.static_syntax and op in STATIC_SYNTAX_OPERATORS:
+            return self._eval_static_syntax(n,op,args,env,depth,functions)
+        local=functions.locals.get(op)
+        if local is not None:
+            params,body,closed_env,closed_functions=local
             if len(args)!=len(params): raise Diagnostic("macro-eval: local call arity",n.span)
+            if self.static_syntax:
+                self._reserve_work(len(closed_env),n.span)
             additions={p:self._eval(v,env,depth+1,functions) for p,v in zip(params,args)}
             return self._eval(body,closed_env|additions,depth+1,closed_functions)
+        binding=functions.bindings.get(op)
+        if binding is not None and binding.order <= functions.visible_through:
+            if isinstance(binding, Operation):
+                return self._eval_structure(binding,n.span,args,env,depth,functions)
+            if len(args)!=len(binding.params):
+                raise Diagnostic(f"macro-eval: helper call arity: {op}",n.span)
+            additions={p:self._eval(v,env,depth+1,functions) for p,v in zip(binding.params,args)}
+            # The caller's `let` bindings and `labels` functions do not escape
+            # into a top-level helper. That helper sees its own table prefix.
+            scope=_Functions({},functions.bindings,binding.order)
+            return self._eval(binding.body,additions,depth+1,scope)
         raise Diagnostic("macro-eval: unsupported form",n.span)
+
+    def _eval_structure(self, operation, span, args, env, depth, functions):
+        owner = operation.owner
+        if operation.kind == "make":
+            return self._construct(owner, span, args, env, depth, functions)
+        if len(args) != 1:
+            raise Diagnostic("macro-eval: structure operation expects one operand", span)
+        value = self._eval(args[0], env, depth + 1, functions)
+        concrete = value.type if isinstance(value, Record) else None
+        while concrete is not None and concrete is not owner:
+            self._reserve_work(1, span)
+            concrete = concrete.parent
+        if operation.kind == "predicate":
+            self._reserve_values(1, span)
+            return lit(concrete is not None, span)
+        if concrete is None:
+            raise Diagnostic(f"macro-eval: expected {owner.name} structure", args[0].span)
+        if operation.kind == "copy":
+            self._reserve_values(1 + len(value.values), span)
+            # The payload is immutable; a copy preserves all descendant slots.
+            return Record(value.type, value.values, span)
+        return value.values[operation.index]
+
+    def _construct(self, owner, span, args, env, depth, functions):
+        if len(args) % 2:
+            raise Diagnostic("macro-eval: constructor expects keyword/value pairs", span)
+        self._reserve_work(len(owner.slots) + len(args) // 2, span)
+        slots = {f":{slot.name}": index for index, slot in enumerate(owner.slots)}
+        supplied = {}
+        for i in range(0, len(args), 2):
+            key = args[i]
+            if not sym(key) or not key.name.startswith(":"):
+                raise Diagnostic("macro-eval: constructor expects a literal keyword", key.span)
+            if key.name not in slots:
+                raise Diagnostic(f"macro-eval: unknown constructor key {key.name}", key.span)
+            index = slots[key.name]
+            if index in supplied:
+                raise Diagnostic(f"macro-eval: duplicate constructor key {key.name}", key.span)
+            supplied[index] = args[i + 1]
+        self._reserve_values(1 + len(owner.slots), span)
+        values = [None] * len(owner.slots)
+        for index, expression in supplied.items():
+            value = self._eval(expression, env, depth + 1, functions)
+            self._check_slot_type(owner.slots[index], value, expression.span)
+            values[index] = value
+        for index, slot in enumerate(owner.slots):
+            if index not in supplied:
+                scope = _Functions({}, functions.bindings, slot.visible_through)
+                value = self._eval(slot.initform, {}, depth + 1, scope)
+                self._check_slot_type(slot, value, slot.initform.span)
+                values[index] = value
+        return Record(owner, tuple(values), span)
+
+    def _check_slot_type(self, slot, value, span):
+        if (slot.type == "symbol" and self._symbol_key(value) is None
+                or slot.type == "list" and not (isinstance(value, ListNode) or self._nil(value))):
+            raise Diagnostic(f"macro-eval: slot {slot.name} expects {slot.type}", span)
+
+    def _eval_static_syntax(self,n,op,args,env,depth,functions):
+        arity=2 if op in ("eq","error") else 1
+        if len(args)!=arity:
+            raise Diagnostic(f"macro-eval: {op} expects {arity} operand(s)",n.span)
+        if op=="error":
+            message=args[1]
+            if not isinstance(message,Literal) or type(message.value) is not str:
+                raise Diagnostic("macro-eval: error expects a literal message",message.span)
+            offending=self._eval(args[0],env,depth+1,functions)
+            self._reject_record_syntax(offending,args[0].span)
+            raise Diagnostic(bounded_text(message.value,1024),offending.span,self.trace,code="macro-error")
+        value=self._eval(args[0],env,depth+1,functions)
+        if op=="eq":
+            other=self._eval(args[1],env,depth+1,functions)
+            left,right=self._symbol_key(value),self._symbol_key(other)
+            if left is None or right is None:
+                raise Diagnostic("macro-eval: eq expects symbols",(value if left is None else other).span)
+            result=left==right
+        elif op=="symbolp":
+            result=self._symbol_key(value) is not None
+        elif op=="keywordp":
+            result=sym(value) and value.name.startswith(":")
+        else:  # consp
+            result=isinstance(value,ListNode) and bool(value.items)
+        self._reserve_values(1,n.span)
+        return lit(result,n.span)
+
+    @staticmethod
+    def _symbol_key(value):
+        if isinstance(value,Symbol):
+            return value.name
+        if isinstance(value,Fresh):
+            return value.identity
+        if isinstance(value,Literal) and type(value.value) is bool:
+            return value.value
+        if isinstance(value,ListNode) and not value.items:
+            return False  # () is the same symbol as nil.
+        return None
 
     def _nil(self,value):
         return isinstance(value,Literal) and value.value is False
@@ -522,9 +764,28 @@ class Expander:
         self._reserve_values(1,span)
         for arg in args:
             value=self._eval(arg,env,depth+1,functions)
-            self._reserve_values(node_size(value),span)
+            self._reject_record_syntax(value,arg.span)
+            self._reserve_values(1 if self.static_syntax else node_size(value),span)
             values.append(value)
-        return self._seq(values,span,node_limit=self.limits.value_nodes)
+        return self._seq(values,span,node_limit=self._value_tree_limit())
+
+    def _value_tree_limit(self):
+        # Static allocation units count list slots, not shared subtrees.
+        # Keep a separate logical tree bound before syntax is materialized.
+        return self.limits.ast_nodes if self.static_syntax else self.limits.value_nodes
+
+    def _fresh_insertion_span(self, span, value_span):
+        return span.in_expansion(merge_traces(self.trace, value_span.trace))
+
+    @staticmethod
+    def _reject_record_syntax(value, span):
+        if isinstance(value, Record):
+            raise Diagnostic("macro-eval: structure value cannot be used as syntax", span)
+
+    def _reserve_work(self,count,span):
+        self.work+=count
+        if self.work>self.limits.evaluator_work:
+            raise Diagnostic("macro-eval: work limit exceeded",span)
 
     def _reserve_values(self,count,span):
         if count>self.limits.value_nodes or self.value_nodes+count>self.limits.value_nodes:

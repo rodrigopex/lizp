@@ -10,7 +10,7 @@ records frontend, build-composition, checking and evaluation boundaries.
 - Select the backend by command, not by filename, a scan for particular
   forms, or successful parsing in another mode. The invocation is
   `lizpc SOURCE --emit static --out-dir DIR`. It takes one explicit Lizp
-  source and does not accept `--tier`, `--trait`, `--behavior`,
+  source, optional `--tier`, `--kconfig` and prelude mode/revision flags, and does not accept `--trait`, `--behavior`,
   `--behavior-source`, `--vm-source`, `--declarations`, `--embedded-instance`,
   `--grant`, `--trusted-embedded` or `--trim-discarded-reloads`. Reject
   incompatible options before reading source. There is no implicit input
@@ -32,6 +32,10 @@ records frontend, build-composition, checking and evaluation boundaries.
   path, including editor text overrides; checking does not write files.
   Keep static context checking, name resolution and selected-path
   evaluation separate from behavior expansion, resolution and lowering.
+  Static file preparation expands opt-in user macros before Kconfig
+  substitution, with one source-order definition environment for the
+  ordered composition. It shares the bounded macro evaluator but uses a
+  static operand walk. See the [static macro contract](lizp-static-metaprogramming.md).
   In particular, the existing `when`/`dotimes` macro rewrites introduce
   result forms and can drop a zero-trip body; they are not the static
   controls. Check static controls in their original syntax or use a
@@ -78,12 +82,15 @@ mapping (using unsaved text overrides) and writes neither artifact.
 
 Check all written forms, including unused schemas and unselected bodies,
 for syntax, purity, declaration context, lexical names and locally
-decidable types. Resolve [schema inheritance](lizp-static.md#single-schema-inheritance)
+decidable types. Splice direct declaration `progn` groups in place at
+static top level and in schema and node bodies. This preserves lexical
+order, source spans, and the written depth used by static checks. Do not splice `progn` in
+operand or control-body slots. Resolve [schema inheritance](lizp-static.md#single-schema-inheritance)
 before checking `:compatible` and property names, without running a schema:
 
 1. **S3.1 — Register schemas.** Index literal `deffeature` names, parent
    names and member declarations in source order. Reject duplicate schemas.
-2. **S3.2 — Resolve single inheritance.** Follow each `:extends` edge to
+2. **S3.2 — Resolve single inheritance.** Follow each `:include` edge to
    its parent, reusing completed schemas. Report an unknown parent at its
    use or a cycle with the closing edge and the chain of declarations.
    Resolve even unused chains. This pass needs no feature tree or values.
@@ -237,6 +244,12 @@ nesting, and the language's literal `dotimes` bound of 16. Also bound
 per schema or per instance. The implemented limits are bounded host-tool
 safeguards, not measured performance or target resource requirements:
 
+Macro expansion precedes these checks. It has
+[local and aggregate allowances](lizp-static-metaprogramming.md#limits-and-compatibility-gates)
+separate from semantic evaluation. The static file and body evaluators still
+account for declaration groups and their written depth; a non-macro schema
+does not use a rewrite.
+
 | Budget | Implemented cap | Charge before exceeding the cap |
 |---|---:|---|
 | Existing nodes | 4,096 | Each feature or group, including disabled nodes and loop occurrences |
@@ -286,9 +299,9 @@ The snippets illustrate the evaluation schedule; the maintained frontend
 tests exercise the corresponding rules.
 
 ```lisp
-(deffeature small :extends medium
+(deffeature small :include medium
   (defprop capacity u32 :default 8))
-(deffeature medium :extends base
+(deffeature medium :include base
   (defprop capacity u32 :max 32)
   (defconst bytes (* slots 4)))
 (deffeature base

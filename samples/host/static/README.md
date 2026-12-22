@@ -3,7 +3,9 @@
 This C11 example uses Lizp's static configuration output to provision two
 independent, fixed-size software queue buffers. The Lizp inputs are separate
 and ordered: `schema.lizp` defines `messaging.queue`, then `application.lizp`
-declares the application instances. No BVM or Zephyr headers, libraries, or
+declares the application instances. The files use `progn` to group
+declarations without adding a schema scope or changing the node tree.
+No BVM or Zephyr headers, libraries, or
 runtime are used. C owns both arrays; the generated header contains only
 configuration macros and does not allocate or initialize storage.
 

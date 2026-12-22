@@ -521,6 +521,11 @@ if(BUILD_TESTING)
                      frontends.lizp.tests.test_static_c_api
                      frontends.lizp.tests.test_static_compose.CompositionTests
                      frontends.lizp.tests.test_static_compose.CMakeCompositionTests
+                     frontends.lizp.tests.test_static_declarations
+                     frontends.lizp.tests.test_static_macros
+                     frontends.lizp.tests.test_static_prelude
+                     frontends.lizp.tests.test_static_structures
+                     frontends.lizp.tests.test_static_primitives
                      frontends.lizp.tests.test_static_dependencies
                      frontends.lizp.tests.test_static_eval
                      frontends.lizp.tests.test_static_file

@@ -1,7 +1,7 @@
 # Generate a standalone C header from explicit ordered Lizp sources:
 #
 #   bvm_lizp_static(<existing-target> OUT_DIR <directory> SOURCES <file>...
-#                   [KCONFIG <snapshot>])
+#                   [KCONFIG <snapshot>] [TIER builtins|templates|programmable] [NO_PRELUDE])
 #
 # SOURCES is an ordered CMake list relative to the calling source directory
 # and may contain repeats. Paths must be known at configure time.
@@ -17,7 +17,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/bvm_lizpc.cmake")
 _bvm_lizpc_schedule_commands()
 
 function(bvm_lizp_static target)
-    cmake_parse_arguments(PARSE_ARGV 1 _bvm_static "" "OUT_DIR" "SOURCES;KCONFIG")
+    cmake_parse_arguments(PARSE_ARGV 1 _bvm_static "NO_PRELUDE" "OUT_DIR" "SOURCES;KCONFIG;TIER")
     if(DEFINED _bvm_static_UNPARSED_ARGUMENTS OR DEFINED _bvm_static_KEYWORDS_MISSING_VALUES
        OR "${_bvm_static_OUT_DIR}" STREQUAL "" OR "${_bvm_static_SOURCES}" STREQUAL ""
        OR NOT TARGET "${target}")
@@ -63,6 +63,33 @@ function(bvm_lizp_static target)
         endif()
         set(snapshot_args --kconfig "${snapshot}")
     endif()
+    set(tier builtins)
+    # For absent keywords cmake_parse_arguments unsets the local variable.
+    # Examine the same arguments as PARSE_ARGV, excluding the target name
+    # and not splitting quoted lists. Never consult an inherited tier.
+    set(tier_supplied FALSE)
+    math(EXPR last_arg "${ARGC} - 1")
+    foreach(index RANGE 1 ${last_arg})
+        if("${ARGV${index}}" STREQUAL "TIER")
+            set(tier_supplied TRUE)
+            break()
+        endif()
+    endforeach()
+    if(tier_supplied)
+        if(NOT _bvm_static_TIER MATCHES "^(builtins|templates|programmable)$")
+            message(FATAL_ERROR "bvm_lizp_static TIER requires builtins, templates or programmable")
+        endif()
+        set(tier "${_bvm_static_TIER}")
+    endif()
+    set(prelude_paths "")
+    if(_bvm_static_NO_PRELUDE)
+        set(macro_args --tier "${tier}" --no-prelude)
+        set(prelude_record ", \"prelude\": false")
+    else()
+        _bvm_lizpc_prelude(prelude_revision prelude_paths)
+        set(macro_args --tier "${tier}" --prelude-revision "${prelude_revision}")
+        set(prelude_record ", \"prelude\": true, \"prelude_revision\": \"${prelude_revision}\"")
+    endif()
     set(zephyr_args "")
     if(_bvm_lizp_zephyr_composition)
         set(zephyr_args --zephyr-entry)
@@ -82,7 +109,7 @@ function(bvm_lizp_static target)
     # Use the physical directory so aliases cannot acquire independent rules.
     execute_process(
         COMMAND "${Python3_EXECUTABLE}" -B "${driver}" --check-paths --out-dir "${_bvm_static_OUT_DIR}"
-                ${snapshot_args} ${zephyr_args} ${previous} -- ${sources}
+                ${snapshot_args} ${macro_args} ${zephyr_args} ${previous} -- ${sources}
         WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
         RESULT_VARIABLE status OUTPUT_VARIABLE checked_dir ERROR_VARIABLE error)
     if(NOT status STREQUAL "0")
@@ -98,7 +125,7 @@ function(bvm_lizp_static target)
         _bvm_lizpc_json_string(json_snapshot "${snapshot}")
         string(APPEND record ", \"kconfig\": ${json_snapshot}")
     endif()
-    string(APPEND record "}")
+    string(APPEND record ", \"tier\": \"${tier}\"${prelude_record}}")
     set_property(GLOBAL APPEND PROPERTY _BVM_LIZP_STATIC_COMPOSITIONS "${record}")
     _bvm_lizpc_schedule_commands()
 
@@ -114,9 +141,10 @@ function(bvm_lizp_static target)
     set(header "${out_dir}/lizp_generated.h")
     add_custom_command(
         OUTPUT "${rule}.stamp" "${combined}" "${header}"
-        COMMAND "${Python3_EXECUTABLE}" -B "${driver}" --out-dir "${out_dir}" ${snapshot_args} -- ${sources}
+        COMMAND "${Python3_EXECUTABLE}" -B "${driver}" --out-dir "${out_dir}" ${snapshot_args} ${macro_args} -- ${sources}
         COMMAND "${CMAKE_COMMAND}" -E touch "${rule}.stamp"
-        DEPENDS ${sources} ${snapshot} "${CMAKE_BINARY_DIR}/lizp_commands.json" "${driver}" ${BVM_LIZPC_DEPENDS}
+        DEPENDS ${sources} ${snapshot} "${CMAKE_BINARY_DIR}/lizp_commands.json" "${driver}"
+                ${BVM_LIZPC_DEPENDS} ${prelude_paths}
         VERBATIM)
     add_custom_target("${target}_lizp_static" DEPENDS "${rule}.stamp" "${combined}" "${header}")
     add_dependencies("${target}" "${target}_lizp_static")

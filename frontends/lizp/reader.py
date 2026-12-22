@@ -25,7 +25,8 @@ class Span:
         return self if trace == self.trace else replace(self, trace=trace)
 
 
-def merge_traces(enclosing: tuple[Span, ...], attached: tuple[Span, ...]) -> tuple[Span, ...]:
+def merge_traces(enclosing: tuple[Span, ...], attached: tuple[Span, ...], *,
+                 before_join=None) -> tuple[Span, ...]:
     """Keep both lineages, counting only their common prefix once."""
     shared = 0
     for outer_frame, attached_frame in zip(enclosing, attached):
@@ -34,6 +35,10 @@ def merge_traces(enclosing: tuple[Span, ...], attached: tuple[Span, ...]) -> tup
         shared += 1
     if shared == len(enclosing):
         return attached
+    if shared == len(attached):
+        return enclosing
+    if before_join is not None:
+        before_join(len(enclosing) + len(attached) - shared)
     return enclosing + attached[shared:]
 
 

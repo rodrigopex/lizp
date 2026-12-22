@@ -8,8 +8,9 @@ LSP lines end at ``\\n``, ``\\r\\n`` or ``\\r`` only.
 from bisect import bisect_right
 from dataclasses import dataclass
 
-from ..reader import FLOAT, INTEGER, RADIX, SYMBOL, Token, scan
+from ..reader import FLOAT, INTEGER, RADIX, SYMBOL, Limits, Token, scan
 from ..resolve import ARITHMETIC, COMPARISONS, CORE, DEFERRED_TYPES, TYPE_NAMES
+from ..static_syntax import SCHEMA_FORMS, SCHEMA_INCLUDE
 
 TOKEN_TYPES = ("comment", "keyword", "type", "number", "operator", "function",
                "variable", "property", "namespace", "macro")
@@ -81,6 +82,52 @@ def tree(text: str) -> tuple[Node, ...]:
         start, children = stack.pop()
         stack[-1][1].append(Node(start, len(text), children=tuple(children), closed=False))
     return tuple(stack[0][1])
+
+
+def schema_include_completion(text: str, offset: int) -> tuple[int, int] | None:
+    """Range for the canonical option in an unfinished schema header."""
+    limit = Limits().source_bytes
+    if not 0 < offset <= limit:
+        return None
+    prefix = text[:offset]
+    last = None
+    for token in scan(prefix, comments=True):
+        last = token
+    if last is not None and last.kind == "comment" and last.span.end == offset:
+        return None
+
+    nodes = tree(prefix)
+    while nodes:
+        node = nodes[-1]
+        if node.closed or (len(nodes) > 1 and (prev := nodes[-2].token) is not None
+                           and prev.kind == "prefix"):
+            return None
+        if node.head() != "progn":
+            break
+        nodes = node.children[1:]
+    else:
+        return None
+
+    if node.head() not in SCHEMA_FORMS or len(node.children) not in (2, 3):
+        return None
+    name = node.children[1].token
+    if name is None or name.kind != "atom" or name.text.startswith(":") or name.span.end == offset:
+        return None
+    if len(node.children) == 2:
+        # Do not insert another keyword immediately before an existing one.
+        following = next(scan(text[offset:limit]), None)
+        if following is not None and following.kind == "atom":
+            return None
+        return offset, offset
+    option = node.children[2].token
+    if option is None or option.kind != "atom" or option.span.end != offset:
+        return None
+    whole = next(scan(text[option.span.start:limit]))
+    if not option.text.startswith(":") or not SCHEMA_INCLUDE.startswith(option.text.lower()):
+        return None
+    if not SCHEMA_INCLUDE.startswith(whole.text.lower()):
+        return None
+    return option.span.start, option.span.start + whole.span.end
 
 
 def classify(token: Token, head: bool) -> str | None:

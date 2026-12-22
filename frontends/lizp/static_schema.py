@@ -14,18 +14,22 @@ from .static_eval import (
     _binding_name, _checked_expr, _declared_binding_name, _declared_binding_type, _is_name,
     _static_type,
 )
+from .static_syntax import (
+    DeclarationSite, PROPERTY_FORMS, REFINE_PROPERTY, SCHEMA_FORMS, SCHEMA_INCLUDE,
+    declaration_sequence,
+)
 from .static_values import StaticType, StaticValue
 
 
 _BINDINGS = frozenset(("defvar", "defconst"))
-_MEMBERS = _BINDINGS | {"defprop"}
-_DECLARATIONS = _MEMBERS | {"deffeature"}
+_MEMBERS = _BINDINGS | PROPERTY_FORMS
+_DECLARATIONS = _MEMBERS | SCHEMA_FORMS
 _NODES = frozenset(("feature", "feature-group"))
 _OTHER_DECLARATIONS = frozenset((
     "behavior", "vm", "vm-trait", "native", "defnative", "import", "use",
     "interface", "entry-abi", "defentry", "defentry-default", "defun", "defmacro", "on",
 ))
-_RESERVED_PUBLIC = frozenset(("compatible", "extends", "label", "enabled", "status"))
+_RESERVED_PUBLIC = frozenset(("compatible", "label", "enabled", "status"))
 _PROPERTY_OPTIONS = frozenset((":required", ":default", ":min", ":max"))
 
 
@@ -41,6 +45,7 @@ class PropertyDecl:
     type: StaticType
     options: tuple[PropertyOption, ...]
     form: ListNode
+    explicit_refinement: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,8 +65,8 @@ class SchemaDecl:
     name: Symbol
     parent: Symbol | None
     form: ListNode
-    capture_index: int  # index in the original top-level forms, not the schema index
-    body: tuple[_Member | _SYNTAX, ...]
+    capture_index: int  # index in the ordered input to schema registration
+    body: tuple[tuple[_Member | _SYNTAX, int], ...]
     members: Mapping[str, _Member]
 
 
@@ -115,8 +120,11 @@ class ResolvedSchema:
 class DuplicateDeclaration(Diagnostic):
     def __init__(self, description: str, span: Span, first_span: Span):
         self.first_span = first_span
+        first = first_span.call_origin or first_span
         super().__init__(f"duplicate {description} "
-                         f"(first at {first_span.source}:{first_span.line}:{first_span.column})", span)
+                         f"(first at {first.source}:{first.line}:{first.column})", span,
+                         related=((first, "First declaration"),)
+                         if span.trace or first_span.trace else ())
 
 
 class InheritanceConflict(Diagnostic):
@@ -197,8 +205,8 @@ def _check_context(form: _SYNTAX, budget: _Budget, depth: int, direct: frozenset
         if op in _OTHER_DECLARATIONS:
             raise Diagnostic(f"{op} is not permitted in static source", head.span)
         if op in _DECLARATIONS and not (len(stack) == 1 and op in direct):
-            expected = "top-level" if op == "deffeature" else (
-                "schema member" if op == "defprop" else "top-level or schema member")
+            expected = "top-level" if op in SCHEMA_FORMS else (
+                "schema member" if op in PROPERTY_FORMS else "top-level or schema member")
             raise Diagnostic(f"{op} must be a direct {expected} declaration", head.span)
         if node.items:
             stack.append(_children(node, op, position))
@@ -224,9 +232,9 @@ def _binding(form: ListNode, op: str) -> BindingDecl:
     return BindingDecl(name, public, _declared_binding_type(form, op), form.items[2], form)
 
 
-def _property(form: ListNode, budget: _Budget) -> PropertyDecl:
+def _property(form: ListNode, op: str, budget: _Budget) -> PropertyDecl:
     if len(form.items) < 3:
-        raise Diagnostic("expected (defprop name type [options ...])", form.span)
+        raise Diagnostic(f"expected ({op} name type [options ...])", form.span)
     binder, annotation = form.items[1:3]
     name = _binding_name(binder)
     _check_public_name(name, binder.span)
@@ -253,16 +261,22 @@ def _property(form: ListNode, budget: _Budget) -> PropertyDecl:
     budget.step(form.span, len(options))  # copy option references to the result
     if budget.facts is not None:
         budget.facts.add(binder.span, name, "member", typ)
-    return PropertyDecl(name, typ, tuple(options.values()), form)
+    return PropertyDecl(name, typ, tuple(options.values()), form, op == REFINE_PROPERTY)
 
 
-def _schema(form: ListNode, capture_index: int, schemas: Mapping[str, SchemaDecl],
-            budget: _Budget) -> SchemaDecl:
-    budget.visit(form.span, 1)
-    budget.visit(form.items[0].span, 2)
+def _unknown_schema_option(keyword: Symbol) -> Diagnostic:
+    hint = "; use :include" if keyword.name == ":extends" else ""
+    return Diagnostic(f"unknown schema option: {keyword.name}{hint}", keyword.span)
+
+
+def _schema(form: ListNode, op: str, capture_index: int, schemas: Mapping[str, SchemaDecl],
+            budget: _Budget, depth: int) -> SchemaDecl:
+    budget.visit(form.span, depth)
+    depth += 1
+    budget.visit(form.items[0].span, depth)
     if len(form.items) < 2:
-        raise Diagnostic("expected (deffeature name [:extends parent] ...)", form.span)
-    budget.visit(form.items[1].span, 2)
+        raise Diagnostic(f"expected ({op} name [:include parent] ...)", form.span)
+    budget.visit(form.items[1].span, depth)
     name = _schema_name(form.items[1])
     if name.name in schemas:
         raise DuplicateDeclaration(f"schema: {name.name}", name.span, schemas[name.name].name.span)
@@ -270,35 +284,37 @@ def _schema(form: ListNode, capture_index: int, schemas: Mapping[str, SchemaDecl
     start, parent = 2, None
     if len(form.items) > 2 and _keyword(form.items[2]):
         keyword = form.items[2]
-        budget.visit(keyword.span, 2)
-        if keyword.name != ":extends":
-            raise Diagnostic(f"unknown schema option: {keyword.name}", keyword.span)
-        if len(form.items) == 3:
-            raise Diagnostic("missing literal parent name after :extends", keyword.span)
-        budget.visit(form.items[3].span, 2)
+        budget.visit(keyword.span, depth)
+        if keyword.name != SCHEMA_INCLUDE:
+            raise _unknown_schema_option(keyword)
+        if len(form.items) == 3 or _keyword(form.items[3]):
+            raise Diagnostic(f"missing literal parent name after {keyword.name}", keyword.span)
+        budget.visit(form.items[3].span, depth)
         parent = _schema_name(form.items[3])
         start = 4
 
     budget.reserve(name.span, 2)  # schema and registry index
-    body: list[_Member | _SYNTAX] = []
+    body: list[tuple[_Member | _SYNTAX, int]] = []
     members: dict[str, _Member] = {}
-    for child in islice(form.items, start, None):
-        _check_context(child, budget, 2, _MEMBERS)
+    for child, level in declaration_sequence(islice(form.items, start, None), budget, depth,
+                                              check_head_depth=True):
+        _check_context(child, budget, level, _MEMBERS)
         if _keyword(child):
-            if child.name == ":extends":
+            if child.name == SCHEMA_INCLUDE:
                 if parent is not None:
-                    raise DuplicateDeclaration("schema option: :extends", child.span, form.items[2].span)
-                raise Diagnostic(":extends must immediately follow the schema name", child.span)
-            raise Diagnostic(f"unknown schema option: {child.name}", child.span)
+                    raise DuplicateDeclaration(f"schema inclusion option: {SCHEMA_INCLUDE}",
+                                               child.span, form.items[2].span)
+                raise Diagnostic(f"{child.name} must immediately follow the schema name", child.span)
+            raise _unknown_schema_option(child)
         budget.reserve(child.span)
         head = _head(child)
         op = head.name if head is not None else None
         if op not in _MEMBERS:
-            body.append(child)
+            body.append((child, level))
             continue
         budget.reserve(child.span, 2)  # member and member index
-        if op == "defprop":
-            member = _property(child, budget)
+        if op in PROPERTY_FORMS:
+            member = _property(child, op, budget)
         else:
             member = _binding(child, op)
         first = members.get(member.name)
@@ -306,13 +322,18 @@ def _schema(form: ListNode, capture_index: int, schemas: Mapping[str, SchemaDecl
             raise DuplicateDeclaration(f"schema member: {member.name}", child.items[1].span,
                                        first.form.items[1].span)
         members[member.name] = member
-        body.append(member)
+        body.append((member, level))
     budget.step(form.span, len(body))
     return SchemaDecl(name, parent, form, capture_index, tuple(body), MappingProxyType(members))
 
 
 def register_schemas(forms: Iterable[_SYNTAX], *, budget: _Budget) -> SchemaRegistry:
-    """Index already-read forms. The caller owns the budget for all static passes.
+    """Index a declaration sequence that has not yet been spliced."""
+    return register_schema_sites(declaration_sequence(forms, budget, 1), budget=budget)
+
+
+def register_schema_sites(sites: Iterable[DeclarationSite], *, budget: _Budget) -> SchemaRegistry:
+    """Index already-spliced forms using the invocation's shared budget.
 
     Parent names are unresolved. Body expressions and original top-level
     forms are retained for later checking; this registry is not validation
@@ -320,14 +341,14 @@ def register_schemas(forms: Iterable[_SYNTAX], *, budget: _Budget) -> SchemaRegi
     """
     top: list[_SYNTAX] = []
     schemas: dict[str, SchemaDecl] = {}
-    for form in forms:
+    for form, depth in sites:
         budget.reserve(form.span)
         head = _head(form)
-        if head is not None and head.name == "deffeature":
-            schema = _schema(form, len(top), schemas, budget)
+        if head is not None and head.name in SCHEMA_FORMS:
+            schema = _schema(form, head.name, len(top), schemas, budget, depth)
             schemas[schema.name.name] = schema
         else:
-            _check_context(form, budget, 1, _BINDINGS)
+            _check_context(form, budget, depth, _BINDINGS)
         top.append(form)
     if top:
         budget.step(top[-1].span, len(top))
@@ -411,6 +432,8 @@ def _resolve_schema(decl: SchemaDecl, parent: ResolvedSchema | None, budget: _Bu
         resolved: _PublicMember
         if isinstance(member, PropertyDecl):
             previous = inherited if isinstance(inherited, ResolvedProperty) else None
+            if member.explicit_refinement and previous is None:
+                raise Diagnostic(f"cannot refine unknown inherited property: {name}", span)
             resolved = _resolve_property(decl, member, previous, budget)
         else:
             budget.reserve(span)
@@ -583,7 +606,7 @@ class _SchemaChecks:
                             budget.reserve(member.form.span)
                             self.property_slots[id(member)] = checker.slot(
                                 member.type, False, member.form.items[1].span)
-            for member in decl.body:
+            for member, depth in decl.body:
                 # Earlier schema declarations have types, not runtime slots.
                 # Any local slots for option expressions can be reused.
                 if not instances:
@@ -606,7 +629,7 @@ class _SchemaChecks:
                         if not instances:
                             checker.slots = global_slots
                         expr = _checked_expr(checker, operand, expected=member.type,
-                                             origin=member.form.items[2].span, depth=3)
+                                             origin=member.form.items[2].span, depth=depth + 1)
                         if not instances and checker.slots > self.slots:
                             budget.step(operand.span, checker.slots - self.slots)
                             self.slots = checker.slots
@@ -617,10 +640,10 @@ class _SchemaChecks:
                             budget.reserve(operand.span)
                             body.append(entry)
                 elif isinstance(member, BindingDecl):
-                    budget.enter(member.form.span, 2)
+                    budget.enter(member.form.span, depth)
                     checker.pure = True
                     expr = _checked_expr(
-                        checker, member.initializer, expected=member.type, depth=3,
+                        checker, member.initializer, expected=member.type, depth=depth + 1,
                         origin=member.form.items[4].span if member.type is not None else None)
                     binder = member.form.items[1]
                     budget.reserve(binder.span, 2 if member.public else 1)
@@ -637,7 +660,7 @@ class _SchemaChecks:
                         self.constant_slots[id(member)] = slot
                 else:
                     checker.pure = False
-                    expr = _checked_expr(checker, member, effects_only=True, depth=2)
+                    expr = _checked_expr(checker, member, effects_only=True, depth=depth)
                     if instances:
                         budget.reserve(member.span)
                         body.append(expr)
