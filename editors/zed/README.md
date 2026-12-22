@@ -49,15 +49,17 @@ directory elsewhere, set `commandsDir`:
 
 ## What it does
 
-- **As you type:** reader errors, plus the outline and folding.
-- **On open and save:** the server runs every recorded `lizpc` command that
-  reads the file. The check uses open buffers rather than the files on disk, and
-  writes nothing. Each error and warning, such as `W_ZEPHYR_MSLEEP`, appears in
-  the file it names, so an error in a trait shows up in the trait file. Macro
-  expansion frames appear as related information. The compiler stops at its
-  first error, so a save reports at most one error.
-- **With no recorded command for the file:** only syntax errors are shown,
-  plus one notice explaining how to get a build context.
+- **As you type:** reader errors, outline and folding. When a build context
+  exists, the server also checks the recorded inputs in memory using open
+  buffers. Errors and warnings appear in the file they name, with related
+  locations, including macro expansion frames. Each context stops at its
+  first compiler error.
+- **For static compositions:** hover on a Kconfig reference, binding or
+  feature member, or complete resolved keys after `kconfig.`. The server
+  labels results by build, and refreshes open files when fragments,
+  databases or snapshots change. It does not run builds or write artifacts.
+- **Without a recorded context:** syntax checks continue, with a notice
+  explaining how to get a build context. Kconfig values remain unavailable.
 
 Highlighting comes from the Common Lisp tree-sitter grammar plus the queries
 in `languages/lizp`. Known limits:
