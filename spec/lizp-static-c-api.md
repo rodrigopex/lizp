@@ -1,7 +1,7 @@
-# Lizp static C API — Milestone 1 contract
+# Lizp static C API
 
-**Status:** implemented by the static backend in the current checkout, not a
-claim that static support shipped in v0.1.0. The
+**Status:** the Milestone 1 API and CP2 string values below are implemented;
+this is not a claim that static support shipped in v0.1.0. The
 [static language specification](lizp-static.md) defines what is evaluated,
 what exists, and which values are public. This document defines how C reads
 those results; it does not add language forms or evaluation rules.
@@ -128,7 +128,7 @@ iteration macro through its callback is not supported.
   implementation; they do not require exact-width C typedefs or carry Lizp
   arithmetic rules into C. For example, the lower `i32` bound can be
   `(-2147483648LL)`, and the upper `u32` bound `4294967295UL`.
-- Values, counts and predicates work in `#if` and in C integer constant
+- Scalar values, counts and predicates work in `#if` and in C integer constant
   expressions, including `_Static_assert`, `case` labels and fixed array
   bounds, subject to the context's range and type constraints. In particular,
   a C11 enumerator's value must fit `int`, and an array bound must be
@@ -148,6 +148,72 @@ iteration macro through its callback is not supported.
   constant unless selected in a constant-expression context. Its macro
   arguments must still be valid preprocessing input even when not selected;
   this interface does not promise to suppress macro expansion diagnostics.
+
+<a id="proposed-string-values-cp2"></a>
+
+## String values (CP2)
+
+The existing `LZ_CONST`, `LZ_FEAT_CONST` and `LZ_FEAT_PROP` accessors
+return string values as **one ordinary unprefixed C11 string literal**.
+Presence checks are type-independent, including for `""`; `PROP_OR`
+preserves its existing expression form and works for string pointers with
+a compatible fallback. Because it parenthesizes the chosen expression, do
+not use `PROP_OR` to initialize a character array or concatenate literals.
+Use the direct accessors for those cases. String values are not `#if`
+operands, integer constant expressions, or suitable for equality by
+pointer comparison.
+
+Render each UTF-8 byte as a backslash and exactly three octal digits
+(`\001` through `\377`) between `"` characters, including ASCII bytes. The
+empty value renders as `""`. C adds exactly one zero terminator; no source
+byte is NUL. The generated header remains ASCII with LF line endings;
+numeric escapes specify byte values independently of the compiler's
+execution character set and avoid quote, trigraph and escape-boundary
+ambiguity. A string has `sizeof` equal to its UTF-8 byte length plus one.
+On a C implementation with wider `char`, this is that many C `char` units
+holding UTF-8 octet values, not a promise about physical 8-bit storage.
+Inspect bytes through an `unsigned char` array or view, not by converting
+possibly negative plain `char` values. Modifying a string literal is
+undefined behavior. A compiler may merge identical literals; do not rely
+on addresses.
+
+The [768-byte string limit](lizp-static.md#static-strings-cp2) bounds the
+literal to 3,074 source characters (including quotes). Existing preprocessor
+limits still apply to the overall header and user expansions. Also bound
+the sum of UTF-8 byte lengths over all present public string values in one
+header to **1,000,000 bytes**, counting each exported occurrence even when
+the value is shared. Charge in emission order: nodes in tree preorder,
+each node's properties then constants in resolved member order, then
+global constants in declaration order. Report exhaustion at the export
+crossing the limit, before rendering it; do not publish a partial header.
+The header declares no objects or backing storage. C chooses whether to use
+a literal, point to it, or initialize an application-owned array.
+
+For `wire` and `empty` in the [CP2 example](lizp-static.md#static-strings-cp2),
+the direct accessors expand to `"\303\251\042\012"` and `""`, respectively.
+For the same input, `title` is a present string property even on disabled
+`station`.
+
+```c
+#include "lizp_generated.h"
+
+static const unsigned char wire[] = LZ_CONST(wire);
+static const unsigned char *const title =
+    (const unsigned char *)LZ_FEAT_PROP_OR(LZ_FEAT_LABEL(station), title, "missing");
+_Static_assert(sizeof wire == 5, "UTF-8 bytes plus terminator");
+_Static_assert(LZ_CONST_EXISTS(empty) && sizeof LZ_CONST(empty) == 1,
+               "empty is present");
+
+int main(void)
+{
+    return !(wire[0] == 0xc3 && wire[1] == 0xa9 &&
+             wire[2] == 0x22 && wire[3] == 0x0a &&
+             wire[4] == 0 && title[0] == 0x63);
+}
+```
+
+Neither later formatting nor importing Kconfig adds a C accessor. The same
+public values expand to the same literals regardless of their origin.
 
 ## Example: `messaging.queue`
 

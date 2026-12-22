@@ -28,7 +28,7 @@ def main():
             source=file.read(limits.source_bytes+1)
         if len(source)>limits.source_bytes: raise Diagnostic("reader source size limit exceeded")
         text=source.decode("utf-8",errors="strict")
-        forms=read(text,a.file,limits)
+        forms=read(text,a.file,limits,allow_strings=False)
         out=Expander(a.tier).expand(forms)
         fresh_ids={}
         print(json.dumps([wire(x,fresh_ids) for x in out],separators=(",",":")))

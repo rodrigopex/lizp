@@ -18,7 +18,7 @@ LIMITS = VM_LIMITS
 
 def machine_declaration(path, *, text=None):
     """Read identity only: no trait/preload loading or behavior lowering."""
-    forms = read(read_source(path) if text is None else text, str(path))
+    forms = read(read_source(path) if text is None else text, str(path), allow_strings=False)
     if len(forms) != 1 or head(forms[0]) != "vm" or len(forms[0].items) < 2:
         raise Diagnostic("expected exactly one (vm NAME ...) declaration")
     vm = forms[0]

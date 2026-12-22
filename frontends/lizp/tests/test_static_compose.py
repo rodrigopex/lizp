@@ -132,7 +132,8 @@ _Static_assert(_Generic(LZ_CONST(result), {c_type}: 1, default: 0), "wrong type"
         }), ())
         issue, = self.check_fragments({self.add.name: "\r\n(assert nil)"})
         self.assertIn("assertion failed", issue.message)
-        self.assertEqual((issue.location.file, issue.location.start), (str(self.add), 2))
+        self.assertEqual((issue.location.file, issue.location.start, issue.location.end),
+                         (str(self.add), 10, 13))
         for path, snapshot in snapshots.items():
             self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), snapshot)
         missing = self.root / "new.lizp"
@@ -278,7 +279,8 @@ add_custom_target(ordinary ALL DEPENDS "${{CMAKE_CURRENT_BINARY_DIR}}/ordinary/l
 
             def configure(order, *settings):
                 run("cmake", "-G", generator, "-S", str(root), "-B", str(work),
-                    "-DCMAKE_BUILD_TYPE=Release", "-DORDER=" + ";".join(order), *settings)
+                    "-DCMAKE_BUILD_TYPE=Release", "-Darg_KCONFIG:STRING=unused.json",
+                    "-DORDER=" + ";".join(order), *settings)
 
             def make(ok=True):
                 return run("cmake", "--build", str(work), "--parallel", "4", ok=ok)
@@ -323,7 +325,7 @@ add_custom_target(ordinary ALL DEPENDS "${{CMAKE_CURRENT_BINARY_DIR}}/ordinary/l
             prior_header = header.read_bytes()
             (root / "export.lizp").write_text("(assert nil)", encoding="utf-8")
             for _ in range(2):
-                self.assertIn(f"{root / 'export.lizp'}:1:1", make(ok=False))
+                self.assertIn(f"{root / 'export.lizp'}:1:9", make(ok=False))
                 self.assertTrue(staged.read_bytes().endswith(b"(assert nil)"))
                 self.assertEqual(header.read_bytes(), prior_header)
             prior_stage = staged.read_bytes()
@@ -424,6 +426,66 @@ add_executable(peer main.c)
     def test_ninja(self):
         self.exercise_build("Ninja")
 
+    def test_standalone_snapshot_input_and_record(self):
+        with tempfile.TemporaryDirectory(prefix="lizp cmake snapshot ") as temp:
+            root = Path(temp).resolve()
+            work = root / "build"
+            sub = root / "sub"
+            sub.mkdir()
+            (root / "CMakeLists.txt").write_text(f"""\
+cmake_minimum_required(VERSION 3.20)
+project(standalone C)
+include("{ROOT.as_posix()}/cmake/bvm_lizp_static.cmake")
+add_subdirectory(sub)
+""")
+            (sub / "main.c").write_text('#include "lizp_generated.h"\n'
+                                       'int main(void) { return LZ_CONST(level); }\n')
+            (sub / "app.lizp").write_text("(defconst level kconfig.TEST_LEVEL)\n")
+            (sub / "CMakeLists.txt").write_text("""\
+add_executable(app main.c)
+bvm_lizp_static(app OUT_DIR generated SOURCES app.lizp KCONFIG "snapshot data-NOTFOUND")
+""")
+            context = work / "sub" / "snapshot data-NOTFOUND"
+            context.parent.mkdir(parents=True)
+
+            def run(*args, status=0):
+                result = subprocess.run(args, capture_output=True, text=True)
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                return result.stdout + result.stderr
+
+            for level in (3, 7):
+                context.write_text(json.dumps({
+                    "version": 1,
+                    "symbols": {"TEST_LEVEL": {"type": "int", "state": "resolved", "value": level}},
+                }))
+                if level == 3:
+                    run("cmake", "-S", str(root), "-B", str(work))
+                    database = json.loads((work / "lizp_commands.json").read_text())
+                    self.assertEqual(database["static_compositions"], [{
+                        "directory": str(work / "sub"),
+                        "sources": [str(sub / "app.lizp")],
+                        "out_dir": str(work / "sub/generated"),
+                        "kconfig": str(context),
+                    }])
+                run("cmake", "--build", str(work))
+                run(str(work / "sub/app"), status=level)
+
+            for args, error in (
+                ('OUT_DIR generated SOURCES app.lizp KCONFIG generated/lizp_generated.h',
+                 "would replace its Kconfig snapshot"),
+                ('OUT_DIR generated SOURCES app.lizp KCONFIG a KCONFIG b',
+                 "KCONFIG requires exactly one concrete snapshot path"),
+                ('OUT_DIR generated SOURCES app.lizp KCONFIG "$<TARGET_FILE:app>"',
+                 "KCONFIG requires exactly one concrete snapshot path"),
+                ('OUT_DIR generated SOURCES app.lizp KCONFIG "list;not a path"',
+                 "KCONFIG requires exactly one concrete snapshot path"),
+            ):
+                with self.subTest(args=args):
+                    (sub / "CMakeLists.txt").write_text(
+                        f"add_executable(app main.c)\nbvm_lizp_static(app {args})\n")
+                    log = run("cmake", "-S", str(root), "-B", str(work), status=1)
+                    self.assertIn(error, " ".join(log.split()))
+
 
 @unittest.skipUnless(importlib.util.find_spec("pygls"), "pygls is not installed")
 class LspCompositionTests(unittest.TestCase):
@@ -453,7 +515,8 @@ class LspCompositionTests(unittest.TestCase):
             try:
                 client.open(inc, "(setf n (+ n 2))")
                 error, = client.wait_diagnostics(uri(verify), has_error)
-                self.assertEqual(error["range"]["start"], {"line": 1, "character": 0})
+                self.assertEqual(error["range"], {"start": {"line": 1, "character": 8},
+                                                  "end": {"line": 1, "character": 15}})
                 client.change(inc, inc.read_text(encoding="utf-8"))
                 client.save(inc)
                 client.wait_diagnostics(uri(verify), lambda diagnostics: not diagnostics)

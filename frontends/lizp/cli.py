@@ -46,7 +46,7 @@ def _raw_program(source: Path, warnings: list):
     declarations = {}
     behaviors = []
     native_forms = []
-    for form in read(text, str(source)):
+    for form in read(text, str(source), allow_strings=False):
         if head(form) == "native":
             native, symbol = _native_declaration(form, len(declarations) + 1, text)
             if native.name in declarations:
@@ -132,6 +132,8 @@ def make_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParser
                         help="output a firmware-linked instance (default), a standalone package, "
                              "raw test bytecode, a static configuration header, or a fixed machine")
     parser.add_argument("--out-dir", required=True, type=Path)
+    parser.add_argument("--kconfig", type=Path, action="append", default=[],
+                        help="resolved Kconfig snapshot for --emit static")
     parser.add_argument("--declarations", help="relative trusted C header for instance, non-trait package, or VM output")
     parser.add_argument("--tier", choices=("builtins", "templates", "programmable"))
     parser.add_argument("--embedded-instance", metavar="NAME",
@@ -152,14 +154,18 @@ def make_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParser
 
 def analyze(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Analysis:
     """Validate options and compile without writing; usage errors go to parser.error."""
+    if args.kconfig and args.emit != "static":
+        parser.error("--kconfig requires --emit static")
+    if len(args.kconfig) > 1:
+        parser.error("--kconfig may be given only once")
     if args.emit == "static":
         if (args.declarations is not None or args.tier is not None
                 or args.embedded_instance is not None or args.trusted_embedded
                 or args.trim_discarded_reloads or args.grant or args.trait is not None
                 or args.behavior is not None or args.behavior_source is not None
                 or args.vm_source):
-            parser.error("--emit static accepts only source and --out-dir")
-        outputs, warnings = analyze_static(args.source, args.out_dir)
+            parser.error("--emit static accepts only source and --out-dir, with optional --kconfig")
+        outputs, warnings = analyze_static(args.source, args.out_dir, kconfig=next(iter(args.kconfig), None))
         return Analysis(args.out_dir, outputs, tuple(warnings), static=True)
     if args.vm_source and args.emit != "vm-access":
         parser.error("--vm-source requires --emit vm-access")
@@ -225,7 +231,7 @@ def main(argv=None) -> int:
             for warning in result.warnings:
                 print(warning, file=sys.stderr)
         if result.static:
-            write_static_header(result.out_dir, result.outputs, args.source)
+            write_static_header(result.out_dir, result.outputs, args.source, kconfig=next(iter(args.kconfig), None))
         else:
             write_outputs(result.out_dir, result.outputs)
         if not result.raw:

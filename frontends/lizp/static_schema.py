@@ -8,12 +8,13 @@ from types import MappingProxyType
 from typing import TypeVar
 
 from .reader import TOKEN_LENGTH_LIMIT, Diagnostic, ListNode, Literal, Span, Symbol
-from .scalar import Cell, INTEGER_TYPES, Scalar
+from .scalar import INTEGER_TYPES
 from .static_eval import (
     _Budget, _Checker, _Declaration, _Expr, _InstanceValue, _Runner, _Slot, _SYNTAX,
     _binding_name, _checked_expr, _declared_binding_name, _declared_binding_type, _is_name,
-    _scalar_type,
+    _static_type,
 )
+from .static_values import StaticType, StaticValue
 
 
 _BINDINGS = frozenset(("defvar", "defconst"))
@@ -37,7 +38,7 @@ class PropertyOption:
 @dataclass(frozen=True, slots=True)
 class PropertyDecl:
     name: str
-    type: Scalar
+    type: StaticType
     options: tuple[PropertyOption, ...]
     form: ListNode
 
@@ -46,7 +47,7 @@ class PropertyDecl:
 class BindingDecl:
     name: str
     public: bool  # defconst; defvar is private and mutable
-    type: Scalar | None  # explicit annotation, not the inferred binding type
+    type: StaticType | None  # explicit annotation, not the inferred binding type
     initializer: _SYNTAX
     form: ListNode
 
@@ -122,7 +123,8 @@ class InheritanceConflict(Diagnostic):
     def __init__(self, message: str, span: Span, inherited_span: Span):
         self.inherited_span = inherited_span
         super().__init__(f"{message} (inherited declaration at {inherited_span.source}:"
-                         f"{inherited_span.line}:{inherited_span.column})", span)
+                         f"{inherited_span.line}:{inherited_span.column})", span,
+                         related=((inherited_span, "Inherited declaration"),))
 
 
 class InheritanceCycle(Diagnostic):
@@ -228,7 +230,7 @@ def _property(form: ListNode, budget: _Budget) -> PropertyDecl:
     binder, annotation = form.items[1:3]
     name = _binding_name(binder)
     _check_public_name(name, binder.span)
-    typ = _scalar_type(annotation)
+    typ = _static_type(annotation)
     options: dict[str, PropertyOption] = {}
     for index in range(3, len(form.items), 2):
         keyword = form.items[index]
@@ -249,6 +251,8 @@ def _property(form: ListNode, budget: _Budget) -> PropertyDecl:
         budget.reserve(keyword.span)
         options[key] = PropertyOption(keyword, operand)
     budget.step(form.span, len(options))  # copy option references to the result
+    if budget.facts is not None:
+        budget.facts.add(binder.span, name, "member", typ)
     return PropertyDecl(name, typ, tuple(options.values()), form)
 
 
@@ -526,7 +530,8 @@ def _refined_bounds(prop: ResolvedProperty, old_min: _KnownOption | None,
         changed_min = previous is not None and new_min is not None and prop.minimum is not previous.minimum
         location, other = (minimum[1], maximum[1]) if changed_min else (maximum[1], minimum[1])
         raise Diagnostic(f"empty bounds for property: {name} (:min exceeds :max; "
-                         f"other bound at {other.source}:{other.line}:{other.column})", location)
+                         f"other bound at {other.source}:{other.line}:{other.column})", location,
+                         related=((other, "Other property bound"),))
     return minimum, maximum
 
 
@@ -544,7 +549,7 @@ class _SchemaChecks:
         self.names = tuple(decl.name for decl in registry.schemas.values())
         self.options: dict[int, list[tuple[PropertyOption, _Expr]]] = {}
         self.properties: list[ResolvedProperty] = []
-        self.values: dict[int, Cell] = {}
+        self.values: dict[int, StaticValue] = {}
         self.property_slots: dict[int, _Slot] | None = {} if instances else None
         self.constant_slots: dict[int, _Slot] = {}
         self.bodies: dict[int, list[_Declaration | _Expr | tuple[PropertyOption, _Expr]]] = {}
@@ -600,7 +605,8 @@ class _SchemaChecks:
                         checker.pure = True
                         if not instances:
                             checker.slots = global_slots
-                        expr = _checked_expr(checker, operand, expected=member.type, depth=3)
+                        expr = _checked_expr(checker, operand, expected=member.type,
+                                             origin=member.form.items[2].span, depth=3)
                         if not instances and checker.slots > self.slots:
                             budget.step(operand.span, checker.slots - self.slots)
                             self.slots = checker.slots
@@ -613,7 +619,9 @@ class _SchemaChecks:
                 elif isinstance(member, BindingDecl):
                     budget.enter(member.form.span, 2)
                     checker.pure = True
-                    expr = _checked_expr(checker, member.initializer, expected=member.type, depth=3)
+                    expr = _checked_expr(
+                        checker, member.initializer, expected=member.type, depth=3,
+                        origin=member.form.items[4].span if member.type is not None else None)
                     binder = member.form.items[1]
                     budget.reserve(binder.span, 2 if member.public else 1)
                     if instances:
@@ -622,6 +630,8 @@ class _SchemaChecks:
                         body.append(_Declaration(member.name, member.form.span, slot, expr))
                     else:
                         slot = _Slot(None, expr.type, not member.public, binder.span)
+                    if budget.facts is not None:
+                        budget.facts.add(binder.span, member.name, "binding", slot.type)
                     checker.scopes[0][member.name] = slot
                     if member.public:
                         self.constant_slots[id(member)] = slot
@@ -679,7 +689,8 @@ class _SchemaChecks:
             new_min, new_max = self._known(prop.minimum), self._known(prop.maximum)
             minimum, maximum = _refined_bounds(prop, old_min, old_max, new_min, new_max)
             default = (self._known(prop.default)
-                       if with_defaults is None or prop in with_defaults else None)
+                       if (minimum is not None or maximum is not None)
+                       and (with_defaults is None or prop in with_defaults) else None)
             if default is not None:
                 if minimum is not None and default[0] < minimum[0]:
                     self._invalid_default(prop, default[1], ":min", minimum[1])
@@ -692,4 +703,5 @@ class _SchemaChecks:
     def _invalid_default(prop: ResolvedProperty, default: Span, kind: str, bound: Span) -> None:
         primary, other = (default, bound) if prop.default.scope is prop.scope else (bound, default)
         raise Diagnostic(f"default for property {prop.declaration.name} violates {kind} "
-                         f"(other operand at {other.source}:{other.line}:{other.column})", primary)
+                         f"(other operand at {other.source}:{other.line}:{other.column})", primary,
+                         related=((other, "Other property operand"),))

@@ -3,18 +3,25 @@
 import os
 import re
 import tempfile
+import unicodedata
 from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import TypeVar
+from typing import TYPE_CHECKING, TypeVar
 
 from .native_build import Output, read_source
-from .reader import Diagnostic, Symbol, read
+from .reader import Diagnostic, Limits, Span, Symbol, invalid_utf8, read
 from .scalar import Scalar
 from .static_eval import ConstantExport, StaticFileResult, evaluate_file
+from .static_kconfig import prepare_static_forms
+from .static_values import StaticValue, StringValue
+
+if TYPE_CHECKING:
+    from .static_instances import StaticNodeResult
 
 
 _KEY = re.compile(r"[a-z_][a-z0-9_]*\Z", re.ASCII)
 _KeyDecl = TypeVar("_KeyDecl", ConstantExport, Symbol)
+_HEADER_STRING_BYTES = 1_000_000
 
 
 def _c_keys(declarations: Iterable[_KeyDecl], *, kind: str, scope: str,
@@ -33,10 +40,10 @@ def _c_keys(declarations: Iterable[_KeyDecl], *, kind: str, scope: str,
     return keys
 
 
-def _resolve_path(path: str | Path, description: str) -> Path:
+def _resolve_path(path: str | Path, description: str, *, strict: bool = True) -> Path:
     try:
-        return Path(path).resolve(strict=True)
-    except (OSError, RuntimeError) as exc:
+        return Path(path).resolve(strict=strict)
+    except (OSError, RuntimeError, ValueError) as exc:
         raise Diagnostic(f"cannot resolve static {description} path {path}: {exc}") from exc
 
 
@@ -81,14 +88,32 @@ def _same_file(first: Path, second: Path) -> bool:
         raise Diagnostic(f"cannot determine static source/output identity: {exc}") from exc
 
 
+def _planned_alias(first: Path, second: Path) -> bool:
+    if first == second:
+        return True
+    try:
+        return first.samefile(second)
+    except FileNotFoundError:
+        # Neither name needs to exist yet. Conservatively reject case and
+        # Unicode normalization variants of a planned path.
+        return (unicodedata.normalize("NFD", str(first).casefold())
+                == unicodedata.normalize("NFD", str(second).casefold()))
+
+
 def check_static_paths(sources: Sequence[str | Path], output_dir: str | Path,
-                       names: tuple[str, ...]) -> None:
-    """Check all source/output and output/output identities without writing."""
+                       names: tuple[str, ...], *, kconfig: str | Path | None = None) -> None:
+    """Check all input/output and output/output identities without writing."""
     _check_output_directory_path(output_dir)
     # Inspect the original paths: normalizing ".." before following directory
     # symlinks can name a different target.
     outputs = tuple(Path(output_dir) / name for name in names)
     existing = [path for path in outputs if _path_exists(path, "output")]
+    if kconfig is not None:
+        snapshot = _resolve_path(kconfig, "Kconfig snapshot", strict=False)
+        for output in outputs:
+            destination = _resolve_path(output, "output", strict=False)
+            if _planned_alias(snapshot, destination):
+                raise Diagnostic(f"static output would replace its Kconfig snapshot: {kconfig}")
     for source in dict.fromkeys(map(Path, sources)):
         if _path_exists(source, "source"):
             for destination in existing:
@@ -100,16 +125,44 @@ def check_static_paths(sources: Sequence[str | Path], output_dir: str | Path,
                 raise Diagnostic(f"static outputs alias one another: {first} and {second}")
 
 
-def analyze_static(source: str | Path, output_dir: str | Path) -> tuple[
+def read_static_source(source: str | Path, *, limit: int = Limits().source_bytes) -> str:
+    try:
+        return read_source(source, limit=limit)
+    except (UnicodeDecodeError, UnicodeEncodeError) as error:
+        raise invalid_utf8(str(source), error, "static source is not valid UTF-8") from error
+
+
+def analyze_static(source: str | Path, output_dir: str | Path, *, kconfig: str | Path | None = None) -> tuple[
         tuple[Output, ...], tuple[Diagnostic, ...]]:
     """Validate one bounded source and return its deterministic header, without writing."""
-    check_static_paths((source,), output_dir, ("lizp_generated.h",))
-    text = read_source(source)
-    result = evaluate_file(read(text, str(source)))
+    check_static_paths((source,), output_dir, ("lizp_generated.h",), kconfig=kconfig)
+    text = read_static_source(source)
+    prepared = prepare_static_forms(read(text, str(source)), kconfig)
+    result = evaluate_file(prepared.forms)
     return render_static(result)
 
 
 def render_static(result: StaticFileResult) -> tuple[tuple[Output, ...], tuple[Diagnostic, ...]]:
+    remaining_string_bytes = _HEADER_STRING_BYTES
+
+    def c_value(cell: StaticValue, span: Span, name: str,
+                node: "StaticNodeResult | None" = None) -> str:
+        nonlocal remaining_string_bytes
+        if isinstance(cell, StringValue):
+            octets = cell.value.encode("utf-8")
+            if len(octets) > remaining_string_bytes:
+                export = f"global constant {name}"
+                if node is not None:
+                    site = node.name.span
+                    loop = f", loop indices {node.loop_indices}" if node.loop_indices else ""
+                    export = (f"member {name} of node {node.name.name} at "
+                              f"{site.source}:{site.line}:{site.column}{loop}")
+                raise Diagnostic(
+                    f"static C string export limit exceeded (1,000,000 UTF-8 bytes) at {export}", span)
+            remaining_string_bytes -= len(octets)
+            return '"' + "".join(f"\\{octet:03o}" for octet in octets) + '"'
+        return _c_scalar(cell.type, cell.value)
+
     keys = _c_keys(result.exports, kind="constant", scope="global constant scope")
     schemas = _c_keys(result.schema_names, kind="schema",
                       scope="declared schema scope", qualified=True)
@@ -316,7 +369,7 @@ def render_static(result: StaticFileResult) -> tuple[tuple[Output, ...], tuple[D
             public_keys[key] = (name, member.span)
             if member.cell is None:
                 continue
-            value = _c_value(member.cell.type, member.cell.value)
+            value = c_value(member.cell, member.span, name, node)
             lines.append(f"#define LZ_STATIC_{kind}_HAS_MARK_{handle}_{key} "
                          "LZ_STATIC_PROBE()")
             lines.append(f"#define LZ_STATIC_{kind}_HAS_{handle}_{key} 1")
@@ -329,7 +382,7 @@ def render_static(result: StaticFileResult) -> tuple[tuple[Output, ...], tuple[D
         export = keys[key]
         lines.append(f"#define LZ_STATIC_GLOBAL_PRESENT_{key} LZ_STATIC_PROBE()")
         lines.append(f"#define LZ_STATIC_GLOBAL_VALUE_{key} "
-                     f"{_c_value(export.cell.type, export.cell.value)}")
+                     f"{c_value(export.cell, export.span, export.name)}")
     for key in schemas:
         entries = grouped[key]
         enabled = [(index, flag) for index, flag in entries if flag]
@@ -353,7 +406,7 @@ def render_static(result: StaticFileResult) -> tuple[tuple[Output, ...], tuple[D
     return (("lizp_generated.h", "\n".join(lines), "ascii"),), result.warnings
 
 
-def _c_value(typ: Scalar, value: int) -> str:
+def _c_scalar(typ: Scalar, value: int) -> str:
     if typ is Scalar.BOOL:
         return "1" if value else "0"
     if typ is Scalar.U32:
@@ -374,24 +427,24 @@ def _c_key(name: str, span, *, kind: str, scope: str, qualified: bool = False) -
 
 
 def write_static_header(output_dir: str | Path, outputs: tuple[Output, ...],
-                        source: str | Path) -> None:
+                        source: str | Path, *, kconfig: str | Path | None = None) -> None:
     """Atomically replace the one validated generated header."""
     if len(outputs) != 1 or outputs[0][0] != "lizp_generated.h":
         raise ValueError("static output must contain exactly lizp_generated.h")
     _, content, encoding = outputs[0]
     if not isinstance(content, str) or encoding != "ascii":
         raise ValueError("static header must be ASCII text")
-    write_static_output(output_dir, outputs[0], (source,), ())
+    write_static_output(output_dir, outputs[0], (source,), (), kconfig=kconfig)
 
 
 def write_static_output(output_dir: str | Path, output: Output, sources: Sequence[str | Path],
-                        other_outputs: tuple[str, ...]) -> None:
+                        other_outputs: tuple[str, ...], *, kconfig: str | Path | None = None) -> None:
     """Publish one staged text artifact using the static backend's path checks."""
     name, content, encoding = output
     if not isinstance(content, str) or encoding is None:
         raise ValueError("static output must be text with a specified encoding")
     names = (name, *other_outputs)
-    check_static_paths(sources, output_dir, names)
+    check_static_paths(sources, output_dir, names, kconfig=kconfig)
     directory = Path(output_dir)
     directory.mkdir(parents=True, exist_ok=True)
     directory = _resolve_path(directory, "output directory")
@@ -402,7 +455,7 @@ def write_static_output(output_dir: str | Path, output: Output, sources: Sequenc
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
-        check_static_paths(sources, directory, names)
+        check_static_paths(sources, directory, names, kconfig=kconfig)
         os.replace(temporary, directory / name)
     except BaseException:
         if temporary is not None:

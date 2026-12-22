@@ -5,7 +5,7 @@ from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 
 from .reader import Diagnostic, ListNode, Span, Symbol
-from .scalar import Cell, Scalar
+from .scalar import Scalar
 from .static_eval import (
     ConstantExport, StaticFileResult, _Budget, _Checker, _Declaration, _Expr, _InstanceValue,
     _Slot, _checked_expr, _declare, _declared_binding_name, _form_name,
@@ -16,12 +16,13 @@ from .static_schema import (
     _check_public_name, _refined_bounds, register_schemas, resolve_schemas,
 )
 from .static_versions import _Demand, _Value, _Versions, _at_occurrence
+from .static_values import StaticType, StaticValue
 
 
 @dataclass(frozen=True, slots=True)
 class StaticMemberResult:
-    type: Scalar | None  # None only for an inactive constant without a locally known type
-    cell: Cell | None  # None means absent property or inactive schema constant
+    type: StaticType | None  # None only for an inactive constant without a locally known type
+    cell: StaticValue | None  # None means absent property or inactive schema constant
     span: Span         # member declaration
 
 
@@ -99,8 +100,9 @@ class _NodeChecker(_Checker):
             for name, option in decl.assignments.items():
                 budget.reserve(option.keyword.span)
                 prop = decl.schema.members[name]
-                assignments[name] = _checked_expr(self, option.operand, expected=prop.declaration.type,
-                                                   depth=depth + 1)
+                assignments[name] = _checked_expr(
+                    self, option.operand, expected=prop.declaration.type,
+                    origin=prop.declaration.form.items[2].span, depth=depth + 1)
         finally:
             self.pure = was_pure
         budget.reserve(form.span, 2)
@@ -331,7 +333,7 @@ class _Elaborator:
                         value = versions.bind(entry, name=name)
                     else:
                         kind = "unavailable variable" if entry.slot.writable else "unavailable constant"
-                        typ = entry.slot.type if isinstance(entry.slot.type, Scalar) else None
+                        typ = entry.slot.type if isinstance(entry.slot.type, StaticType) else None
                         value = demand.make(entry.slot.span, kind, name=name, raw=typ)
                         versions.write(entry.slot.index, value, entry.span)
                     if not entry.slot.writable:
@@ -371,7 +373,8 @@ class _Elaborator:
                     span = bound[1]
                     raise _at_occurrence(Diagnostic(
                         f"value for property {prop.declaration.name} violates {kind} "
-                        f"(bound at {span.source}:{span.line}:{span.column})", operand), occurrence)
+                        f"(bound at {span.source}:{span.line}:{span.column})", operand,
+                        related=((span, f"Property {kind} bound"),)), occurrence)
 
     def _bound(self, attribute: ScopedPropertyOption | None, expressions: Mapping[int, _Value]):
         if attribute is None:
@@ -478,6 +481,11 @@ class _Elaborator:
                 budget.step(value.span)
                 cell = None if value.op == "absent" else demand.force(value)
                 self._bounds(prop.member, visit.bounds, cell, prop.operand, occurrence)
+                if budget.facts is not None:
+                    binder = prop.member.declaration.form.items[1]
+                    budget.facts.add(binder.span, name, "member", value.typ,
+                                     value=None if cell is None else cell.value,
+                                     instance=decl.name.span, indices=occurrence.loop_indices)
                 budget.reserve(value.span, 2)
                 properties[name] = StaticMemberResult(value.typ, cell, prop.member.declaration.form.span)
             for roots in (visit.schema_roots, visit.body_roots):

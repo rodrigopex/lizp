@@ -523,9 +523,12 @@ if(BUILD_TESTING)
                      frontends.lizp.tests.test_static_dependencies
                      frontends.lizp.tests.test_static_eval
                      frontends.lizp.tests.test_static_file
+                     frontends.lizp.tests.test_static_format
                      frontends.lizp.tests.test_static_instances
+                     frontends.lizp.tests.test_static_kconfig
                      frontends.lizp.tests.test_static_nodes
                      frontends.lizp.tests.test_static_schema
+                     frontends.lizp.tests.test_static_strings
                      frontends.lizp.tests.test_static_templates)
     set_tests_properties(lizp_static PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
     add_test(NAME admission_conformance

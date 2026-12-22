@@ -12,6 +12,7 @@ import argparse
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 
 from . import facts as _facts
@@ -19,6 +20,8 @@ from .cli import analyze, make_parser
 from .native_build import source_overrides
 from .reader import Diagnostic, Span
 from .static_compose import stage
+from .static_facts import StaticFacts, StaticReference
+from .static_kconfig import KconfigReference, Snapshot, SnapshotInput, load_snapshot, substitute_kconfig
 
 
 @dataclass(frozen=True)
@@ -41,6 +44,17 @@ class Issue:
     code: str | None = None
     location: Location | None = None
     trace: tuple[Location, ...] = ()
+    related: tuple[tuple[Location, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class StaticAnalysis:
+    """Read-only results for one ordered static composition."""
+
+    issues: tuple[Issue, ...]
+    snapshot: Snapshot | None
+    kconfig_references: tuple[KconfigReference, ...]
+    references: tuple[StaticReference, ...]
 
 
 @dataclass(frozen=True)
@@ -124,10 +138,16 @@ def _location(directory: Path, span: Span) -> Location:
 
 
 def _issue(directory: Path, severity: str, diagnostic: Diagnostic) -> Issue:
+    related = [(span, label) for span, label in diagnostic.related]
+    for span in (diagnostic.span, *(span for span, _ in diagnostic.related)):
+        if span is not None and span.kconfig is not None:
+            origin = span.kconfig
+            related.append((Span(str(origin.path), 0, 0, 1, 1), origin.describe()))
     return Issue(
         severity, diagnostic.message, diagnostic.code,
         _location(directory, diagnostic.span) if diagnostic.span is not None else None,
-        tuple(_location(directory, frame) for frame in diagnostic.trace))
+        tuple(_location(directory, frame) for frame in diagnostic.trace),
+        tuple(dict.fromkeys((_location(directory, span), label) for span, label in related)))
 
 
 def check(arguments: Sequence[str], *, directory: str | Path,
@@ -143,16 +163,58 @@ def check(arguments: Sequence[str], *, directory: str | Path,
 
 def check_static(sources: Sequence[str | Path], *, directory: str | Path,
                  output_dir: str | Path,
+                 kconfig: str | Path | None = None,
                  overrides: Mapping[str, str] | None = None) -> tuple[Issue, ...]:
     """Check a build-side composition in memory, with paths relative to ``directory``."""
     directory = Path(directory).absolute()
     try:
         with source_overrides(_absolute_overrides(directory, overrides)):
-            staged = stage([directory / path for path in sources], directory / output_dir)
+            staged = stage([directory / path for path in sources], directory / output_dir,
+                           kconfig=None if kconfig is None else directory / kconfig)
             _, warnings = staged.analyze()
     except (OSError, ValueError) as exc:
         return (_error(directory, exc),)
     return _warnings(directory, warnings)
+
+
+def inspect_static(sources: Sequence[str | Path], *, directory: str | Path,
+                   output_dir: str | Path, kconfig: str | Path | None = None,
+                   overrides: Mapping[str, str] | None = None,
+                   snapshot_input: SnapshotInput | None = None) -> StaticAnalysis:
+    """Check one composition, retaining observations even when analysis stops.
+
+    Load the snapshot independently so a bad fragment does not hide completion
+    data. A failed snapshot never reaches the evaluator.
+    """
+    directory = Path(directory).absolute()
+    snapshot_path = None if kconfig is None else directory / kconfig
+    snapshot, unavailable = None, ()
+    if snapshot_path is not None:
+        try:
+            snapshot = load_snapshot(snapshot_input if snapshot_input is not None else snapshot_path)
+        except Diagnostic as error:
+            unavailable = (Issue("error", f"Kconfig configuration unavailable: {error.message}",
+                                 "kconfig-unavailable"),)
+    references: list[KconfigReference] = []
+    facts = StaticFacts()
+    issues = ()
+    try:
+        with source_overrides(_absolute_overrides(directory, overrides)):
+            staged = stage([directory / path for path in sources], directory / output_dir,
+                           kconfig=snapshot_path)
+            try:
+                prepared = substitute_kconfig(
+                    chain.from_iterable(part.forms for part in staged.origins),
+                    snapshot, observe=references.append)
+            except Diagnostic:
+                if not unavailable:
+                    raise
+            if not unavailable:
+                _, warnings = staged.analyze(facts=facts, prepared=prepared)
+                issues = _warnings(directory, warnings)
+    except (OSError, ValueError) as error:
+        issues = (_error(directory, error),)
+    return StaticAnalysis(issues + unavailable, snapshot, tuple(references), facts.freeze())
 
 
 def inspect(arguments: Sequence[str], *, directory: str | Path,
@@ -218,6 +280,7 @@ def _run(arguments: Sequence[str], directory: Path,
         args.trait = _absolute(directory, args.trait)
         args.behavior_source = _absolute(directory, args.behavior_source)
         args.vm_source = [_absolute(directory, path) for path in args.vm_source]
+        args.kconfig = [_absolute(directory, path) for path in args.kconfig]
         with source_overrides(_absolute_overrides(directory, overrides)):
             result = analyze(parser, args)
     except UsageError as exc:

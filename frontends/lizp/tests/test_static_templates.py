@@ -91,7 +91,7 @@ class StaticTemplateTests(unittest.TestCase):
 
     def test_all_written_schema_expressions_receive_local_checks(self):
         cases = (
-            ("(defprop p void)", "expected a static scalar type", "void"),
+            ("(defprop p void)", "expected a static type", "void"),
             ("(defprop p bool :min nil)", ":min requires an integer property", ":min"),
             ("(defprop p u32 :max -1)", "integer literal out of range for type.u32", "-1"),
             ("(defprop p i32 :default (if t 1 nil))", "type mismatch", "nil"),
@@ -198,17 +198,17 @@ class StaticTemplateTests(unittest.TestCase):
 """)
         self.assertEqual(result.exports[0].cell, Cell(Scalar.I32, 3))
         cases = (
-            ("(let ((pass nil)) (when t (assert pass)))", "static assertion failed", "(assert pass)"),
-            ("(dotimes (i 2) (assert (= i 0)))", "static assertion failed", "(assert (= i 0))"),
-            ("(when nil (assert missing))", "unknown static name", "missing"),
-            ("(defvar x t)\n(assert (if t t (setf x nil)))", "setf is not allowed in a pure", "(setf x nil)"),
-            ("(defconst x (if t 1 (progn (assert t) 2)))", "assert is not allowed in a pure", "(assert t)"),
-            ("(let ((x (assert t))) x)", "expected a scalar value", "(assert t)"),
-            ("(assert nil)\n(deffeature demo (defconst x missing))", "unknown static name", "missing"),
+            ("(let ((pass nil)) (when t (assert pass)))", "static assertion failed", "pass", 1),
+            ("(dotimes (i 2) (assert (= i 0)))", "static assertion failed", "(= i 0)", 0),
+            ("(when nil (assert missing))", "unknown static name", "missing", 0),
+            ("(defvar x t)\n(assert (if t t (setf x nil)))", "setf is not allowed in a pure", "(setf x nil)", 0),
+            ("(defconst x (if t 1 (progn (assert t) 2)))", "assert is not allowed in a pure", "(assert t)", 0),
+            ("(let ((x (assert t))) x)", "expected a scalar value", "(assert t)", 0),
+            ("(assert nil)\n(deffeature demo (defconst x missing))", "unknown static name", "missing", 0),
         )
-        for source, error, highlight in cases:
+        for source, error, highlight, occurrence in cases:
             with self.subTest(source=source):
-                self.assert_error(source, error, highlight)
+                self.assert_error(source, error, highlight, occurrence=occurrence)
         with self.assertRaisesRegex(Diagnostic, "assert is not allowed in a pure"):
             evaluate_constants(read("(defconst x (if t 1 (progn (assert nil) 2)))", SOURCE))
         with self.assertRaisesRegex(Diagnostic, "expected a direct top-level defconst"):
