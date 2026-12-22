@@ -13,19 +13,37 @@ from frontends.lizp.static_compose import build, configure_output_dir
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir", required=True, type=Path)
+    parser.add_argument("--kconfig", type=Path, action="append", default=[],
+                        help="resolved Kconfig snapshot for this composition")
     parser.add_argument("--check-paths", action="store_true",
                         help="print the physical output directory as JSON without building")
     parser.add_argument("--previous", action="append", default=[], type=json.loads,
                         help="registered composition record for configure-time path checking")
+    parser.add_argument("--zephyr-entry", action="store_true",
+                        help="preflight a Zephyr-produced snapshot and the final source as entry")
+    parser.add_argument("--protect", type=Path, action="append", default=[],
+                        help="declared ordinary Lizp command input or output to protect")
     parser.add_argument("sources", nargs="+", metavar="SOURCE")
     args = parser.parse_args(argv)
+    if len(args.kconfig) > 1:
+        parser.error("--kconfig may be given only once")
+    kconfig = next(iter(args.kconfig), None)
+    if args.zephyr_entry and (not args.check_paths or kconfig is None):
+        parser.error("--zephyr-entry requires --check-paths and --kconfig")
+    if args.protect and not args.zephyr_entry:
+        parser.error("--protect requires --zephyr-entry")
     try:
         if args.check_paths:
             used_dirs = [Path(record["out_dir"]) for record in args.previous]
             used_sources = [source for record in args.previous for source in record["sources"]]
-            print(json.dumps(str(configure_output_dir(args.sources, args.out_dir, used_dirs, used_sources))))
+            used_kconfigs = [record["kconfig"] for record in args.previous if "kconfig" in record]
+            resolved = configure_output_dir(args.sources, args.out_dir, used_dirs, used_sources,
+                                            kconfig=kconfig, used_kconfigs=used_kconfigs,
+                                            zephyr_entry=args.zephyr_entry,
+                                            protected_paths=args.protect)
+            print(json.dumps(str(resolved)))
             return 0
-        warnings = build(args.sources, args.out_dir)
+        warnings = build(args.sources, args.out_dir, kconfig=kconfig)
     except (OSError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
     for warning in warnings:

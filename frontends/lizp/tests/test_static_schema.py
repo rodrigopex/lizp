@@ -135,8 +135,8 @@ class StaticSchemaTests(unittest.TestCase):
     def test_local_declaration_and_option_syntax(self):
         cases = (
             ("(defprop x)", "expected (defprop", "(defprop x)"),
-            ("(defprop x void)", "expected a static scalar type", "void"),
-            ("(defprop x (i32))", "expected a static scalar type", "(i32)"),
+            ("(defprop x void)", "expected a static type", "void"),
+            ("(defprop x (i32))", "expected a static type", "(i32)"),
             ("(defprop path.x i32)", "unqualified non-reserved binding name", "path.x"),
             ("(defprop feat i32)", "unqualified non-reserved binding name", "feat"),
             ("(defprop :x i32)", "unqualified non-reserved binding name", ":x"),
@@ -152,7 +152,7 @@ class StaticSchemaTests(unittest.TestCase):
             ("(defconst x)", "expected (defconst", "(defconst x)"),
             ("(defvar x 0 :type)", "expected (defvar", "(defvar x 0 :type)"),
             ("(defconst x 0 :default i32)", "expected :type", ":default"),
-            ("(defconst x 0 :type void)", "expected a static scalar type", "void"),
+            ("(defconst x 0 :type void)", "expected a static type", "void"),
             ("(defvar x.y 0)", "unqualified non-reserved binding name", "x.y"),
         )
         for form, message, highlight in cases:

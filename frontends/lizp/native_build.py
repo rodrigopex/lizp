@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -190,8 +191,14 @@ def read_source(path: str | Path, *, limit: int = Limits().source_bytes) -> str:
         if len(text) > limit or len(text.encode("utf-8")) > limit:
             raise ManifestError("reader source size limit exceeded")
         return text
-    with open(path, "rb") as stream:
-        raw = stream.read(limit + 1)
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ManifestError(f"expected a readable regular Lizp source: {path}")
+        with open(fd, "rb", closefd=False) as stream:
+            raw = stream.read(limit + 1)
+    finally:
+        os.close(fd)
     if len(raw) > limit:
         raise ManifestError("reader source size limit exceeded")
     return raw.decode("utf-8")
@@ -325,7 +332,7 @@ def parse_bindings(text: str, source: str, *, infer_default: bool = False,
                    infer_native_ids: bool = False) -> tuple[Manifest, str]:
     """Read literal build declarations, leaving only behavior source to lower."""
     manifest, declarations = parse_binding_forms(
-        text, read(text, source), infer_default=infer_default,
+        text, read(text, source, allow_strings=False), infer_default=infer_default,
         infer_native_ids=infer_native_ids)
     return manifest, without_declarations(text, declarations)
 

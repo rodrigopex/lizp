@@ -1,11 +1,13 @@
 # Generate a standalone C header from explicit ordered Lizp sources:
 #
-#   bvm_lizp_static(<existing-target> OUT_DIR <directory> SOURCES <file>...)
+#   bvm_lizp_static(<existing-target> OUT_DIR <directory> SOURCES <file>...
+#                   [KCONFIG <snapshot>])
 #
 # SOURCES is an ordered CMake list relative to the calling source directory
 # and may contain repeats. Paths must be known at configure time.
 # OUT_DIR is relative to the calling binary directory and belongs to one
-# configuration. New output paths must also be distinct under case-folding
+# configuration. KCONFIG is relative to the calling binary directory.
+# New output paths must also be distinct under case-folding
 # and Unicode normalization. The target can privately include "lizp_generated.h".
 # "lizp_combined.lizp" in the same directory is the inspectable replay input.
 # This helper adds no BVM targets, includes or link dependencies.
@@ -15,9 +17,10 @@ include("${CMAKE_CURRENT_LIST_DIR}/bvm_lizpc.cmake")
 _bvm_lizpc_schedule_commands()
 
 function(bvm_lizp_static target)
-    cmake_parse_arguments(PARSE_ARGV 1 arg "" "OUT_DIR" "SOURCES")
-    if(arg_UNPARSED_ARGUMENTS OR arg_KEYWORDS_MISSING_VALUES OR NOT arg_OUT_DIR
-       OR NOT arg_SOURCES OR NOT TARGET "${target}")
+    cmake_parse_arguments(PARSE_ARGV 1 _bvm_static "" "OUT_DIR" "SOURCES;KCONFIG")
+    if(DEFINED _bvm_static_UNPARSED_ARGUMENTS OR DEFINED _bvm_static_KEYWORDS_MISSING_VALUES
+       OR "${_bvm_static_OUT_DIR}" STREQUAL "" OR "${_bvm_static_SOURCES}" STREQUAL ""
+       OR NOT TARGET "${target}")
         message(FATAL_ERROR "bvm_lizp_static requires an existing target, OUT_DIR and SOURCES")
     endif()
     if(NOT Python3_EXECUTABLE)
@@ -26,13 +29,16 @@ function(bvm_lizp_static target)
     get_filename_component(BVM_ROOT "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/.." ABSOLUTE)
     include("${BVM_ROOT}/cmake/bvm_lizpc_depends.cmake")
     if(TARGET "${target}_lizp_static")
+        if(_bvm_lizp_zephyr_composition)
+            message(FATAL_ERROR "CONFIG_LIZP_STATIC and explicit bvm_lizp_static(app ...) cannot be combined")
+        endif()
         message(FATAL_ERROR "bvm_lizp_static requires a distinct target per configuration")
     endif()
-    if(arg_SOURCES MATCHES "\\$<" OR arg_OUT_DIR MATCHES "\\$<" OR arg_OUT_DIR MATCHES ";")
+    if(_bvm_static_SOURCES MATCHES "\\$<" OR _bvm_static_OUT_DIR MATCHES "\\$<|;")
         message(FATAL_ERROR "bvm_lizp_static requires concrete SOURCES and OUT_DIR at configure time")
     endif()
     # Treat a separately quoted CMake list like the equivalent expanded list.
-    string(REPLACE "\\;" ";" source_list "${arg_SOURCES}")
+    string(REPLACE "\\;" ";" source_list "${_bvm_static_SOURCES}")
     set(sources "")
     foreach(source IN LISTS source_list)
         if(source STREQUAL "")
@@ -43,6 +49,29 @@ function(bvm_lizp_static target)
         endif()
         list(APPEND sources "${source}")
     endforeach()
+    set(snapshot_args "")
+    set(snapshot "")
+    if(DEFINED _bvm_static_KCONFIG)
+        list(LENGTH _bvm_static_KCONFIG count)
+        if(NOT count EQUAL 1 OR _bvm_static_KCONFIG MATCHES "\\$<|;|[\r\n]" OR _bvm_static_KCONFIG STREQUAL "")
+            message(FATAL_ERROR "bvm_lizp_static KCONFIG requires exactly one concrete snapshot path")
+        endif()
+        if(IS_ABSOLUTE "${_bvm_static_KCONFIG}")
+            set(snapshot "${_bvm_static_KCONFIG}")
+        else()
+            set(snapshot "${CMAKE_CURRENT_BINARY_DIR}/${_bvm_static_KCONFIG}")
+        endif()
+        set(snapshot_args --kconfig "${snapshot}")
+    endif()
+    set(zephyr_args "")
+    if(_bvm_lizp_zephyr_composition)
+        set(zephyr_args --zephyr-entry)
+        get_property(protected GLOBAL PROPERTY _BVM_LIZPC_PROTECTED_PATHS)
+        list(REMOVE_DUPLICATES protected)
+        foreach(path IN LISTS protected)
+            list(APPEND zephyr_args --protect "${path}")
+        endforeach()
+    endif()
     set(driver "${BVM_ROOT}/tools/lizp_static_build.py")
     get_property(records GLOBAL PROPERTY _BVM_LIZP_STATIC_COMPOSITIONS)
     set(previous "")
@@ -52,8 +81,8 @@ function(bvm_lizp_static target)
     # Preflight before CMake considers these paths generated (including clean).
     # Use the physical directory so aliases cannot acquire independent rules.
     execute_process(
-        COMMAND "${Python3_EXECUTABLE}" -B "${driver}" --check-paths --out-dir "${arg_OUT_DIR}"
-                ${previous} -- ${sources}
+        COMMAND "${Python3_EXECUTABLE}" -B "${driver}" --check-paths --out-dir "${_bvm_static_OUT_DIR}"
+                ${snapshot_args} ${zephyr_args} ${previous} -- ${sources}
         WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
         RESULT_VARIABLE status OUTPUT_VARIABLE checked_dir ERROR_VARIABLE error)
     if(NOT status STREQUAL "0")
@@ -64,7 +93,12 @@ function(bvm_lizp_static target)
     _bvm_lizpc_json_string(json_directory "${CMAKE_CURRENT_BINARY_DIR}")
     _bvm_lizpc_json_string(json_output "${out_dir}")
     _bvm_lizpc_json_array(json_sources ${sources})
-    set(record "{\"directory\": ${json_directory}, \"sources\": ${json_sources}, \"out_dir\": ${json_output}}")
+    set(record "{\"directory\": ${json_directory}, \"sources\": ${json_sources}, \"out_dir\": ${json_output}")
+    if(NOT "${snapshot}" STREQUAL "")
+        _bvm_lizpc_json_string(json_snapshot "${snapshot}")
+        string(APPEND record ", \"kconfig\": ${json_snapshot}")
+    endif()
+    string(APPEND record "}")
     set_property(GLOBAL APPEND PROPERTY _BVM_LIZP_STATIC_COMPOSITIONS "${record}")
     _bvm_lizpc_schedule_commands()
 
@@ -80,9 +114,9 @@ function(bvm_lizp_static target)
     set(header "${out_dir}/lizp_generated.h")
     add_custom_command(
         OUTPUT "${rule}.stamp" "${combined}" "${header}"
-        COMMAND "${Python3_EXECUTABLE}" -B "${driver}" --out-dir "${out_dir}" -- ${sources}
+        COMMAND "${Python3_EXECUTABLE}" -B "${driver}" --out-dir "${out_dir}" ${snapshot_args} -- ${sources}
         COMMAND "${CMAKE_COMMAND}" -E touch "${rule}.stamp"
-        DEPENDS ${sources} "${CMAKE_BINARY_DIR}/lizp_commands.json" "${driver}" ${BVM_LIZPC_DEPENDS}
+        DEPENDS ${sources} ${snapshot} "${CMAKE_BINARY_DIR}/lizp_commands.json" "${driver}" ${BVM_LIZPC_DEPENDS}
         VERBATIM)
     add_custom_target("${target}_lizp_static" DEPENDS "${rule}.stamp" "${combined}" "${header}")
     add_dependencies("${target}" "${target}_lizp_static")

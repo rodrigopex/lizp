@@ -1,6 +1,6 @@
 """Check and evaluate static reader forms, without behavior lowering."""
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, auto
 from itertools import chain
 from typing import TYPE_CHECKING
@@ -9,12 +9,20 @@ if TYPE_CHECKING:
     from .static_instances import StaticNodeResult
 
 from .reader import (
-    FLOAT, INTEGER, SYMBOL, TOKEN_LENGTH_LIMIT, Diagnostic, Limits, ListNode, Literal, Span, Symbol,
+    FLOAT, INTEGER, STATIC_STRINGS_ONLY, SYMBOL, TOKEN_LENGTH_LIMIT, Diagnostic, Limits, ListNode,
+    Literal, Span, Symbol,
 )
 from .scalar import (
     ARITHMETIC, COMPARISONS, DEFAULT_INTEGER_TYPE, INTEGER_TYPES, LIMIT_VALUES, SCALAR_NAMES,
     Cell, Scalar, integer_binary, integer_cast, literal, representable_integer_types,
 )
+from .static_diagnostics import (
+    AssertionOperands, assertion_message, assertion_message_error, bounded_text, location,
+)
+from .static_format import MAX_ARGUMENTS, parse as parse_format
+from .static_kconfig import KconfigLiteral
+from .static_facts import StaticFacts
+from .static_values import STRING, STATIC_TYPE_NAMES, StaticType, StaticValue, StringValue
 
 
 _MAX_WORK = 1_000_000
@@ -47,15 +55,15 @@ class EvalLimits:
 class Binding:
     """A caller-owned input value; only explicitly writable inputs accept setf."""
 
-    value: Cell
+    value: StaticValue
     writable: bool = False
 
 
 @dataclass(frozen=True)
 class EvalResult:
-    value: Cell | None
+    value: StaticValue | None
     warnings: tuple[Diagnostic, ...]
-    bindings: dict[str, Cell]  # final values of writable inputs only
+    bindings: dict[str, StaticValue]  # final values of writable inputs only
 
 
 @dataclass(frozen=True)
@@ -63,7 +71,7 @@ class ConstantExport:
     """A constant's canonical Lizp name, typed value and whole declaration span."""
 
     name: str
-    cell: Cell
+    cell: StaticValue
     span: Span
 
 
@@ -78,7 +86,7 @@ class StaticFileResult:
 
 
 class _Budget:
-    def __init__(self, limits: EvalLimits):
+    def __init__(self, limits: EvalLimits, facts: StaticFacts | None = None):
         if type(limits) is not EvalLimits:
             raise ValueError("limits must be an EvalLimits instance")
         self.work = limits.work
@@ -87,6 +95,7 @@ class _Budget:
         self.demand_depth = min(limits.demand_depth, limits.depth
                                 if limits.depth < _MAX_DEPTH else _MAX_DEMAND_DEPTH)
         self.storage = limits.storage
+        self.facts = facts
 
     def step(self, span: Span, count: int = 1):
         if count > self.work:
@@ -113,15 +122,18 @@ class _Type(Enum):
     INTEGER = auto()  # contextual, fixed by a surrounding use or defaulted at the boundary
     DEFERRED = auto()  # fixed by a selected public read, not by a later write
     DEFERRED_INTEGER = auto()  # fixed later, but locally known to require an integer
+    EQUALITY = auto()  # operand requirement, never the type of an expression
 
 
 _INT = _Type.INTEGER
 _DEFERRED = _Type.DEFERRED
 _DEFERRED_INT = _Type.DEFERRED_INTEGER
+_EQUALITY = _Type.EQUALITY
+_EQUALITY_OPS = frozenset(("=", "/="))
 _PENDING_TYPES = (_DEFERRED, _DEFERRED_INT)
 _INTEGER_RESULTS = (*INTEGER_TYPES, _INT, _DEFERRED_INT)
 _INTEGER_CHOICES = {typ: frozenset((typ,)) for typ in INTEGER_TYPES}
-_ResultType = Scalar | _Type | None
+_ResultType = StaticType | _Type | None
 _SYNTAX = Symbol | Literal | ListNode
 
 
@@ -134,15 +146,18 @@ class _Expr:
     data: object = None
     discard_result: bool = False
     binding_name: str | None = None
-    expected: Scalar | None = None
+    expected: StaticType | None = None
+    expected_origin: Span | None = None
+    binding_origin: Span | None = None
     structural: bool = False
     local_names: tuple[tuple[str, Span], ...] = ()
+    reference_span: Span | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class _Slot:
     index: int | None  # None for a typed binding that needs a schema instance
-    type: Scalar | _Type
+    type: StaticType | _Type
     writable: bool
     span: Span
 
@@ -158,27 +173,39 @@ class _Declaration:
 def _type_name(typ: _ResultType) -> str:
     if typ in (_INT, _DEFERRED_INT):
         return "type.i32/type.u32"
+    if typ is _EQUALITY:
+        return "type.i32/type.u32/type.string"
     if typ is _DEFERRED:
         return "pending scalar type"
     return typ.value if typ is not None else "no value"
 
 
-def _expect(expr: _Expr, typ: _ResultType):
+def _type_mismatch(want, got, span, origin=None):
+    where = ""
+    if origin is not None and (want is STRING or got is STRING):
+        where = f" (expected type from {origin.source}:{origin.line}:{origin.column})"
+    if span.kconfig is not None:
+        where += f" from {span.kconfig.describe()}"
+    return Diagnostic(f"type mismatch: expected {_type_name(want)}, got {_type_name(got)}{where}", span,
+                      related=((origin, "Expected type from here"),) if origin is not None else ())
+
+
+def _expect(expr: _Expr, typ: _ResultType, origin: Span | None = None):
     if (expr.type is typ or (expr.type is not None and typ is not None
                             and _DEFERRED in (expr.type, typ))
             or (expr.type in (_INT, _DEFERRED_INT) and typ in _INTEGER_RESULTS)
-            or (typ in (_INT, _DEFERRED_INT) and expr.type in _INTEGER_RESULTS)):
+            or (typ in (_INT, _DEFERRED_INT) and expr.type in _INTEGER_RESULTS)
+            or (typ is _EQUALITY and (expr.type in _INTEGER_RESULTS or expr.type is STRING))):
         return
-    raise Diagnostic(f"type mismatch: expected {_type_name(typ)}, got {_type_name(expr.type)}",
-                     expr.span)
+    raise _type_mismatch(typ, expr.type, expr.span, origin)
 
 
 def _join(left: _Expr, right: _Expr) -> _ResultType:
     # A fixed operand/arm supplies context to a flexible one, in either order.
-    _expect(right, left.type)
-    if isinstance(left.type, Scalar):
+    _expect(right, left.type, left.span)
+    if isinstance(left.type, StaticType):
         return left.type
-    if isinstance(right.type, Scalar):
+    if isinstance(right.type, StaticType):
         return right.type
     types = (left.type, right.type)
     if _DEFERRED_INT in types or (_DEFERRED in types and _INT in types):
@@ -228,7 +255,7 @@ class _Checker:
         self.scopes: list[dict[str, _Slot]] = [{}]
         self.slots = 0
 
-    def slot(self, typ: Scalar | _Type, writable: bool, span: Span) -> _Slot:
+    def slot(self, typ: StaticType | _Type, writable: bool, span: Span) -> _Slot:
         self.budget.reserve(span)
         index = self.slots
         self.slots += 1
@@ -267,11 +294,53 @@ class _Checker:
         finally:
             self.scopes.pop()
 
+    def format(self, node: ListNode, depth: int) -> _Expr:
+        span = node.span
+        count = len(node.items) - 2
+        if count < 0:
+            raise Diagnostic("format expects a written string literal template", span)
+        template = node.items[1]
+        if type(template) is not Literal or type(template.value) is not str:
+            raise Diagnostic("format expects a written string literal template", template.span)
+        if count > MAX_ARGUMENTS:
+            extra = node.items[2 + MAX_ARGUMENTS]
+            raise Diagnostic(f"format accepts at most {MAX_ARGUMENTS} arguments "
+                             f"(format call at {location(span)})", extra.span)
+        # Check the literal like other source strings, even for caller-built ASTs.
+        self.expr(template, False, depth + 1)
+        plan = parse_format(template.value, template.span, span,
+                            tuple(arg.span for arg in node.items[2:]), self.budget)
+        was_pure = self.pure
+        self.pure = True
+        try:
+            args = tuple(self.expr(arg, False, depth + 1) for arg in node.items[2:])
+        finally:
+            self.pure = was_pure
+        for arg in args:
+            _require_value(arg)
+        for field in plan.fields():
+            arg = args[field.index]
+            if arg.type is not _DEFERRED:
+                typ = DEFAULT_INTEGER_TYPE if arg.type in (_INT, _DEFERRED_INT) else arg.type
+                actual = _type_name(arg.type) if arg.type is _DEFERRED_INT else None
+                plan.validate(field, typ, arg.span, actual=actual)
+        return _Expr("format", span, STRING, args, plan)
+
     def expr(self, node: _SYNTAX, discard: bool, depth: int, *, entered: bool = False) -> _Expr:
         span = node.span
         if not entered:
             self.budget.enter(span, depth)
+        if isinstance(node, KconfigLiteral) and not self.constants_only:
+            return _Expr("const", span, node.value.type, data=node.value)
         if isinstance(node, Literal):
+            if type(node.value) is str:
+                if self.constants_only:
+                    raise Diagnostic(STATIC_STRINGS_ONLY, span)
+                try:
+                    value = StringValue(node.value)
+                except ValueError as error:
+                    raise Diagnostic(str(error), span) from error
+                return _Expr("const", span, STRING, data=value)
             _check_literal(node.value, span)
             typ = Scalar.BOOL if type(node.value) is bool else _INT
             return _Expr("literal", span, typ, data=node.value)
@@ -285,12 +354,17 @@ class _Checker:
                     if len(parts) == 3 and all(_is_name(part) for part in parts[1:]):
                         if self.graph_probe_exhausted:
                             raise Diagnostic("static evaluation work limit exceeded", span)
+                        if self.budget.facts is not None:
+                            self.budget.facts.add(span, node.name, "member", None)
                         return _Expr("dotted", span, _DEFERRED, data=(parts[1], parts[2]))
                 raise Diagnostic("unsupported static reference", span)
             slot = self.lookup(node.name, span)
             if slot is None:
                 raise Diagnostic(f"unknown static name: {node.name}", span)
-            return _Expr("load", span, slot.type, data=slot.index)
+            if self.budget.facts is not None:
+                self.budget.facts.add(span, node.name, "binding", slot.type, target=slot.span)
+            return _Expr("load", span, slot.type, data=slot.index, binding_name=node.name,
+                         binding_origin=slot.span)
         if not isinstance(node, ListNode) or not node.items or not isinstance(node.items[0], Symbol):
             raise Diagnostic("expected a scalar expression or a named static form", span)
 
@@ -338,7 +412,11 @@ class _Checker:
             if self.public_reads:
                 self.budget.step(span, len(scope))
                 self.budget.reserve(span, 2 * len(scope))
+            if self.public_reads or self.budget.facts is not None:
                 names = tuple((name, slot.span) for name, slot in scope.items())
+            if self.budget.facts is not None:
+                for name, slot in scope.items():
+                    self.budget.facts.add(slot.span, name, "binding", slot.type)
             return _Expr("let", span, body.type, (*values, body),
                          tuple(slot.index for slot in scope.values()), discard_result=discard,
                          local_names=names)
@@ -354,19 +432,36 @@ class _Checker:
             if not slot.writable:
                 raise Diagnostic(f"read-only assignment target: {name}", target.span)
             value = child(2)
-            _expect(value, slot.type)
-            return _Expr(op, span, slot.type, (value,), slot.index, binding_name=name)
+            _expect(value, slot.type, slot.span)
+            if self.budget.facts is not None:
+                self.budget.facts.add(target.span, name, "binding", slot.type, target=slot.span)
+            return _Expr(op, span, slot.type, (value,), slot.index, binding_name=name,
+                         binding_origin=slot.span, reference_span=target.span)
+        if op == "format" and not self.constants_only:
+            return self.format(node, depth)
         if op == "assert":
-            arity(1)
+            if not count:
+                arity(1)
             if self.pure or self.constants_only:
                 raise Diagnostic("assert is not allowed in a pure static expression", span)
+            if count > 1:
+                option = node.items[2]
+                if not isinstance(option, Symbol) or option.name != ":message":
+                    raise Diagnostic("assert only accepts the :message option", option.span)
+                if count == 2:
+                    raise Diagnostic("assert :message requires a value", option.span)
+                if count > 3:
+                    raise Diagnostic("assert accepts only one :message value", node.items[4].span)
             self.pure = True
             try:
                 test = child(1)
+                _expect(test, Scalar.BOOL)
+                if count == 3:
+                    message = child(3)
+                    _expect(message, STRING)
             finally:
                 self.pure = False
-            _expect(test, Scalar.BOOL)
-            return _Expr(op, span, None, (test,))
+            return _Expr(op, span, None, (test, message) if count == 3 else (test,))
         if op in ("if", "when"):
             if op == "if":
                 arity(2, 3)
@@ -407,8 +502,11 @@ class _Checker:
                     or not 0 <= bound.value <= _DOTIMES_MAX):
                 raise Diagnostic(f"dotimes bound must be an integer literal in 0..{_DOTIMES_MAX}", bound.span)
             slot = self.slot(Scalar.I32, True, target.span)
+            if self.budget.facts is not None:
+                self.budget.facts.add(target.span, name, "binding", Scalar.I32)
             return _Expr(op, span, None,
-                         (self.body(node, True, depth + 1, {name: slot}),), (slot.index, bound.value))
+                         (self.body(node, True, depth + 1, {name: slot}),), (slot.index, bound.value),
+                         binding_name=name, reference_span=target.span)
         if op in ("and", "or", "not"):
             if op == "not":
                 arity(1)
@@ -422,10 +520,16 @@ class _Checker:
         if op in ARITHMETIC or op in COMPARISONS:
             arity(2)
             left, right = child(1), child(2)
-            _expect(left, _INT)
-            _expect(right, _INT)
+            requirement = _EQUALITY if op in _EQUALITY_OPS and not self.constants_only else _INT
+            _expect(left, requirement)
+            # Match a known string operand before checking the general
+            # operand category, so a mixed comparison names its actual context.
+            if left.type is STRING:
+                _expect(right, STRING, left.span)
+            else:
+                _expect(right, requirement)
             operand_type = _join(left, right)
-            if operand_type is _DEFERRED:
+            if operand_type is _DEFERRED and requirement is _INT:
                 operand_type = _DEFERRED_INT
             if op in ARITHMETIC:
                 return _Expr("arithmetic", span, operand_type, (left, right), op)
@@ -444,7 +548,7 @@ class _Checker:
         raise Diagnostic(f"unsupported static form: {op}", head.span)
 
 
-def _complete(expr: _Expr, budget: _Budget, expected: _ResultType = None):
+def _complete(expr: _Expr, budget: _Budget, expected: _ResultType = None, origin: Span | None = None):
     """Propagate agreed contextual types once, validating each written literal."""
     budget.step(expr.span)
     if expr.discard_result:
@@ -454,8 +558,9 @@ def _complete(expr: _Expr, budget: _Budget, expected: _ResultType = None):
         expr.type = None
     elif expr.type is _INT and expected not in _PENDING_TYPES:
         expr.type = expected if expected is not None else DEFAULT_INTEGER_TYPE
-    elif expr.type in _PENDING_TYPES and isinstance(expected, Scalar):
+    elif expr.type in _PENDING_TYPES and isinstance(expected, StaticType):
         expr.expected = expected
+        expr.expected_origin = origin
     op, args = expr.op, expr.args
     if op == "literal":
         if expr.type is not _INT:
@@ -470,19 +575,28 @@ def _complete(expr: _Expr, budget: _Budget, expected: _ResultType = None):
     feasible = _INTEGER_CHOICES.get(operand_type)
     for i, child in enumerate(args):
         context = None
+        context_origin = None
         if op in ("seq", "let") and i == len(args) - 1:
             context = expr.expected or expr.type
+            context_origin = origin
         elif op == "setf":
             # The surrounding use constrains the write result, not the
             # binding's fixed type. Only that type gives the RHS context.
             context = expr.type
+            context_origin = expr.binding_origin
         elif (op == "if" and i != 0) or op == "arithmetic":
             context = expr.expected or expr.type
+            if op == "if" and len(args) == 3:
+                context_origin = origin or args[3 - i].span
         elif op == "compare":
             context = expr.data[1]
-        if op in ("assert", "and", "or", "not") or (op == "if" and i == 0):
+            context_origin = args[1 - i].span
+        if op == "assert" and i == 1:
+            context = STRING
+            context_origin = expr.span
+        elif op in ("assert", "and", "or", "not") or (op == "if" and i == 0):
             context = Scalar.BOOL
-        choices = _complete(child, budget, context)
+        choices = _complete(child, budget, context, context_origin)
         shares_type = (op in ("arithmetic", "compare", "setf")
                        or (op == "if" and i != 0 and expr.type is not None)
                        or (op in ("seq", "let") and i == len(args) - 1 and expr.type is not None))
@@ -499,13 +613,44 @@ class _InstanceValue(Exception):
     """A checked expression selected a binding with no value without an instance."""
 
 
+def _operand_provenance(span: Span, expr: _Expr | None = None) -> str | None:
+    imported = getattr(span, "kconfig", None)  # CP4 attaches origin to its typed source spans.
+    if imported is not None:
+        return bounded_text(imported.describe(), 256)
+    if expr is not None and expr.binding_origin is not None:
+        return f"binding {expr.binding_name} at {location(expr.binding_origin)}"
+    return None
+
+
+@dataclass(slots=True)
+class _OperandTrace:
+    prefix: list[tuple[_Expr, StaticValue | None]] = field(default_factory=list)
+    omitted: int = 0
+
+    def record(self, expr, value):
+        if len(self.prefix) < AssertionOperands.limit:
+            self.prefix.append((expr, value))
+        else:
+            self.omitted += 1
+
+    def failure(self, span):
+        operands = AssertionOperands()
+        for arg, value in self.prefix:
+            operands.add(arg.span, value.value if value is not None else None,
+                         value.type if value is not None else None,
+                         _operand_provenance(arg.span, arg), target=arg.binding_origin)
+        operands.omitted = self.omitted
+        return operands.failure(span)
+
+
 class _Runner:
-    def __init__(self, budget: _Budget, values: list[Cell | None]):
+    def __init__(self, budget: _Budget, values: list[StaticValue | None]):
         self.budget = budget
         self.values = values
         self.warnings: list[Diagnostic] = []
+        self.indices: tuple[int, ...] = ()
 
-    def load(self, expr: _Expr) -> Cell:
+    def load(self, expr: _Expr) -> StaticValue:
         if expr.data is None:
             raise _InstanceValue
         return self.values[expr.data]
@@ -514,42 +659,82 @@ class _Runner:
         raise AssertionError("node outside instance elaboration")
 
     def iteration(self, expr: _Expr, index: int):
-        self.run(expr.args[0])
+        if self.budget.facts is None:
+            self.run(expr.args[0])
+        else:
+            outer = self.indices
+            self.indices += (index,)
+            try:
+                self.observe(expr, Cell(Scalar.I32, index))
+                self.run(expr.args[0])
+            finally:
+                self.indices = outer
+
+    def observe(self, expr: _Expr, value: StaticValue):
+        if self.budget.facts is not None:
+            self.budget.facts.add(expr.reference_span or expr.span, expr.binding_name, "binding",
+                                  value.type, value=value.value, target=expr.binding_origin,
+                                  indices=self.indices)
 
     def warn(self, warning: Diagnostic):
         self.budget.reserve(warning.span)
         self.warnings.append(warning)
 
-    def run(self, expr: _Expr) -> Cell | None:
+    def run(self, expr: _Expr, observed: _OperandTrace | None = None) -> StaticValue | None:
         self.budget.step(expr.span)
         op, args, data = expr.op, expr.args, expr.data
+        run = self.run
+        if observed is not None:
+            def run(arg: _Expr) -> StaticValue | None:
+                value = self.run(arg)
+                observed.record(arg, value)
+                return value
         if op in ("literal", "const"):
             return data
         if op == "load":
-            return self.load(expr)
+            value = self.load(expr)
+            self.observe(expr, value)
+            return value
         if op == "node":
             self.node(expr)
             return None
         if op == "setf":
-            value = self.run(args[0])
+            value = run(args[0])
             self.values[data] = value
+            self.observe(expr, value)
             return value
         if op == "assert":
-            return self.apply(expr, (self.run(args[0]),))
+            test = args[0]
+            captured = _OperandTrace()
+            if self.run(test, captured).value:
+                return None
+            failure = captured.failure(test.span)
+            if len(args) == 1:
+                raise failure
+            message = args[1]
+            try:
+                text = self.run(message).value
+            except Diagnostic as cause:
+                raise assertion_message_error(failure, cause, message.span) from cause
+            raise assertion_message(failure, text)
         if op == "seq":
             value = None
             for arg in args:
-                value = self.run(arg)
+                value = run(arg)
             return value if expr.type is not None else None
         if op == "let":
             # Initializers only refer to outer slots. Writes to new slots are
             # invisible until the body, where those slots can first be read.
             for i, slot in enumerate(data):
-                self.values[slot] = self.run(args[i])
-            return self.run(args[-1])
+                value = self.values[slot] = run(args[i])
+                if self.budget.facts is not None:
+                    name, span = expr.local_names[i]
+                    self.budget.facts.add(span, name, "binding", value.type,
+                                          value=value.value, indices=self.indices)
+            return self.run(args[-1], observed)
         if op == "if":
-            index = 1 if self.run(args[0]).value else 2
-            value = self.run(args[index]) if index < len(args) else None
+            index = 1 if run(args[0]).value else 2
+            value = run(args[index]) if index < len(args) else None
             return value if expr.type is not None else None
         if op == "dotimes":
             slot, count = data
@@ -561,22 +746,24 @@ class _Runner:
         if op in ("and", "or"):
             stop = int(op == "or")
             for arg in args:
-                if self.run(arg).value == stop:
+                if run(arg).value == stop:
                     return Cell(Scalar.BOOL, stop)
             return Cell(Scalar.BOOL, 1 - stop)
-        return self.apply(expr, tuple(self.run(arg) for arg in args))
+        return self.apply(expr, tuple(run(arg) for arg in args))
 
-    def apply(self, expr: _Expr, operands: tuple[Cell, ...]) -> Cell | None:
-        """Apply a scalar operation after its operands have been demanded."""
+    def apply(self, expr: _Expr, operands: tuple[StaticValue, ...]) -> StaticValue | None:
+        """Apply an operation after its operands have been demanded."""
         op, data = expr.op, expr.data
-        if op == "assert":
-            if not operands[0].value:
-                raise Diagnostic("static assertion failed", expr.span)
-            return None
+        if op == "format":
+            return StringValue(data.render(tuple(arg.value for arg in operands),
+                                           tuple(arg.type for arg in operands),
+                                           expr.span, self.budget.step))
         if op == "not":
             return Cell(Scalar.BOOL, int(not operands[0].value))
         if op in ("arithmetic", "compare"):
             operator = data if op == "arithmetic" else data[0]
+            if isinstance(operands[0], StringValue):
+                return Cell(Scalar.BOOL, _string_compare(operator, operands[0].value, operands[1].value))
             return integer_binary(operator, *operands, expr.span, right_span=expr.args[1].span)
         if op == "cast-literal":
             result, warning = integer_cast(expr.type, data, expr.span)
@@ -589,20 +776,27 @@ class _Runner:
         return result
 
 
-def _checked_expr(checker: _Checker, form: _SYNTAX, *, expected: Scalar | None = None,
+def _string_compare(operator: str, left: str, right: str) -> int:
+    assert operator in _EQUALITY_OPS
+    # Strict UTF-8 maps scalar sequences one-to-one; str equality does not normalize.
+    return int((left == right) == (operator == "="))
+
+
+def _checked_expr(checker: _Checker, form: _SYNTAX, *, expected: StaticType | None = None,
+                  origin: Span | None = None,
                   effects_only: bool = False, depth: int = 1, entered: bool = False) -> _Expr:
     expr = checker.expr(form, effects_only, depth, entered=entered)
     if not effects_only:
         _require_value(expr)
         if expected is not None:
-            _expect(expr, expected)
-    _complete(expr, checker.budget, expected)
+            _expect(expr, expected, origin)
+    _complete(expr, checker.budget, expected, origin)
     return expr
 
 
 def _prepare(form, expected, effects_only, pure, bindings, limits):
-    if expected is not None and not isinstance(expected, Scalar):
-        raise ValueError("expected must be a Scalar or None")
+    if expected is not None and not isinstance(expected, StaticType):
+        raise ValueError("expected must be a static value type or None")
     if effects_only and expected is not None:
         raise ValueError("an effects-only evaluation cannot expect a scalar type")
     budget = _Budget(limits)
@@ -620,8 +814,9 @@ def _prepare(form, expected, effects_only, pure, bindings, limits):
             if not (_is_name(name) and isinstance(binding, Binding) and type(binding.writable) is bool):
                 raise ValueError("expected canonical static binding names and Binding inputs")
             cell = binding.value
-            if not (isinstance(cell, Cell) and isinstance(cell.type, Scalar)
-                    and type(cell.value) is int and cell.type.fits(cell.value)):
+            if not (isinstance(cell, StringValue) or
+                    (isinstance(cell, Cell) and isinstance(cell.type, Scalar)
+                     and type(cell.value) is int and cell.type.fits(cell.value))):
                 raise ValueError(f"invalid scalar cell for static binding: {name}")
             slot = _Slot(index, cell.type, binding.writable, form.span)
             checker.scopes[0][name] = slot
@@ -633,15 +828,15 @@ def _prepare(form, expected, effects_only, pure, bindings, limits):
     return expr, budget, checker.slots, values, writable
 
 
-def check(form: _SYNTAX, *, expected: Scalar | None = None, effects_only: bool = False,
+def check(form: _SYNTAX, *, expected: StaticType | None = None, effects_only: bool = False,
           pure: bool = False, bindings: Mapping[str, Binding] | None = None,
-          limits: EvalLimits = EvalLimits()) -> Scalar | None:
+          limits: EvalLimits = EvalLimits()) -> StaticType | None:
     """Check all written paths and return the result type without evaluating any path."""
     expr, _, _, _, _ = _prepare(form, expected, effects_only, pure, bindings, limits)
     return None if effects_only else expr.type
 
 
-def evaluate(form: _SYNTAX, *, expected: Scalar | None = None, effects_only: bool = False,
+def evaluate(form: _SYNTAX, *, expected: StaticType | None = None, effects_only: bool = False,
              pure: bool = False, bindings: Mapping[str, Binding] | None = None,
              limits: EvalLimits = EvalLimits()) -> EvalResult:
     """Check a reader expression, then evaluate only selected paths in private slots."""
@@ -662,19 +857,24 @@ def _declared_binding_name(form: ListNode, op: str) -> str:
     return _binding_name(form.items[1])
 
 
-def _scalar_type(node: _SYNTAX) -> Scalar:
-    if not isinstance(node, Symbol) or node.name not in SCALAR_NAMES:
-        raise Diagnostic("expected a static scalar type (bool, i32 or u32)", node.span)
-    return SCALAR_NAMES[node.name]
+def _static_type(node: _SYNTAX, *, constants_only: bool = False) -> StaticType:
+    if isinstance(node, Symbol) and node.name in STATIC_TYPE_NAMES:
+        typ = STATIC_TYPE_NAMES[node.name]
+        if constants_only and typ is STRING:
+            raise Diagnostic("type.string is only supported by the static backend", node.span)
+        return typ
+    expected = ("static scalar type (bool, i32 or u32)" if constants_only
+                else "static type (bool, i32, u32 or string)")
+    raise Diagnostic(f"expected a {expected}", node.span)
 
 
-def _declared_binding_type(form: ListNode, op: str) -> Scalar | None:
+def _declared_binding_type(form: ListNode, op: str, *, constants_only: bool = False) -> StaticType | None:
     if len(form.items) == 3:
         return None
     option, annotation = form.items[3:]
     if not isinstance(option, Symbol) or option.name != ":type":
         raise Diagnostic(f"expected :type after {op} initializer", option.span)
-    return _scalar_type(annotation)
+    return _static_type(annotation, constants_only=constants_only)
 
 
 def _declare(checker: _Checker, form: ListNode, op: str, depth: int = 1) -> _Declaration:
@@ -685,12 +885,15 @@ def _declare(checker: _Checker, form: ListNode, op: str, depth: int = 1) -> _Dec
         first = root[name].span
         raise Diagnostic(f"duplicate static binding: {name} "
                          f"(first at {first.source}:{first.line}:{first.column})", binder.span)
-    expected = _declared_binding_type(form, op)
+    expected = _declared_binding_type(form, op, constants_only=checker.constants_only)
     checker.pure = True
-    expr = _checked_expr(checker, initializer, expected=expected, depth=depth + 1)
+    expr = _checked_expr(checker, initializer, expected=expected,
+                         origin=form.items[4].span if expected is not None else None, depth=depth + 1)
     # Fix the type and introduce the name only after checking the initializer.
     slot = checker.slot(expected or expr.type, op == "defvar", binder.span)
     root[name] = slot
+    if checker.budget.facts is not None:
+        checker.budget.facts.add(binder.span, name, "binding", slot.type)
     return _Declaration(name, form.span, slot, expr)
 
 
@@ -706,6 +909,8 @@ def _run_file(plan, checker: _Checker, schema_checks=None) -> StaticFileResult:
             cell = runner.run(entry.initializer)
             assert cell is not None
             runner.values[entry.slot.index] = cell
+            if budget.facts is not None:
+                budget.facts.add(entry.slot.span, entry.name, "binding", cell.type, value=cell.value)
             if not entry.slot.writable:
                 budget.reserve(entry.span)
                 budget.step(entry.span)  # including the reference copied to the result tuple
@@ -735,13 +940,13 @@ def _check_file_form(checker: _Checker, form: _SYNTAX, op: str | None) -> _Expr 
 
 
 def evaluate_file(forms: Iterable[_SYNTAX], *,
-                  limits: EvalLimits = EvalLimits()) -> StaticFileResult:
+                  limits: EvalLimits = EvalLimits(), facts: StaticFacts | None = None) -> StaticFileResult:
     """Evaluate one already-read static input with private state and one budget.
 
     Check all written paths, then elaborate selected instances and scalar
     code. Errors raise located reader.Diagnostic instances.
     """
-    budget = _Budget(limits)
+    budget = _Budget(limits, facts)
     checker = _Checker(budget, pure=False)
     # Reserve each top-level plan entry before buffering it. Replace ordinary
     # source forms in place after indexing; the root charge is not repeated.

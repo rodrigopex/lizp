@@ -781,7 +781,7 @@ def lower_sources(sources: Mapping[str, str], *, fixtures: FixtureExports,
                   interfaces: tuple[FixtureInterface, ...], tier: str = "builtins",
                   limits: Limits = Limits()) -> Lowered:
     """Compile named source texts; no files, manifests, bytes or C are produced."""
-    files = ((name, read(sources[name], name, limits)) for name in sorted(sources))
+    files = ((name, read(sources[name], name, limits, allow_strings=False)) for name in sorted(sources))
     return _lower_files(files, fixtures, interfaces, tier, limits)
 
 

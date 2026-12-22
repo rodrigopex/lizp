@@ -235,7 +235,7 @@ class StaticBuildTests(unittest.TestCase):
         cases = (
             ("(deffeature child :extends parent (defprop sample i32 :min 4))",
              "default for property sample violates :min", 60),
-            ("(assert nil)", "static assertion failed", 1),
+            ("(assert nil)", "static assertion failed", 9),
             ("(deffeature un.used)\n(deffeature un_used)",
              "un.used and un_used both normalize to un_used", 13),
             ("(deffeature bad.+name)",

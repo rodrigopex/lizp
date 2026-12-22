@@ -67,6 +67,72 @@ class StaticCApiTests(unittest.TestCase):
         if not freestanding:
             subprocess.run([str(executable)], check=True, capture_output=True, text=True)
 
+    def test_cp2_string_accessors_emit_exact_portable_bytes(self):
+        source = r'''
+(defconst wire "é\"\\\n\r\t??/9\u{0080}🌍")
+(defconst empty "")
+(defvar private "not exported")
+(deffeature s
+  (defprop title string :default "")
+  (defprop missing string)
+  (defprop required string :required t)
+  (defconst caption title))
+(feature full :compatible s :label full :required "supplied")
+(feature partial :compatible s :label partial :title "B")
+'''
+        source += '(defconst longest "' + 'é' * 384 + '")'
+        self.generate(source)
+        header = (self.output / "lizp_generated.h").read_bytes()
+        self.assertTrue(header.isascii())
+        self.assertNotIn(b"\r", header)
+        self.assertIn(rb'#define LZ_STATIC_GLOBAL_VALUE_wire "\303\251\042\134\012\015\011\077\077\057\071\302\200\360\237\214\215"'
+                      + b"\n", header)
+        self.generate(source)
+        self.assertEqual((self.output / "lizp_generated.h").read_bytes(), header)
+        c_source = r'''
+#include "lizp_generated.h"
+#define FULL LZ_FEAT_LABEL(full)
+#define PARTIAL LZ_FEAT_PATH(partial)
+#if !LZ_CONST_EXISTS(empty) || !LZ_FEAT_PROP_EXISTS(FULL, title) || !LZ_FEAT_CONST_EXISTS(FULL, caption)
+#error missing present empty string
+#endif
+#if LZ_CONST_EXISTS(private) || LZ_FEAT_PROP_EXISTS(FULL, missing) || LZ_FEAT_CONST_EXISTS(PARTIAL, caption)
+#error unexpected string export
+#endif
+static const unsigned char wire[] = LZ_CONST(wire);
+static const unsigned char concatenated[] = LZ_CONST(empty) LZ_FEAT_PROP(PARTIAL, title);
+static const unsigned char caption[] = LZ_FEAT_CONST(FULL, caption);
+static const unsigned char longest[] = LZ_CONST(longest);
+_Static_assert(sizeof wire == 18 && sizeof caption == 1, "one terminator");
+_Static_assert(sizeof longest == 769, "longest literal");
+_Static_assert(sizeof concatenated == 2, "direct accessors can concatenate");
+int main(void)
+{
+    static const unsigned char expected[] = {
+        0xc3, 0xa9, 0x22, 0x5c, 10, 13, 9, 0x3f, 0x3f, 0x2f, 0x39,
+        0xc2, 0x80, 0xf0, 0x9f, 0x8c, 0x8d, 0
+    };
+    unsigned int calls = 0;
+    const char *present = LZ_FEAT_PROP_OR(FULL, title, (++calls, "\101"));
+    const char *absent = LZ_FEAT_PROP_OR(FULL, missing, (++calls, "\101"));
+    for (unsigned int i = 0; i < sizeof expected; ++i) {
+        if (wire[i] != expected[i]) {
+            return 1;
+        }
+    }
+    for (unsigned int i = 0; i < sizeof longest - 1; i += 2) {
+        if (longest[i] != 0xc3 || longest[i + 1] != 0xa9) {
+            return 2;
+        }
+    }
+    return !(longest[768] == 0 && caption[0] == 0 &&
+             concatenated[0] == 0x42 && concatenated[1] == 0 &&
+             present[0] == 0 && absent[0] == 0x41 && calls == 1);
+}
+'''
+        self.compile_and_run(c_source)
+        self.compile_and_run(c_source, freestanding=True)
+
     def test_spec_queue_api_hosted_and_freestanding(self):
         self.generate()
         c_source = """\

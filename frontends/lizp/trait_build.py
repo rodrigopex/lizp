@@ -59,7 +59,7 @@ def _options(items, allowed, required, owner):
 
 def read_trait(path):
     text = read_source(path)
-    forms = read(text, str(path))
+    forms = read(text, str(path), allow_strings=False)
     if not forms or head(forms[0]) != "vm-trait" or len(forms[0].items) < 2:
         raise Diagnostic("expected exactly one (vm-trait NAME ...) declaration",
                          forms[0].span if forms else Span(str(path), 0, 0, 1, 1))
@@ -155,7 +155,7 @@ def read_trait(path):
 def compile_trait_behavior(source, trait, *, behavior_name=None, tier="builtins"):
     """Compile selected source once, shared by standalone and VM preload builds."""
     text = read_source(source)
-    source_forms = read(text, str(source))
+    source_forms = read(text, str(source), allow_strings=False)
     constants, forms = split_behavior_constants(source_forms)
     behaviors, prelude = {}, []
     for form in forms:

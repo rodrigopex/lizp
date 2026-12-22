@@ -6,10 +6,12 @@ from .reader import (
     Limits,
     ListNode,
     Literal,
+    STATIC_STRINGS_ONLY,
     Symbol,
     merge_traces,
     node_height,
     node_size,
+    node_string_span,
 )
 from dataclasses import replace
 from itertools import chain, islice
@@ -80,6 +82,11 @@ class Expander:
         """Keep selected original forms in order and bounded, without rewriting them."""
         out = []
         for form in forms:
+            # Callers can supply reader syntax directly. Reject before a
+            # macro can discard an argument or leave an unused body hidden.
+            string_span = node_string_span(form)
+            if string_span is not None:
+                raise Diagnostic(STATIC_STRINGS_ONLY, string_span)
             op = head(form)
             if op == "defmacro":
                 if self.tier == "builtins": raise Diagnostic("macro-tier: defmacro requires templates or programmable", form.span)

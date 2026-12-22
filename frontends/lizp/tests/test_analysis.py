@@ -63,30 +63,31 @@ class ScanTest(unittest.TestCase):
         self.assertEqual(read(text)[0].items[0].span.start, atom.span.start)
 
     def test_every_repository_source_scans_like_the_reader(self):
-        """The reader consumes scan(); its atoms must be exactly the scanned atoms."""
-        def atoms(node, out):
+        """The reader's atom and string leaves must match scanned token spans."""
+        def leaves(node, out):
             items = getattr(node, "items", None)
             if items is None:
                 out.append((node.span.start, node.span.end))
             else:
                 for item in items:
-                    atoms(item, out)
+                    leaves(item, out)
             return out
         sources = list(lizp_sources())
         self.assertGreater(len(sources), 10)
         for path in sources:
             text = path.read_text(encoding="utf-8")
-            scanned = [t for t in scan(text, str(path)) if t.kind == "atom"]
+            scanned = [t for t in scan(text, str(path))
+                       if t.kind in {"atom", "string"}]
             try:
                 forms = read(text, str(path), Limits())
             except Diagnostic:
                 continue  # Deliberately rejected fixtures are covered by their own tests.
-            read_atoms = []
+            read_leaves = []
             for form in forms:
-                atoms(form, read_atoms)
+                leaves(form, read_leaves)
             # Prefix tokens become synthetic symbols sharing the prefix span.
             prefixes = {(t.span.start, t.span.end) for t in scan(text) if t.kind == "prefix"}
-            self.assertEqual([a for a in read_atoms if a not in prefixes],
+            self.assertEqual([leaf for leaf in read_leaves if leaf not in prefixes],
                              [(t.span.start, t.span.end) for t in scanned], path)
 
 

@@ -1,16 +1,17 @@
 """Stage explicit static fragments with their original source locations."""
 
 import os
-import unicodedata
+import stat
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from itertools import chain
 from pathlib import Path
 
-from .native_build import ManifestError, read_source
+from .native_build import ManifestError
 from .reader import Diagnostic, Limits, ListNode, Literal, Span, Symbol, node_size, read
-from .static_build import check_static_paths, render_static, write_static_output
+from .static_build import _planned_alias, check_static_paths, read_static_source, render_static, write_static_output
 from .static_eval import evaluate_file
+from .static_kconfig import Substitution, prepare_static_forms
 
 
 COMBINED = "lizp_combined.lizp"
@@ -32,12 +33,18 @@ class Fragment:
 class Composition:
     text: str
     origins: tuple[Fragment, ...]
+    kconfig: Path | None = None
 
-    def analyze(self):
+    def prepare(self) -> Substitution:
+        """Prepare the same typed syntax for build analysis and editor tooling."""
         # Forms are already translated into their original locations by reading
         # the individual intervals. This also preserves secondary locations
         # that the evaluator or renderer formats before returning a diagnostic.
-        return render_static(evaluate_file(chain.from_iterable(part.forms for part in self.origins)))
+        return prepare_static_forms(chain.from_iterable(part.forms for part in self.origins), self.kconfig)
+
+    def analyze(self, *, facts=None, prepared=None):
+        prepared = self.prepare() if prepared is None else prepared
+        return render_static(evaluate_file(prepared.forms, facts=facts))
 
 
 def _fragment_text(source: str, remaining: int) -> str:
@@ -45,19 +52,13 @@ def _fragment_text(source: str, remaining: int) -> str:
     if remaining < 0:
         raise Diagnostic("reader source size limit exceeded", start)
     try:
-        return read_source(source, limit=remaining)
-    except (UnicodeDecodeError, UnicodeEncodeError) as exc:
-        prefix = exc.object[:exc.start]
-        if isinstance(prefix, bytes):
-            prefix = prefix.decode("utf-8")
-        span = Span(source, len(prefix), len(prefix) + 1, prefix.count("\n") + 1,
-                    len(prefix) - prefix.rfind("\n"))
-        raise Diagnostic("static fragment is not valid UTF-8", span) from exc
+        return read_static_source(source, limit=remaining)
     except (ManifestError, OSError) as exc:
         raise Diagnostic(str(exc), start) from exc
 
 
-def compose(sources: Sequence[str | Path], *, limits: Limits = Limits()) -> Composition:
+def compose(sources: Sequence[str | Path], *, limits: Limits = Limits(),
+            kconfig: str | Path | None = None) -> Composition:
     """Stage one bounded logical input, reading each occurrence in supplied order."""
     if not sources:
         raise Diagnostic("static composition requires at least one source")
@@ -72,26 +73,31 @@ def compose(sources: Sequence[str | Path], *, limits: Limits = Limits()) -> Comp
         # A successful read proves this boundary cannot participate in a larger
         # form. The LF also terminates any comment and separates adjacent atoms.
         forms = read(text, source, replace(limits, source_bytes=remaining_bytes,
-                                           ast_nodes=remaining_nodes))
+                                           ast_nodes=remaining_nodes), fragment=index + 1)
         end = start + len(text)
         origins.append(Fragment(source, start, end, forms))
         parts.append(text)
         remaining_bytes -= len(text.encode("utf-8"))
         remaining_nodes -= sum(map(node_size, forms))
         start = end
-    return Composition("\n".join(parts), tuple(origins))
+    return Composition("\n".join(parts), tuple(origins), None if kconfig is None else Path(kconfig))
 
 
-def stage(sources: Sequence[str | Path], output_dir: str | Path) -> Composition:
+def stage(sources: Sequence[str | Path], output_dir: str | Path, *,
+          kconfig: str | Path | None = None) -> Composition:
     """Check the artifact paths and stage sources in memory, without writing."""
-    check_static_paths(sources, output_dir, _OUTPUTS)
-    return compose(sources)
+    check_static_paths(sources, output_dir, _OUTPUTS, kconfig=kconfig)
+    return compose(sources, kconfig=kconfig)
 
 
 def configure_output_dir(sources: Sequence[str | Path], output_dir: Path,
-                         used_dirs: Sequence[Path], used_sources: Sequence[str]) -> Path:
+                         used_dirs: Sequence[Path], used_sources: Sequence[str], *,
+                         kconfig: str | Path | None = None,
+                         used_kconfigs: Sequence[str | Path] = (),
+                         zephyr_entry: bool = False,
+                         protected_paths: Sequence[Path] = ()) -> Path:
     """Check artifact ownership before a build system registers or cleans outputs."""
-    check_static_paths(sources, output_dir, _OUTPUTS)
+    check_static_paths(sources, output_dir, _OUTPUTS, kconfig=kconfig)
     try:
         resolved = output_dir.resolve()
         paths = tuple(resolved / name for name in _OUTPUTS)
@@ -104,10 +110,46 @@ def configure_output_dir(sources: Sequence[str | Path], output_dir: Path,
                 # CMake normalizes its dependency names before filesystem
                 # lookup. Do not let it track a different file than we read.
                 raise Diagnostic(f"static source uses '..' across a symlink: {source}")
+        if kconfig is not None:
+            snapshot = Path(kconfig)
+            physical = snapshot.resolve()
+            if any(_planned_alias(physical, path.resolve()) for path in previous_paths):
+                raise Diagnostic(f"an earlier static output would replace its Kconfig snapshot: {snapshot}")
+            if ".." in snapshot.parts and physical != Path(os.path.normpath(snapshot)).resolve():
+                raise Diagnostic(f"static Kconfig snapshot uses '..' across a symlink: {snapshot}")
         for source in map(Path, used_sources):
             physical = source.resolve()
             if any(_planned_alias(physical, path) for path in paths):
                 raise Diagnostic(f"static output would replace an earlier composition's source file: {source}")
+        for snapshot in map(Path, used_kconfigs):
+            if any(_planned_alias(snapshot.resolve(), path.resolve()) for path in paths):
+                raise Diagnostic(f"static output would replace an earlier composition's Kconfig snapshot: {snapshot}")
+        if zephyr_entry:
+            # Here the snapshot is an output as well as a compiler input.
+            # Source paths are the registrations followed by the selected entry.
+            if kconfig is None:
+                raise Diagnostic("Zephyr static composition requires a Kconfig snapshot path")
+            snapshot = Path(kconfig).resolve()
+            for protected in (*sources, *used_sources, *previous_paths, *used_kconfigs):
+                if _planned_alias(Path(protected).resolve(), snapshot):
+                    raise Diagnostic(f"Zephyr Kconfig snapshot would replace a composition input or output: {protected}")
+            for used in used_dirs:
+                if _planned_alias(used, snapshot) or snapshot in used.parents:
+                    raise Diagnostic(f"Zephyr Kconfig snapshot would replace a composition directory: {used}")
+            automatic = (snapshot, *(path.resolve() for path in paths))
+            for protected in protected_paths:
+                # CMake normalizes names before registering a build rule,
+                # while a tool can open a literal argument as spelled. With
+                # '..' after a symlink these can name different files.
+                identities = {protected.resolve(), Path(os.path.normpath(protected)).resolve()}
+                if any(_planned_alias(identity, output) for identity in identities for output in automatic):
+                    raise Diagnostic(f"Zephyr static output aliases an ordinary Lizp command path: {protected}")
+            entry = Path(sources[-1]).resolve()
+            for source in map(Path, sources[:-1]):
+                if _planned_alias(source.resolve(), entry):
+                    raise Diagnostic(f"selected Lizp entry is also a registered fragment: {source}")
+            for source in map(Path, dict.fromkeys(sources)):
+                _check_readable_source(source)
         for used in used_dirs:
             if _planned_alias(resolved, used):
                 raise Diagnostic(f"static OUT_DIR already belongs to another configuration: {resolved}")
@@ -118,22 +160,28 @@ def configure_output_dir(sources: Sequence[str | Path], output_dir: Path,
     return resolved
 
 
-def _planned_alias(first: Path, second: Path) -> bool:
-    if first == second:
-        return True
+def _check_readable_source(path: Path) -> None:
     try:
-        return first.samefile(second)
-    except FileNotFoundError:
-        # Neither name needs to exist at configure time. Conservatively
-        # reject case and Unicode normalization variants of a planned path.
-        return (unicodedata.normalize("NFD", str(first).casefold())
-                == unicodedata.normalize("NFD", str(second).casefold()))
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise Diagnostic(f"expected a readable regular Lizp source: {path}")
+        # Do not parse at configure time. In particular, never open a FIFO
+        # in blocking mode, even if replaced between stat() and open().
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(path, flags)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise Diagnostic(f"expected a readable regular Lizp source: {path}")
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise Diagnostic(f"cannot read Lizp source {path}: {exc.strerror}") from exc
 
 
-def build(sources: Sequence[str | Path], output_dir: str | Path) -> tuple[Diagnostic, ...]:
+def build(sources: Sequence[str | Path], output_dir: str | Path, *,
+          kconfig: str | Path | None = None) -> tuple[Diagnostic, ...]:
     """Publish successful staging first, then publish the header after analysis."""
-    staged = stage(sources, output_dir)
-    write_static_output(output_dir, (COMBINED, staged.text, "utf-8"), sources, (HEADER,))
+    staged = stage(sources, output_dir, kconfig=kconfig)
+    write_static_output(output_dir, (COMBINED, staged.text, "utf-8"), sources, (HEADER,), kconfig=kconfig)
     (header,), warnings = staged.analyze()
-    write_static_output(output_dir, header, sources, (COMBINED,))
+    write_static_output(output_dir, header, sources, (COMBINED,), kconfig=kconfig)
     return warnings
