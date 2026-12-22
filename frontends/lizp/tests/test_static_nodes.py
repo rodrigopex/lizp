@@ -19,7 +19,8 @@ def index(source, *, budget=None):
         budget=budget,
     )
     schemas = resolve_schemas(registry, budget=budget)
-    return forms, schemas, index_node_syntax(iter(forms), schemas, budget=budget), NodeTree(budget)
+    sites = ((form, 1) for form in forms)
+    return forms, schemas, index_node_syntax(sites, schemas, budget=budget), NodeTree(budget)
 
 
 class NodeSyntaxTests(unittest.TestCase):
@@ -37,7 +38,7 @@ class NodeSyntaxTests(unittest.TestCase):
   :Label Public :Compatible Net.Derived
   (defconst captured capacity)
   (feature-group Child))
-(deffeature net.derived :extends net.base)
+(deffeature net.derived :include net.base)
 (deffeature net.base (defprop capacity u32 :required t)
   (defconst size capacity))
 """)
@@ -94,7 +95,7 @@ class NodeSyntaxTests(unittest.TestCase):
         self.assertEqual(syntax.declaration(group.items[3].items[2]).name.name, "child")
 
     def test_invalid_headers_even_on_unselected_paths(self):
-        schema = ("(deffeature sub :extends base)\n"
+        schema = ("(deffeature sub :include base)\n"
                   "(deffeature base (defprop n i32) (defconst public 0))\n")
         cases = (
             ("(feature)", "requires a name", "(feature)"),
@@ -116,8 +117,6 @@ class NodeSyntaxTests(unittest.TestCase):
             ("(feature a :compatible sub :unknown 2)", "unknown property assignment", ":unknown"),
             ("(feature a :compatible sub :public 2)", "cannot assign to schema constant", ":public"),
             ("(feature a :compatible sub :status t)", "unsupported node option", ":status"),
-            ("(feature a :compatible sub :extends a)", "only deffeature accepts", ":extends"),
-            ("(feature-group a :extends sub)", "only deffeature accepts", ":extends"),
             ("(feature-group a :compatible sub)", "not allowed on a feature-group", ":compatible"),
             ("(feature-group a :n 2)", "not allowed on a feature-group", ":n"),
             ("(feature-group a (assert t) :enabled t)", "options must precede the body", ":enabled"),
@@ -152,7 +151,7 @@ class NodeSyntaxTests(unittest.TestCase):
             ("(feature-group a (if nil (defvar b 0) t))", "must be a direct", "defvar"),
             ("(dotimes (i 0) (defconst bad t))", "must be a direct", "defconst"),
             ("(feature-group a (defprop n i32))", "must be a direct schema member", "defprop"),
-            ("(progn (deffeature a))", "must be a direct top-level", "deffeature"),
+            ("(when nil (progn (deffeature a)))", "must be a direct top-level", "deffeature"),
             ("(deffeature s (when nil (feature-group a)))", "not supported", "feature-group"),
             ("(feature-group a (when nil (behavior b)))", "not permitted", "behavior"),
         )

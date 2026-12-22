@@ -8,13 +8,14 @@ from .reader import Diagnostic, ListNode, Span, Symbol
 from .scalar import Scalar
 from .static_eval import (
     ConstantExport, StaticFileResult, _Budget, _Checker, _Declaration, _Expr, _InstanceValue,
-    _Slot, _checked_expr, _declare, _declared_binding_name, _form_name,
+    _Slot, _checked_expr, _declare, _declared_binding_name, _form_name, _format_warnings,
 )
 from .static_nodes import NodeDecl, NodeOccurrence, NodeSyntax, NodeTree, index_node_syntax
 from .static_schema import (
     DuplicateDeclaration, ResolvedProperty, ScopedPropertyOption, _SchemaChecks,
-    _check_public_name, _refined_bounds, register_schemas, resolve_schemas,
+    _check_public_name, _refined_bounds, register_schema_sites, resolve_schemas,
 )
+from .static_syntax import SCHEMA_FORMS, declaration_sequence
 from .static_versions import _Demand, _Value, _Versions, _at_occurrence
 from .static_values import StaticType, StaticValue
 
@@ -50,7 +51,7 @@ class _NodePlan:
     enabled: _Expr | None
     assignments: dict[str, _Expr]
     body: list[_Declaration | _Expr]
-    depth: int
+    depth: int  # checker depth, including any enclosing control-body sequences
 
 
 @dataclass(slots=True)
@@ -133,14 +134,14 @@ def _public_slot(checks, member):
     return checks.constant_slots[id(member.declaration)]
 
 
-def _check_file(forms, checks, syntax, budget):
+def _check_file(sites, checks, syntax, budget):
     plans = []
     checker = _NodeChecker(budget, syntax, plans)
     top = []
     captures = []
-    for form in forms:
+    for form, depth in sites:
         budget.reserve(form.span)
-        if _form_name(form) == "deffeature":
+        if _form_name(form) in SCHEMA_FORMS:
             # A cutoff suffices for name resolution; the runtime capture
             # copies only actual direct bindings, not let/loop slots.
             root = checker.scopes[0]
@@ -149,7 +150,7 @@ def _check_file(forms, checks, syntax, budget):
             captures.append(checker.slots)
             top.append(_SchemaSite(form, tuple(slot.index for slot in root.values())))
         else:
-            top.append(checker.body_form(form, 1))
+            top.append(checker.body_form(form, depth))
     checks.check_bodies(captures, checker.scopes[0], checker.slots)
     checker.slots = checks.slots
     # Node options were checked at their lexical sites. The complete schema
@@ -164,8 +165,7 @@ def _check_file(forms, checks, syntax, budget):
                 root[name] = _public_slot(checks, member)
         checker.scopes = [root]
         checker.enclosing = plan.capture
-        for child in decl.body:
-            depth = plan.depth + 1
+        for child, depth in declaration_sequence(decl.body, budget, plan.depth + 1):
             budget.enter(child.span, depth)
             plan.body.append(checker.body_form(child, depth, plan))
     return top
@@ -510,13 +510,14 @@ class _Elaborator:
             globals_.append(ConstantExport(name, demand.force(value), span))
         if plan:
             budget.step(plan[-1].span, len(globals_) + len(results) + len(demand.warnings))
-        return StaticFileResult(tuple(globals_), tuple(demand.warnings), self.checks.names, tuple(results))
+        return StaticFileResult(tuple(globals_), _format_warnings(demand.warnings), self.checks.names, tuple(results))
 
 
-def elaborate(forms, schema_forms, budget: _Budget) -> StaticFileResult:
-    registry = register_schemas(schema_forms, budget=budget)
+def elaborate(sites, schema_sites, budget: _Budget,
+              removed_head: tuple[int, Span] | None) -> StaticFileResult:
+    registry = register_schema_sites(schema_sites, budget=budget)
     schemas = resolve_schemas(registry, budget=budget)
-    syntax = index_node_syntax(forms, schemas, budget=budget)
+    syntax = index_node_syntax(sites, schemas, budget=budget, removed_head=removed_head)
     checks = _SchemaChecks(registry, schemas, budget, instances=True)
-    plan = _check_file(forms, checks, syntax, budget)
+    plan = _check_file(sites, checks, syntax, budget)
     return _Elaborator(budget, checks).run_file(plan)

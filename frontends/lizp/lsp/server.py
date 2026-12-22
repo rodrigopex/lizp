@@ -5,7 +5,7 @@ composition results also supply source-position hover and Kconfig completion.
 """
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache
 import logging
 import os
@@ -21,9 +21,12 @@ from ..reader import Limits, read
 from ..scalar import Scalar
 from ..static_compose import COMBINED, HEADER
 from ..static_diagnostics import bounded_text
+from ..static_facts import placement
 from ..static_kconfig import SnapshotInput, completion_prefix, read_snapshot_input, substitute_kconfig
+from ..static_prelude import PRELUDE_FILES, read_prelude
+from ..static_syntax import SCHEMA_INCLUDE
 from .context import BuildContext, Contexts, StaticComposition, stamp
-from .syntax import TOKEN_TYPES, Lines, folding_ranges, outline, semantic_tokens
+from .syntax import TOKEN_TYPES, Lines, folding_ranges, outline, schema_include_completion, semantic_tokens
 
 LANGUAGE_ID = "lizp"
 SYNTAX_DELAY_SECONDS = 0.15
@@ -58,6 +61,7 @@ def _plan(overrides, roots, configured):
     databases = Contexts()
     contexts, revisions, inputs, snapshots = {}, {}, {}, {}
     problems = set()
+    prelude_revision = None
     for file in overrides:
         contexts[file], rejected = databases.commands_for(file, roots, configured)
         problems.update(rejected)
@@ -70,6 +74,14 @@ def _plan(overrides, roots, configured):
             for source in sources:
                 real = os.path.realpath(source)
                 revision.append((real, overrides[real]) if real in overrides else stamp(source))
+            if command.uses_prelude:
+                if prelude_revision is None:
+                    try:
+                        content = read_prelude().revision
+                    except ReaderDiagnostic as error:
+                        content = str(error)
+                    prelude_revision = (content, *(stamp(path) for path in PRELUDE_FILES))
+                revision.append(prelude_revision)
             if isinstance(command, StaticComposition):
                 paths = (command.out_dir, *(os.path.join(command.out_dir, name)
                                              for name in (COMBINED, HEADER)))
@@ -205,7 +217,7 @@ class LizpServer(LanguageServer):
         if no_context and "kconfig." in text.lower():
             references = []
             try:
-                substitute_kconfig(forms, observe=references.append)
+                substitute_kconfig(forms, observe=references.append, complete_prelude=True)
             except ReaderDiagnostic:
                 pass
             if references:
@@ -274,6 +286,10 @@ class LizpServer(LanguageServer):
                 continue
             static = isinstance(result, StaticAnalysis)
             for issue in result.issues if static else result:
+                if issue.location is not None and command.uses_prelude and any(
+                        os.path.realpath(issue.location.file) == os.path.realpath(path) for path in PRELUDE_FILES):
+                    issue = replace(issue, location=None,
+                                    related=(*issue.related, (issue.location, "Compiler prelude")))
                 # An unlocated failure invalidates each open fragment in
                 # this composition, but should not mask another context.
                 fallbacks = opened if static and issue.location is None else opened[:1]
@@ -296,6 +312,7 @@ class LizpServer(LanguageServer):
                 return await asyncio.to_thread(inspect_static, command.sources,
                                                directory=command.directory,
                                                output_dir=command.out_dir, kconfig=command.kconfig,
+                                               tier=command.tier, prelude=command.prelude,
                                                overrides=plan.overrides,
                                                snapshot_input=plan.snapshots.get(command.kconfig))
             return await asyncio.to_thread(check, command.arguments,
@@ -382,6 +399,9 @@ async def hover(ls: LizpServer, params: types.HoverParams):
         at = f"{bounded_text(span.source, 256)}:{span.line}:{span.column}"
         return f"{at}, fragment #{span.fragment}" if span.fragment is not None else at
 
+    def expansion(span):
+        return f" (expansion at {location(span.trace[0])})" if span.trace else ""
+
     sections = []
     hovered = None
     for context, result in ls.static_results(path):
@@ -407,7 +427,7 @@ async def hover(ls: LizpServer, params: types.HoverParams):
                     state += f": {_value_text(record.value.type, record.value.value)}"
                 elif record.reason is not None:
                     state += f" ({record.reason})"
-            entries.append(f"{title}: {state}")
+            entries.append(f"{title}: {state}{expansion(ref.span)}")
         if skipped:
             entries.append(f"{skipped} more fragment occurrences omitted")
         # Group equivalent loop visits before formatting. A valid input can
@@ -417,9 +437,8 @@ async def hover(ls: LizpServer, params: types.HoverParams):
             if not covers(ref.span):
                 continue
             hovered = ref.span
-            key = (ref.name, ref.type, ref.value, ref.span.fragment, ref.target,
-                   ref.target.fragment if ref.target is not None else None,
-                   ref.instance, ref.instance.fragment if ref.instance is not None else None)
+            key = (ref.name, ref.type, ref.value, ref.span.fragment,
+                   placement(ref.target), placement(ref.instance), id(ref.span) if ref.span.trace else None)
             if key not in groups:
                 groups[key] = ref, []
             _, visits = groups[key]
@@ -434,6 +453,7 @@ async def hover(ls: LizpServer, params: types.HoverParams):
             detail = f"{ref.name}: {typ} = {value}"
             if repeated:
                 detail += f" (fragment #{ref.span.fragment})"
+            detail += expansion(ref.span)
             if visits[0]:
                 examples = ", ".join(map(str, visits[:HOVER_LOOP_EXAMPLES]))
                 omitted = f", {len(visits) - HOVER_LOOP_EXAMPLES} more" if len(visits) > HOVER_LOOP_EXAMPLES else ""
@@ -453,7 +473,7 @@ async def hover(ls: LizpServer, params: types.HoverParams):
                        range=ls.range(lines, hovered.start, hovered.end))
 
 
-@server.feature(types.TEXT_DOCUMENT_COMPLETION, types.CompletionOptions(trigger_characters=["."]))
+@server.feature(types.TEXT_DOCUMENT_COMPLETION, types.CompletionOptions(trigger_characters=[".", ":"]))
 async def completion(ls: LizpServer, params: types.CompletionParams):
     path = _path(params.text_document.uri)
     if path is None:
@@ -461,14 +481,22 @@ async def completion(ls: LizpServer, params: types.CompletionParams):
     await ls.refresh()
     lines = Lines(ls.text_of(path))
     offset = ls.offset(lines, params.position)
-    prefix = completion_prefix(lines.text, offset) if offset is not None else None
-    if prefix is None:
+    if offset is None:
         return []
-    key, end = prefix
+    include_range = schema_include_completion(lines.text, offset)
+    if include_range is not None:
+        return [types.CompletionItem(label=SCHEMA_INCLUDE, kind=types.CompletionItemKind.Keyword,
+                                     detail="Include one parent schema",
+                                     text_edit=types.TextEdit(ls.range(lines, *include_range), SCHEMA_INCLUDE))]
+    plain_prefix = completion_prefix(lines.text, offset)
+    grouped_prefix = plain_prefix or completion_prefix(lines.text, offset, prelude=True)
+    if grouped_prefix is None:
+        return []
+    key, end = grouped_prefix
     replacing = ls.range(lines, offset - len(key), end)
     offered = {}
     for context, result in ls.static_results(path):
-        if result.snapshot is None:
+        if result.snapshot is None or (plain_prefix is None and not context.prelude.enabled):
             continue
         label = _context_label(context, result)
         for name, record in result.snapshot.symbols.items():

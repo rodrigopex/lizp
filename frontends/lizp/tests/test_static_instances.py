@@ -124,7 +124,7 @@ class InstanceTests(unittest.TestCase):
     def test_inheritance_uses_final_inputs_and_keeps_level_private_state_isolated(self):
         result = evaluate("""\
 (defvar mark 2)
-(deffeature leaf :extends mid (defprop slots u32 :default 8 :min 3)
+(deffeature leaf :include mid (defprop slots u32 :default 8 :min 3)
   (defvar private 7) (defconst tail (+ middle (u32 private))))
 (setf mark 3)
 (deffeature base (defprop slots u32 :default 16 :max 64)
@@ -133,7 +133,7 @@ class InstanceTests(unittest.TestCase):
   (setf private (+ private (u32 mark)))
   (defconst base-first private))
 (setf mark 4)
-(deffeature mid :extends base (defprop slots u32 :max 32)
+(deffeature mid :include base (defprop slots u32 :max 32)
   (defprop dimension u32 :default (+ base-first (u32 mark)))
   (defconst middle (+ copy dimension)))
 (setf mark 100)
@@ -151,8 +151,8 @@ class InstanceTests(unittest.TestCase):
     def test_each_instance_only_demands_its_own_surviving_default(self):
         definitions = """\
 (deffeature base (defprop count i32 :default (/ 1 0) :max 5))
-(deffeature first :extends base (defprop count i32 :default 2))
-(deffeature second :extends base (defprop count i32 :max 4))
+(deffeature first :include base (defprop count i32 :default 2))
+(deffeature second :include base (defprop count i32 :max 4))
 """
         valid = definitions + """\
 (feature one :compatible first)
@@ -163,7 +163,7 @@ class InstanceTests(unittest.TestCase):
         self.assert_diagnostic(valid.replace(":count 4", ":count 5"), "violates :max")
         error = self.assert_diagnostic(valid.replace(":count 4", ""), "division by zero", "0")
         self.assertIn("feature two", error.message)
-        self.assert_diagnostic(valid + "(deffeature unused :extends base)", "division by zero")
+        self.assert_diagnostic(valid + "(deffeature unused :include base)", "division by zero")
         self.assert_diagnostic(valid + "(deffeature unused (defprop count i32 :default (/ 1 0)))",
                                "division by zero", "0", occurrence=1)
         self.assert_diagnostic(valid.replace("(/ 1 0)", "(if t 1 nil)"),
@@ -177,10 +177,10 @@ class InstanceTests(unittest.TestCase):
         self.assertEqual(evaluate(source).nodes[0].properties["p"].cell.value, 4)
         for refinement in ("", "(defprop p i32)"):
             with self.subTest(refinement=refinement):
-                self.assert_diagnostic(source + f"(deffeature spare :extends base {refinement})",
+                self.assert_diagnostic(source + f"(deffeature spare :include base {refinement})",
                                        "default for property p violates :min",
                                        "2" if refinement else "1", occurrence=bool(refinement))
-        self.assertEqual(evaluate(source + "(deffeature unused :extends base "
+        self.assertEqual(evaluate(source + "(deffeature unused :include base "
                                          "(defprop p i32 :required t))").nodes[0]
                          .properties["p"].cell.value, 4)
 
@@ -260,7 +260,7 @@ class InstanceTests(unittest.TestCase):
         defs = """\
 (deffeature base (defprop missing i32 :required t)
   (defconst base-value (/ missing 1)) (assert (> missing 0)))
-(deffeature child :extends base (defprop n i32 :default 2 :min 1)
+(deffeature child :include base (defprop n i32 :default 2 :min 1)
   (defconst schema-value (+ n base-value)))
 """
         variant = "(feature-group parent {group}(feature inside :compatible child {node}{body}))"
@@ -303,7 +303,7 @@ class InstanceTests(unittest.TestCase):
         source = """\
 (deffeature base (defprop minimum i32 :default 3)
   (defprop available i32 :min minimum :max 8))
-(deffeature refined :extends base (defprop limit i32 :default 4)
+(deffeature refined :include base (defprop limit i32 :default 4)
   (defprop available i32 :min limit))
 (feature x :compatible refined)
 """

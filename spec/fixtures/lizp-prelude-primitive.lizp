@@ -1,0 +1,15 @@
+; Internal schema and refinement forms, usable with --no-prelude.
+($deffeature network.interface
+  (defprop rx-buffer-size u32 :default 2048 :min 16)
+  (defprop tx-buffer-size u32 :default 2048)
+  (defconst total-buffer-size (+ rx-buffer-size tx-buffer-size)))
+
+($deffeature network.ethernet :include network.interface
+  ($refineprop rx-buffer-size u32 :default 4096 :min 64)
+  (defprop mtu u32 :default 1500)
+  (defprop diagnostics bool :default kconfig.LOG))
+
+(feature ethernet :compatible network.ethernet :label eth :enabled t
+  :tx-buffer-size 1024)
+(assert (= feat.eth.total-buffer-size 5120)
+  :message (format "Unexpected buffer total on {}" kconfig.BOARD))

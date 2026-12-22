@@ -5,7 +5,7 @@ old value. Restricted demand computes mathematical values without following
 pending type edges. Ordinary demand validates those same cached values.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum, IntEnum, auto
 
 from .reader import Diagnostic, Span
@@ -17,7 +17,7 @@ from .static_eval import (
     _DEFERRED_INT, _EQUALITY, _EQUALITY_OPS, _INT, _PENDING_TYPES, _Expr, _InstanceValue,
     _Type, _operand_provenance, _string_compare, _type_mismatch,
 )
-from .static_diagnostics import AssertionOperands, assertion_message, assertion_message_error, location
+from .static_diagnostics import AssertionOperands, _StaticWarning, assertion_message, assertion_message_error, location
 from .static_nodes import NodeOccurrence
 from .static_values import STRING, StaticType, StaticValue, StringValue
 
@@ -138,8 +138,11 @@ def _occurrence_text(node):
 
 def _at_occurrence(error, node):
     first, newline, details = error.message.partition("\n")
-    return Diagnostic(f"{first} ({_occurrence_text(node)}){newline}{details}", error.span, code=error.code,
-                      related=(*error.related, (node.declaration.name.span, "Feature instance")))
+    message = f"{first} ({_occurrence_text(node)}){newline}{details}"
+    related = (*error.related, (node.declaration.name.span, "Feature instance"))
+    if isinstance(error, _StaticWarning):
+        return replace(error, message=message, related=related)
+    return Diagnostic(message, error.span, code=error.code, related=related)
 
 
 class _Demand:
@@ -148,7 +151,7 @@ class _Demand:
         self.lookup = lookup
         self.visit_node = visit_node
         self.origin = None
-        self.warnings = []
+        self.warnings: list[_StaticWarning] = []
         self.progress = 0  # advance only when a blocked type edge can make progress
 
     def make(self, span, op, args=(), *, data=None, name=None, raw=None, fixed=False,
@@ -592,7 +595,7 @@ class _Demand:
                 if args:
                     self._expect(_INT, src, args[0].span)
                 original = args[0].result if args else expr.data
-                warning = integer_cast_warning(typ, original, value.span, src)
+                warning = integer_cast_warning(typ, original, value.span, src, diagnostic=_StaticWarning)
                 if warning is not None:
                     self.budget.reserve(value.span)
                     self.warnings.append(_at_occurrence(warning, value.origin) if value.origin else warning)

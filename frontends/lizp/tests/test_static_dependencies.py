@@ -28,8 +28,8 @@ class StaticDependencyTests(unittest.TestCase):
 
     def test_inherited_inputs_use_final_values_in_all_levels(self):
         source = """\
-(deffeature small :extends medium (defprop capacity u32 :default 8))
-(deffeature medium :extends base
+(deffeature small :include medium (defprop capacity u32 :default 8))
+(deffeature medium :include base
   (defprop capacity u32 :max 32)
   (defconst bytes (* slots 4)))
 (deffeature base
@@ -251,7 +251,7 @@ class StaticDependencyTests(unittest.TestCase):
     :default (+ feat.end.one 2))
   (defprop skipped i32 :default feat.missing.value))
 (setf mark 4)
-(deffeature derived :extends base
+(deffeature derived :include base
   (defprop limit i32 :max feat.end.three)
   (defprop skipped i32 :default 8)
   (assert (= limit 3)))

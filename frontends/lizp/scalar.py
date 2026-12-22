@@ -1,12 +1,15 @@
 """Concrete Lizp scalar values and operations, independent of any backend."""
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from operator import add, eq, ge, gt, le, lt, mul, ne, sub
+from typing import TypeVar
 
 from .reader import Diagnostic, Span
 
 
 _U32_MAX = (1 << 32) - 1
+_Warning = TypeVar("_Warning")
 
 
 class Scalar(Enum):
@@ -141,14 +144,18 @@ def integer_cast_value(target: Scalar, value: int) -> int:
 
 
 def integer_cast_warning(target: Scalar, value: int | None, span: Span,
-                         source: Scalar | None) -> Diagnostic | None:
+                         source: Scalar | None, *,
+                         diagnostic: Callable[[str, Span], _Warning] | None = None) -> Diagnostic | _Warning | None:
     if source is not target and (value is None or not target.fits(value)):
-        return Diagnostic(f"potentially lossy explicit cast to {target.value}", span)
+        return (Diagnostic if diagnostic is None else diagnostic)(
+            f"potentially lossy explicit cast to {target.value}", span)
     return None
 
 
 def integer_cast(target: Scalar, value: int | None, span: Span, *,
-                 source: Scalar | None = None) -> tuple[Cell | None, Diagnostic | None]:
+                 source: Scalar | None = None,
+                 warning_diagnostic: Callable[[str, Span], _Warning] | None = None
+                 ) -> tuple[Cell | None, Diagnostic | _Warning | None]:
     """Return the converted value and optional warning, located at the cast.
 
     Omit source for a direct integer literal (before range checking). A
@@ -161,5 +168,5 @@ def integer_cast(target: Scalar, value: int | None, span: Span, *,
         raise ValueError("a direct literal cast requires a value")
     if type(value) is bool:
         _require_integer(Scalar.BOOL, span)
-    warning = integer_cast_warning(target, value, span, source)
+    warning = integer_cast_warning(target, value, span, source, diagnostic=warning_diagnostic)
     return (Cell(target, integer_cast_value(target, value)) if value is not None else None), warning

@@ -1,4 +1,5 @@
 (deffeature telemetry.ring
-  (defprop slots u32 :required t :min 1)
-  (defprop slot-size u32 :required t :min 1)
+  (defproperties
+    (slots u32 :required t :min 1)
+    (slot-size u32 :required t :min 1))
   (defconst storage-bytes (* slots slot-size) :type u32))

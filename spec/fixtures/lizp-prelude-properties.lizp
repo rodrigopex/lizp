@@ -1,0 +1,17 @@
+; Prelude grouping with defproperties. Refinement uses a direct defprop.
+(deffeature network.interface
+  (defproperties (rx-buffer-size u32 :default 2048 :min 16))
+  (defproperties)
+  (defproperties (tx-buffer-size u32 :default 2048))
+  (defconst total-buffer-size (+ rx-buffer-size tx-buffer-size)))
+
+(deffeature network.ethernet :include network.interface
+  (defprop rx-buffer-size u32 :default 4096 :min 64)
+  (defproperties
+    (mtu u32 :default 1500)
+    (diagnostics bool :default kconfig.LOG)))
+
+(feature ethernet :compatible network.ethernet :label eth :enabled t
+  :tx-buffer-size 1024)
+(assert (= feat.eth.total-buffer-size 5120)
+  :message (format "Unexpected buffer total on {}" kconfig.BOARD))

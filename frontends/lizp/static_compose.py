@@ -9,9 +9,10 @@ from pathlib import Path
 
 from .native_build import ManifestError
 from .reader import Diagnostic, Limits, ListNode, Literal, Span, Symbol, node_size, read
-from .static_build import _planned_alias, check_static_paths, read_static_source, render_static, write_static_output
-from .static_eval import evaluate_file
+from .static_build import _planned_alias, check_static_paths, read_static_source, render_prepared, write_static_output
+from .static_expand import STATIC_LIMITS
 from .static_kconfig import Substitution, prepare_static_forms
+from .static_prelude import PRELUDE_FILES, PreludeOptions
 
 
 COMBINED = "lizp_combined.lizp"
@@ -34,17 +35,24 @@ class Composition:
     text: str
     origins: tuple[Fragment, ...]
     kconfig: Path | None = None
+    tier: str = "builtins"
+    limits: Limits = STATIC_LIMITS
+    prelude: PreludeOptions = PreludeOptions()
+
+    def forms(self):
+        return chain.from_iterable(part.forms for part in self.origins)
 
     def prepare(self) -> Substitution:
         """Prepare the same typed syntax for build analysis and editor tooling."""
         # Forms are already translated into their original locations by reading
         # the individual intervals. This also preserves secondary locations
         # that the evaluator or renderer formats before returning a diagnostic.
-        return prepare_static_forms(chain.from_iterable(part.forms for part in self.origins), self.kconfig)
+        return prepare_static_forms(self.forms(), self.kconfig, tier=self.tier, limits=self.limits,
+                                    prelude=self.prelude)
 
     def analyze(self, *, facts=None, prepared=None):
         prepared = self.prepare() if prepared is None else prepared
-        return render_static(evaluate_file(prepared.forms, facts=facts))
+        return render_prepared(prepared, facts=facts)
 
 
 def _fragment_text(source: str, remaining: int) -> str:
@@ -57,8 +65,9 @@ def _fragment_text(source: str, remaining: int) -> str:
         raise Diagnostic(str(exc), start) from exc
 
 
-def compose(sources: Sequence[str | Path], *, limits: Limits = Limits(),
-            kconfig: str | Path | None = None) -> Composition:
+def compose(sources: Sequence[str | Path], *, limits: Limits = STATIC_LIMITS,
+            kconfig: str | Path | None = None, tier: str = "builtins",
+            prelude: PreludeOptions = PreludeOptions()) -> Composition:
     """Stage one bounded logical input, reading each occurrence in supplied order."""
     if not sources:
         raise Diagnostic("static composition requires at least one source")
@@ -80,14 +89,16 @@ def compose(sources: Sequence[str | Path], *, limits: Limits = Limits(),
         remaining_bytes -= len(text.encode("utf-8"))
         remaining_nodes -= sum(map(node_size, forms))
         start = end
-    return Composition("\n".join(parts), tuple(origins), None if kconfig is None else Path(kconfig))
+    return Composition("\n".join(parts), tuple(origins), None if kconfig is None else Path(kconfig),
+                       tier, limits, prelude)
 
 
 def stage(sources: Sequence[str | Path], output_dir: str | Path, *,
-          kconfig: str | Path | None = None) -> Composition:
+          kconfig: str | Path | None = None, tier: str = "builtins",
+          prelude: PreludeOptions = PreludeOptions()) -> Composition:
     """Check the artifact paths and stage sources in memory, without writing."""
     check_static_paths(sources, output_dir, _OUTPUTS, kconfig=kconfig)
-    return compose(sources, kconfig=kconfig)
+    return compose(sources, kconfig=kconfig, tier=tier, prelude=prelude)
 
 
 def configure_output_dir(sources: Sequence[str | Path], output_dir: Path,
@@ -130,7 +141,7 @@ def configure_output_dir(sources: Sequence[str | Path], output_dir: Path,
             if kconfig is None:
                 raise Diagnostic("Zephyr static composition requires a Kconfig snapshot path")
             snapshot = Path(kconfig).resolve()
-            for protected in (*sources, *used_sources, *previous_paths, *used_kconfigs):
+            for protected in (*sources, *used_sources, *previous_paths, *used_kconfigs, *PRELUDE_FILES):
                 if _planned_alias(Path(protected).resolve(), snapshot):
                     raise Diagnostic(f"Zephyr Kconfig snapshot would replace a composition input or output: {protected}")
             for used in used_dirs:
@@ -178,9 +189,10 @@ def _check_readable_source(path: Path) -> None:
 
 
 def build(sources: Sequence[str | Path], output_dir: str | Path, *,
-          kconfig: str | Path | None = None) -> tuple[Diagnostic, ...]:
+          kconfig: str | Path | None = None, tier: str = "builtins",
+          prelude: PreludeOptions = PreludeOptions()) -> tuple[Diagnostic, ...]:
     """Publish successful staging first, then publish the header after analysis."""
-    staged = stage(sources, output_dir, kconfig=kconfig)
+    staged = stage(sources, output_dir, kconfig=kconfig, tier=tier, prelude=prelude)
     write_static_output(output_dir, (COMBINED, staged.text, "utf-8"), sources, (HEADER,), kconfig=kconfig)
     (header,), warnings = staged.analyze()
     write_static_output(output_dir, header, sources, (COMBINED,), kconfig=kconfig)

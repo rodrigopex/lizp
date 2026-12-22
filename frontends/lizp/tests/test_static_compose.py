@@ -14,6 +14,7 @@ from frontends.lizp.analysis import check, check_static
 from frontends.lizp.lsp.context import Command, Contexts, StaticComposition, load
 from frontends.lizp.reader import Diagnostic, Limits
 from frontends.lizp.static_compose import COMBINED, HEADER, build, compose
+from frontends.lizp.static_prelude import read_prelude
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -293,6 +294,8 @@ add_custom_target(ordinary ALL DEPENDS "${{CMAKE_CURRENT_BINARY_DIR}}/ordinary/l
             ordinary, composition = contexts
             self.assertIsInstance(ordinary, Command)
             self.assertEqual(set(recorded["commands"][0]), {"directory", "arguments", "inputs"})
+            self.assertEqual(ordinary.arguments[-4:], ("--prelude-revision", read_prelude().revision,
+                                                      "--tier", "builtins"))
             self.assertIsInstance(composition, StaticComposition)
             self.assertEqual(composition.sources, tuple(str(root / path) for path in sources))
             self.assertEqual(contexts[1].inputs, tuple(dict.fromkeys(composition.sources)))
@@ -440,10 +443,11 @@ add_subdirectory(sub)
 """)
             (sub / "main.c").write_text('#include "lizp_generated.h"\n'
                                        'int main(void) { return LZ_CONST(level); }\n')
-            (sub / "app.lizp").write_text("(defconst level kconfig.TEST_LEVEL)\n")
+            (sub / "app.lizp").write_text(
+                "(defmacro input-value () `kconfig.TEST_LEVEL)\n(defconst level (input-value))\n")
             (sub / "CMakeLists.txt").write_text("""\
 add_executable(app main.c)
-bvm_lizp_static(app OUT_DIR generated SOURCES app.lizp KCONFIG "snapshot data-NOTFOUND")
+bvm_lizp_static(app OUT_DIR generated SOURCES app.lizp KCONFIG "snapshot data-NOTFOUND" TIER templates)
 """)
             context = work / "sub" / "snapshot data-NOTFOUND"
             context.parent.mkdir(parents=True)
@@ -466,6 +470,9 @@ bvm_lizp_static(app OUT_DIR generated SOURCES app.lizp KCONFIG "snapshot data-NO
                         "sources": [str(sub / "app.lizp")],
                         "out_dir": str(work / "sub/generated"),
                         "kconfig": str(context),
+                        "tier": "templates",
+                        "prelude": True,
+                        "prelude_revision": read_prelude().revision,
                     }])
                 run("cmake", "--build", str(work))
                 run(str(work / "sub/app"), status=level)
@@ -479,6 +486,10 @@ bvm_lizp_static(app OUT_DIR generated SOURCES app.lizp KCONFIG "snapshot data-NO
                  "KCONFIG requires exactly one concrete snapshot path"),
                 ('OUT_DIR generated SOURCES app.lizp KCONFIG "list;not a path"',
                  "KCONFIG requires exactly one concrete snapshot path"),
+                ('OUT_DIR generated SOURCES app.lizp TIER templates TIER programmable',
+                 "TIER requires builtins, templates or programmable"),
+                ('OUT_DIR generated SOURCES app.lizp TIER "$<CONFIG>"',
+                 "TIER requires builtins, templates or programmable"),
             ):
                 with self.subTest(args=args):
                     (sub / "CMakeLists.txt").write_text(

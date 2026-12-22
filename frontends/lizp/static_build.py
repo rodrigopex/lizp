@@ -12,7 +12,9 @@ from .native_build import Output, read_source
 from .reader import Diagnostic, Limits, Span, Symbol, invalid_utf8, read
 from .scalar import Scalar
 from .static_eval import ConstantExport, StaticFileResult, evaluate_file
-from .static_kconfig import prepare_static_forms
+from .static_expand import at_macro_use
+from .static_kconfig import Substitution, prepare_static_forms
+from .static_prelude import PRELUDE_FILES, PreludeOptions
 from .static_values import StaticValue, StringValue
 
 if TYPE_CHECKING:
@@ -24,6 +26,15 @@ _KeyDecl = TypeVar("_KeyDecl", ConstantExport, Symbol)
 _HEADER_STRING_BYTES = 1_000_000
 
 
+def _key_collision(message: str, span: Span, first_span: Span) -> Diagnostic:
+    first = first_span.call_origin or first_span
+    related = ((first, "First declaration"),) if span.trace or first_span.trace else ()
+    if first is not first_span:
+        related += ((first_span, "First generated syntax"),)
+    return Diagnostic(f"{message} (first at {first.source}:{first.line}:{first.column})",
+                      span, related=related)
+
+
 def _c_keys(declarations: Iterable[_KeyDecl], *, kind: str, scope: str,
             qualified: bool = False) -> dict[str, _KeyDecl]:
     keys: dict[str, _KeyDecl] = {}
@@ -31,11 +42,10 @@ def _c_keys(declarations: Iterable[_KeyDecl], *, kind: str, scope: str,
         key = _c_key(decl.name, decl.span, kind=kind, scope=scope, qualified=qualified)
         first = keys.get(key)
         if first is not None:
-            raise Diagnostic(
+            raise _key_collision(
                 f"{kind} key collision in {scope} after C normalization: "
-                f"{first.name} and {decl.name} both normalize to {key} "
-                f"(first at {first.span.source}:{first.span.line}:{first.span.column})",
-                decl.span)
+                f"{first.name} and {decl.name} both normalize to {key}",
+                decl.span, first.span)
         keys[key] = decl
     return keys
 
@@ -119,6 +129,9 @@ def check_static_paths(sources: Sequence[str | Path], output_dir: str | Path,
             for destination in existing:
                 if _same_file(source, destination):
                     raise Diagnostic(f"static output would replace its source file: {source}")
+    for prelude in PRELUDE_FILES:
+        if any(_same_file(prelude, destination) for destination in existing):
+            raise Diagnostic(f"static output would replace its compiler prelude: {prelude}")
     for index, first in enumerate(existing):
         for second in existing[index + 1:]:
             if _same_file(first, second):
@@ -132,14 +145,25 @@ def read_static_source(source: str | Path, *, limit: int = Limits().source_bytes
         raise invalid_utf8(str(source), error, "static source is not valid UTF-8") from error
 
 
-def analyze_static(source: str | Path, output_dir: str | Path, *, kconfig: str | Path | None = None) -> tuple[
-        tuple[Output, ...], tuple[Diagnostic, ...]]:
+def analyze_static(source: str | Path, output_dir: str | Path, *, kconfig: str | Path | None = None,
+                   tier: str = "builtins", prelude: PreludeOptions = PreludeOptions()
+                   ) -> tuple[tuple[Output, ...], tuple[Diagnostic, ...]]:
     """Validate one bounded source and return its deterministic header, without writing."""
     check_static_paths((source,), output_dir, ("lizp_generated.h",), kconfig=kconfig)
     text = read_static_source(source)
-    prepared = prepare_static_forms(read(text, str(source)), kconfig)
-    result = evaluate_file(prepared.forms)
-    return render_static(result)
+    return render_prepared(prepare_static_forms(read(text, str(source)), kconfig,
+                                                tier=tier, prelude=prelude))
+
+
+def render_prepared(prepared: Substitution, *, facts=None):
+    try:
+        outputs, warnings = render_static(evaluate_file(prepared.forms, facts=facts))
+    except Diagnostic as error:
+        mapped = at_macro_use(error)
+        if mapped is error:
+            raise
+        raise mapped from error
+    return outputs, tuple(at_macro_use(warning, preserve_trace=True) for warning in warnings)
 
 
 def render_static(result: StaticFileResult) -> tuple[tuple[Output, ...], tuple[Diagnostic, ...]]:
@@ -184,11 +208,10 @@ def render_static(result: StaticFileResult) -> tuple[tuple[Output, ...], tuple[D
                      scope=sibling_scope)
         first = parent_keys.get(key)
         if first is not None:
-            raise Diagnostic(
+            raise _key_collision(
                 f"sibling name key collision in {sibling_scope}: "
-                f"{first.name} and {node.name.name} both normalize to {key} "
-                f"(first at {first.span.source}:{first.span.line}:{first.span.column})",
-                node.name.span)
+                f"{first.name} and {node.name.name} both normalize to {key}",
+                node.name.span, first.span)
         parent_keys[key] = node.name
         node_keys[index] = key
 
@@ -361,11 +384,10 @@ def render_static(result: StaticFileResult) -> tuple[tuple[Output, ...], tuple[D
             first = public_keys.get(key)
             if first is not None:
                 first_name, first_span = first
-                raise Diagnostic(
+                raise _key_collision(
                     f"public member key collision in {member_scope}: "
-                    f"{first_name} and {name} both normalize to {key} "
-                    f"(first at {first_span.source}:{first_span.line}:{first_span.column})",
-                    member.span)
+                    f"{first_name} and {name} both normalize to {key}",
+                    member.span, first_span)
             public_keys[key] = (name, member.span)
             if member.cell is None:
                 continue

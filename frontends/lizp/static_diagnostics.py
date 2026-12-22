@@ -1,8 +1,19 @@
 """Bounded diagnostic text for static values and assertion failures."""
 
+from dataclasses import dataclass
+
 from .reader import Diagnostic, Span
 from .scalar import Scalar
 from .static_values import StaticType
+
+
+@dataclass(frozen=True, slots=True)
+class _StaticWarning:
+    """Defer trace formatting until semantic evaluation keeps the warning."""
+
+    message: str
+    span: Span
+    related: tuple[tuple[Span, str], ...] = ()
 
 
 def bounded_text(text: str, limit: int, *, quoted: bool = False) -> str:
@@ -35,6 +46,13 @@ def bounded_text(text: str, limit: int, *, quoted: bool = False) -> str:
 
 def location(span: Span) -> str:
     return f"{bounded_text(span.source, 256)}:{span.line}:{span.column}"
+
+
+def duplicate_definition(message: str, span: Span, first: Span, label: str) -> Diagnostic:
+    """Show the first definition in CLI text and as an editor location."""
+    first = first.call_origin or first
+    return Diagnostic(f"{message} (first at {location(first)})", span,
+                      related=((first, label),))
 
 
 def bool_text(value: int) -> str:

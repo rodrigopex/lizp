@@ -104,6 +104,8 @@ class ProductionModuleTests(unittest.TestCase):
     def record(self, image, *sources):
         database = json.loads((image / "lizp_commands.json").read_text(encoding="utf-8"))
         out = image / "lizp-static"
+        revision = database["static_compositions"][0]["prelude_revision"]
+        self.assertRegex(revision, r"\A[0-9a-f]{64}\Z")
         self.assertEqual(database, {
             "version": 1,
             "commands": [],
@@ -112,15 +114,20 @@ class ProductionModuleTests(unittest.TestCase):
                 "sources": list(map(str, sources)),
                 "out_dir": str(out),
                 "kconfig": str(out / "lizp_kconfig.json"),
+                "tier": "builtins",
+                "prelude": True,
+                "prelude_revision": revision,
             }],
         })
         return out
 
     def check_replay(self, out, name):
         replay = self.root / name
+        record, = json.loads((out.parent / "lizp_commands.json").read_bytes())["static_compositions"]
         self.run_logged([sys.executable, "-B", str(ROOT / "tools/lizpc"),
                          str(out / "lizp_combined.lizp"), "--emit", "static",
                          "--kconfig", str(out / "lizp_kconfig.json"),
+                         "--tier", record["tier"], "--prelude-revision", record["prelude_revision"],
                          "--out-dir", str(replay)])
         self.assertEqual((out / "lizp_generated.h").read_bytes(),
                          (replay / "lizp_generated.h").read_bytes())
@@ -192,7 +199,7 @@ class ProductionModuleTests(unittest.TestCase):
             "set(expected 32 PARENT_SCOPE)\n")
         base = "(defvar size 1)\n(deffeature test.base (defprop capacity i32 :required t))\n"
         add = "(setf size (+ size 2))\n"
-        scale = "(setf size (* size 10))\n(deffeature test.scaled :extends test.base)\n"
+        scale = "(setf size (* size 10))\n(deffeature test.scaled :include test.base)\n"
         alt = (ENTRY + "(feature queue :compatible test.scaled :capacity size)\n"
                "(defconst result size)\n")
         (parts / "base.lizp").write_text(base)

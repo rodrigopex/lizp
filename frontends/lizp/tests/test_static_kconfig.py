@@ -229,7 +229,7 @@ class SubstitutionTests(_Fixture):
   (defprop title string :default kconfig.TITLE)
   (defprop empty string :required t)
   (defconst observed (if kconfig.LOG "unexpected" title)))
-(deffeature kconfig.Child :extends Kconfig.Device)
+(deffeature kconfig.Child :include Kconfig.Device)
 (when kconfig.SERIAL
   (feature service :compatible KCONFIG.Child :label service :enabled kconfig.SERIAL
     :empty kconfig.EMPTY
@@ -265,7 +265,7 @@ class SubstitutionTests(_Fixture):
     def test_literal_name_positions_need_no_snapshot(self):
         source = """\
 (deffeature kconfig.Device (defprop n i32 :default 1))
-(deffeature kconfig.Child :extends kconfig.DEVICE)
+(deffeature kconfig.Child :include kconfig.DEVICE)
 (feature service :compatible kconfig.Child :enabled t)
 """
         prepared = self.prepare(source, with_snapshot=False)
