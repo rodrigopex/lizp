@@ -8,7 +8,7 @@ from .macros import Expander, _NodeAllowance, head, sym
 from .reader import Diagnostic, Limits, ListNode, Span, merge_traces, node_height, node_size, read
 from .scalar import LIMIT_VALUES
 from .static_diagnostics import location
-from .static_prelude import BOOTSTRAP_LIMITS, PRELUDE_EXPORT, PreludeOptions, read_prelude
+from .static_prelude import BOOTSTRAP_LIMITS, CORE_EXPORTS, PRELUDE_EXPORTS, PreludeOptions, read_prelude
 from .static_syntax import STATIC_OPERATORS, Site, _Syntax, keyword, map_operands
 
 
@@ -42,13 +42,15 @@ class _MacroBudget:
 
 _AGGREGATE_CAPS = _MacroBudget(32_000, 2_000_000, 2_000_000)
 _RESOURCE_NAMES = {"rewrites": "rewrite", "work": "work", "values": "value size"}
+_DISTRIBUTED_MACROS = CORE_EXPORTS | PRELUDE_EXPORTS
 
 
 def _load_prelude(options: PreludeOptions):
-    source = read_prelude()
+    source = read_prelude(options.enabled)
     if options.revision is not None and source.revision != options.revision:
         raise Diagnostic("static prelude revision mismatch; regenerate the build record")
-    bootstrap = Expander("programmable", BOOTSTRAP_LIMITS, reserved=_RESERVED,
+    exports = _DISTRIBUTED_MACROS if options.enabled else CORE_EXPORTS
+    bootstrap = Expander("programmable", BOOTSTRAP_LIMITS, reserved=_RESERVED - exports,
                          allow_qualified_macros=False, static_syntax=True)
     remaining = BOOTSTRAP_LIMITS.ast_nodes
     for path, text in source.sources():
@@ -56,18 +58,20 @@ def _load_prelude(options: PreludeOptions):
             remaining -= node_size(form)
             op = head(form)
             if op == "defun":
-                bootstrap._define_helper(form, prelude_export=PRELUDE_EXPORT)
+                bootstrap._define_helper(form, prelude_exports=_DISTRIBUTED_MACROS)
             elif op == "defstruct":
                 bootstrap._define_structure(form)
-            elif op == "defmacro" and len(form.items) >= 2 and sym(form.items[1], PRELUDE_EXPORT):
+            elif (op == "defmacro" and len(form.items) >= 2 and sym(form.items[1])
+                  and form.items[1].name in exports):
                 bootstrap._define(form, related_duplicate=True)
             else:
-                raise Diagnostic(f"static prelude accepts only a literal {PRELUDE_EXPORT} macro, defun or defstruct",
+                raise Diagnostic("static prelude accepts only a literal exported macro, defun or defstruct",
                                  form.span)
-    if PRELUDE_EXPORT not in bootstrap.macros:
-        raise Diagnostic(f"static prelude is missing its {PRELUDE_EXPORT} definition",
-                         Span(str(source.contents[0][0]), 0, 0, 1, 1))
-    return bootstrap.macros[PRELUDE_EXPORT], frozenset(str(path) for path, _ in source.contents)
+    if missing := exports - bootstrap.macros.keys():
+        name = min(missing)
+        raise Diagnostic(f"static prelude is missing its {name} definition",
+                         Span(str(source.contents[-1][0]), 0, 0, 1, 1))
+    return bootstrap.macros, frozenset(str(path) for path, _ in source.contents)
 
 
 def _mark_output(result: _Syntax, call: ListNode, trace: tuple[Span, ...], merge_trace) -> _Syntax:
@@ -127,11 +131,9 @@ def at_macro_use(error: Diagnostic, *, preserve_trace: bool = False) -> Diagnost
 
 class _StaticExpansion(Expander):
     def __init__(self, tier: str, limits: Limits, written_nodes: int, prelude: PreludeOptions):
-        super().__init__(tier, limits, reserved=_RESERVED | {PRELUDE_EXPORT},
+        super().__init__(tier, limits, reserved=_RESERVED | _DISTRIBUTED_MACROS,
                          allow_qualified_macros=False, static_syntax=True)
-        self.prelude_sources = frozenset()
-        if prelude.enabled:
-            self.macros[PRELUDE_EXPORT], self.prelude_sources = _load_prelude(prelude)
+        self.macros, self.prelude_sources = _load_prelude(prelude)
         self.output = _NodeAllowance(limits.ast_nodes)
         self.aggregate = _MacroBudget.aggregate(limits, written_nodes)
         self.local = None
@@ -205,7 +207,7 @@ class _StaticExpansion(Expander):
                 result = self._invoke(op, node.items, node.span,
                                       _NodeAllowance(self.limits.ast_nodes), attribute=False)
             except Diagnostic as error:
-                if op != PRELUDE_EXPORT or error.code == "expansion-budget":
+                if op not in _DISTRIBUTED_MACROS or error.code == "expansion-budget":
                     raise
                 if (error.code == "macro-error" and error.span is not None
                         and error.span.source not in self.prelude_sources):

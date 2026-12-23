@@ -6,6 +6,7 @@ from frontends.lizp.lower import lower_sources
 from frontends.lizp.reader import Diagnostic, read
 from frontends.lizp.resolve import FixtureExports
 from frontends.lizp.static_eval import EvalLimits, check, evaluate, evaluate_constants, evaluate_file
+from frontends.lizp.tests.static_core import read_core
 from frontends.lizp.static_values import StringValue
 from frontends.lizp.tests.test_lower import interface
 
@@ -21,7 +22,7 @@ def quote(text):
 
 class _StaticCases(unittest.TestCase):
     def file(self, text):
-        return evaluate_file(read(text, SOURCE))
+        return evaluate_file(read_core(text, SOURCE))
 
     def value(self, expression):
         node, = read(expression, SOURCE)

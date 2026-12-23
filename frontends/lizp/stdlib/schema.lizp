@@ -1,0 +1,22 @@
+; Core schema syntax, available independently of the convenience prelude.
+(defun schema-refinement (row)
+  (if (consp row)
+      (cons '$refineprop row)
+      (error row "expected (property-name type [options ...])")))
+
+(defun schema-include (name option tail)
+  (let ((parent (car tail)))
+    (if (consp parent)
+        `($deffeature ,name ,option ,(car parent)
+           ,@(mapcar 'schema-refinement (cdr parent)) ,@(cdr tail))
+        `($deffeature ,name ,option ,@tail))))
+
+(defmacro deffeature (name &body body)
+  (let ((option (car body)))
+    (if (keywordp name)
+        `($deffeature ,name ,@body)
+        (if (keywordp option)
+            (if (eq option :include)
+                (schema-include name option (cdr body))
+                `($deffeature ,name ,@body))
+            `($deffeature ,name ,@body)))))

@@ -131,8 +131,11 @@ behavior build or behavior declarations into a static build.
 (defconst buffer-payload feat.buffers.payload)
 ```
 
-`:include` selects a single parent schema, not a parent feature. Replace old
-schema `:extends` headers with `:include`. `progn` groups declarations
+`:include` selects a single parent schema, not a parent feature. Use
+`:include parent` or `:include (parent (property type :default value) ...)`
+for explicit inherited property refinements. The core `deffeature` macro
+lowers both forms to the same schema validator, even with `--no-prelude`.
+Replace old schema `:extends` headers with `:include`. `progn` groups declarations
 without introducing a scope at static top level or directly in schema and
 node bodies. Inside an expression or control body, `progn` keeps its usual
 sequencing rules.

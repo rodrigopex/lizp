@@ -66,7 +66,9 @@ binding    := (defvar name expr [:type type])
 constant   := (defconst name expr [:type type])
 property   := (defprop name type
                 [:required t | :default expr] [:min expr] [:max expr])
-schema     := (deffeature qualified-name [:include qualified-name] schema-form*)
+refinement := (name type [:required t | :default expr] [:min expr] [:max expr])
+parent     := qualified-name | (qualified-name refinement*)
+schema     := (deffeature qualified-name [:include parent] schema-form*)
 instance   := (feature name :compatible qualified-name
                 [:label label] [:enabled expr] (:property expr)* node-form*)
 group      := (feature-group name [:label label] [:enabled expr] node-form*)
@@ -180,8 +182,10 @@ Reads of present public members on disabled nodes are allowed.
 
 ### Single schema inheritance
 
-`:include` names one literal parent schema immediately after the schema
-name. The parent may be declared later or itself include a schema.
+`:include` selects one literal parent schema immediately after the schema
+name. Write the parent name alone, or use a list whose first item is the
+parent name and whose remaining items are explicit refinement rows. The
+parent may be declared later or itself include a schema.
 Old `:extends` headers are rejected; replace them with `:include`.
 Repeating `:include` is an error. Reject unknown parents and inheritance
 cycles, even for unused schemas. A schema chain
@@ -194,8 +198,8 @@ It has no effect on labels, tree ancestry or `:enabled`.
   (defprop tx-buffer-size u32 :default 2048)
   (defconst total-buffer-size (+ rx-buffer-size tx-buffer-size)))
 
-(deffeature network.ethernet :include network.interface
-  (defprop rx-buffer-size u32 :default 4096 :min 64)
+(deffeature network.ethernet
+  :include (network.interface (rx-buffer-size u32 :default 4096 :min 64))
   (defprop mtu u32 :default 1500))
 
 (feature ethernet :compatible network.ethernet :label eth :enabled t
@@ -208,8 +212,10 @@ assignment `1024`. Instantiating `network.interface` directly still uses its
 own defaults. The implemented refinement rules are:
 
 - A derived schema can add properties and constants. It can refine an
-  inherited property once per level with a same-type `defprop`. It cannot
-  remove a property, replace a constant or change a member's kind.
+  inherited property once per level with a same-type `defprop` or an
+  explicit row inside `:include`. An explicit row cannot introduce a new
+  property. It cannot remove a property, replace a constant or change a
+  member's kind.
 - Omitted attributes carry forward. The nearest default wins unless the
   instance supplies a value. `:required t` makes an optional or defaulted
   input mandatory and removes any inherited default. A required input

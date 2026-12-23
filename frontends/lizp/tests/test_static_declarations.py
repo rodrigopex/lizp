@@ -5,7 +5,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from frontends.lizp.reader import Diagnostic, read
+from frontends.lizp.reader import Diagnostic
+from frontends.lizp.tests.static_core import read_core as read
 from frontends.lizp.static_compose import compose
 from frontends.lizp.static_eval import EvalLimits, evaluate_file
 from frontends.lizp.static_kconfig import substitute_kconfig

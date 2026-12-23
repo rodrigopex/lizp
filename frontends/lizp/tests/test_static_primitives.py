@@ -6,7 +6,7 @@ import unittest
 from frontends.lizp.reader import Diagnostic, Limits, read
 from frontends.lizp.static_build import render_prepared
 from frontends.lizp.static_eval import EvalLimits, _Budget, evaluate_file
-from frontends.lizp.static_kconfig import prepare_static_forms
+from frontends.lizp.static_kconfig import completion_prefix, prepare_static_forms
 from frontends.lizp.static_prelude import PreludeOptions
 from frontends.lizp.static_schema import (
     DuplicateDeclaration, InheritanceConflict, register_schemas, resolve_schemas,
@@ -57,6 +57,48 @@ class StaticPrimitiveTests(unittest.TestCase):
 (assert (= feat.live.size 12))
 """).forms)
         self.assertEqual(result.nodes[0].properties["size"].cell.value, 12)
+
+    def test_core_schema_macro_matches_primitive_at_scale(self):
+        def outputs(source):
+            forms = prepare_static_forms(read(source, "scale.lizp"), None, prelude=PRIMITIVE)
+            return render_prepared(forms)
+
+        cases = [
+            "".join(f"(deffeature s{i})\n" for i in range(12_000)),
+            "(deffeature wide " + " ".join(
+                f"(defprop p{i} u32 :default {i})" for i in range(2_000)) + ")\n"
+            "(feature item :compatible wide :enabled t)",
+        ]
+        for source in cases:
+            with self.subTest(size=len(source)):
+                self.assertEqual(outputs(source), outputs(source.replace("(deffeature ", "($deffeature ")))
+
+        base = "(deffeature base " + " ".join(f"(defprop p{i} u32 :default {i})" for i in range(2_000)) + ")"
+        rows = [f"p{i} u32 :default {i + 1}" for i in range(2_000)]
+        grouped = "\n(deffeature child :include (base " + " ".join(f"({row})" for row in rows) + "))"
+        direct = "\n($deffeature child :include base " + " ".join(f"($refineprop {row})" for row in rows) + ")"
+        feature = "\n(feature item :compatible child :enabled t)"
+        self.assertEqual(outputs(base + grouped + feature), outputs(base + direct + feature))
+
+    def test_grouped_refinements_preserve_literal_and_expression_sites(self):
+        for prefix, expected in (
+            ("(deffeature child :include (kconfig.Key", None),
+            ("(deffeature child :include (base (kconfig.Key", None),
+            ("(deffeature child :include (base (p kconfig.Key", None),
+            ("(deffeature child :include (base (p u32 :default kconfig.Key", "Key"),
+            ("($deffeature child :include (base (p u32 :default kconfig.Key", None),
+        ):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(completion_prefix(prefix, len(prefix)),
+                                 (expected, len(prefix)) if expected else None)
+
+        source = "(deffeature base (defprop x u32))\n"
+        self.check_error(source + "(deffeature child :include (base (x u32) (typo u32)))",
+                         "cannot refine unknown inherited property", "typo")
+        self.check_error(source + "(deffeature child :include (base (x u32) bad))",
+                         "expected \\(property-name type", "bad")
+        self.check_error(source + "(deffeature child :include (base (x u32) (missing-type)))",
+                         r"expected \(\$refineprop name type", "missing-type")
 
     def test_explicit_refinement_cannot_introduce_a_property(self):
         for source in (
@@ -120,11 +162,10 @@ class StaticPrimitiveTests(unittest.TestCase):
              ":extends"),
             ("($deffeature s :include base :include kconfig.Literal)", "duplicate schema inclusion",
              ":include"),
-            ("(deffeature s :include (base (x u32)))", "literal simple or qualified schema name",
-             "(base (x u32))"),
+            ("(deffeature s :include (base (x u32)))", "unknown parent schema: base", "base"),
             ("($deffeature s :include (base (x u32)))", "literal simple or qualified schema name",
              "(base (x u32))"),
-            ("($deffeature s ($refineprop x))", r"expected \(\$refineprop name type", "($refineprop x)"),
+            ("($deffeature s ($refineprop x))", r"expected \(\$refineprop name type", "x"),
             ("($deffeature s ($refineprop kconfig.Literal bool))", "binding name", "kconfig.Literal"),
             ("($deffeature s ($refineprop x kconfig.Literal))", "type", "kconfig.Literal"),
             ("($deffeature s ($refineprop x bool :required kconfig.Literal))",
@@ -176,11 +217,13 @@ class StaticPrimitiveTests(unittest.TestCase):
             for op in ("deffeature", "$deffeature"):
                 with self.subTest(count=count, op=op):
                     source = "".join(f"({op} s{i})\n" for i in range(count))
-                    limits = replace(Limits(), rewrites=0, ast_nodes=3 * count)
+                    limits = replace(Limits(), rewrites=int(op == "deffeature"), ast_nodes=3 * count)
                     prepared = self.prepare(source, limits=limits)
                     self.assertEqual(len(evaluate_file(prepared.forms).schema_names), count)
                     with self.assertRaisesRegex(Diagnostic, "AST node limit exceeded"):
                         self.prepare(source, limits=replace(limits, ast_nodes=limits.ast_nodes - 1))
         self.check_error("(defmacro schema () `($deffeature s))\n(schema)",
                          "rewrite limit exceeded", "(schema)", tier="templates",
+                         limits=replace(Limits(), rewrites=0))
+        self.check_error("(deffeature s)", "local rewrite limit exceeded", "(deffeature s)",
                          limits=replace(Limits(), rewrites=0))

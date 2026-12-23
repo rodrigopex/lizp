@@ -1,7 +1,7 @@
 # Static Lizp metaprogramming contract
 
 This document describes the implemented static macro language. Public
-`deffeature` uses the Python parser; the Lizp parser trial was not integrated.
+`deffeature` is a Lizp macro that lowers to the existing schema validator.
 Static calculation functions and mutable slots are not supported.
 This is a Common Lisp-inspired subset, not a Common Lisp implementation.
 All examples below are static inputs. No behavior-language, package, C API
@@ -17,7 +17,8 @@ or BVM changes are implied.
 | Compiler prelude | Earlier exports | Restricted evaluator | Yes |
 
 The tier is a compiler input, not a source declaration. `--no-prelude`
-removes the first column's exports without changing any other permission.
+omits convenience macros such as `defproperties` without changing core
+syntax (`deffeature`) or application macro permissions.
 The static CLI and composition driver accept `--tier` and `--no-prelude`;
 `bvm_lizp_static` accepts `TIER` and `NO_PRELUDE`.
 In `templates`, only parameter references may be unquoted or spliced;
@@ -36,7 +37,8 @@ retains its existing inlining and recursion restrictions.
 
 1. Create fresh definition tables and counters for each analysis. Use a
    versioned compiler-owned list of paths relative to the distribution.
-   The compiler loads `stdlib/prelude.lizp`. No directory
+   The compiler loads `stdlib/schema.lizp` in every static mode and loads
+   `stdlib/prelude.lizp` when the convenience prelude is enabled. No directory
    scan, application search path, environment override or native import.
 2. Accept only literal compile-time definitions in these files, not
    application declarations or top-level evaluations. Bootstrap with the
@@ -44,7 +46,8 @@ retains its existing inlining and recursion restrictions.
    definition shape or parameter list fails during bootstrap; never fall back
    to an older parser. Macro bodies are interpreted only when called, and
    evaluator errors are diagnosed at that invocation.
-3. The only prelude export is `defproperties`. Exported macros
+3. Core macros export `deffeature`; the convenience prelude exports
+   `defproperties`. Exported macros
    close over private helpers and structure operations; application definitions
    cannot call or replace those bindings. Private names do not occupy the
    application namespace. Public macros and primitive operators cannot be
@@ -75,9 +78,9 @@ It must match a property in the parent chain, never a constant, private
 variable or new property. Both spellings use the same member index,
 inheritance checks and body ordering. The explicit refinement marker and
 written spans are retained in the parsed property declaration; resolution
-retains links to the previous refinement and original property. Neither
-schema form accepts grouped includes. Both schema forms are available
-with `--no-prelude`.
+retains links to the previous refinement and original property. The public
+macro accepts grouped includes and lowers each row to `$refineprop` before
+validation. Both schema forms are available with `--no-prelude`.
 
 Record the effective tier, prelude mode and prelude revision for replay.
 Include ordered file contents in invalidation along with source and snapshot
@@ -85,8 +88,8 @@ changes. A record cannot select arbitrary prelude paths. A revision mismatch
 requires regeneration, not silent analysis with different definitions.
 CLI, editor and build must agree; checking does not write generated files.
 See the [command record format](lizp-commands-v1.md#build-side-static-compositions).
-The source distribution must ship `frontends/lizp/stdlib/prelude.lizp` next
-to the frontend code. The revision hashes length-framed raw bytes under the
+The source distribution must ship both static macro files next to the
+frontend code. The revision hashes length-framed raw bytes under the
 `lizp-static-prelude-v1` manifest identifier. Prelude text is not part of
 the staged application.
 
@@ -254,15 +257,18 @@ renders only the first 4,096 expansion trace frames across all warnings in
 one invocation and reports omitted frame counts. Errors retain full traces.
 
 Bootstrap remains separate: at most 8,192 bytes, 512 nodes and depth 32,
-one literal `defproperties` and optional private `defun` and `defstruct`
-definitions. The recursive shipped `defproperties` accepts 19 simple rows
+one literal `deffeature` definition and, with the convenience prelude,
+one literal `defproperties` definition. Private `defun` and `defstruct`
+definitions are allowed. The shipped `defproperties` accepts 19 simple rows
 per group under the default recursion limit. Use multiple groups or
 primitive `defprop` forms for wider bodies.
 
-Before any future parser switch, measure the actual parser on wide schemas
-and many independent declarations, not just representative assembly macros.
-Verify header parity, malformed-header completion, and diagnostic locations
-for individual refinement rows.
+`mapcar` applies a quoted, lexically visible unary `defun` to each element
+of a syntax list in order. It charges work and output slots and does not
+stack evaluator frames across elements. The ordinary local and aggregate
+budgets apply to the core schema macro; there is no schema exception.
+Regression tests exercise 12,000 independent schemas and 2,000 properties
+and refinements against equivalent primitive forms.
 
 Required paired CLI/editor cases: all tiers with prelude on/off; a template
 attempting computed unquote; generated forbidden definitions; private-helper

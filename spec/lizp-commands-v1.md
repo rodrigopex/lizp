@@ -89,8 +89,8 @@ A composition records its effective `tier`: `builtins`, `templates` or
 `prelude` is a Boolean. When true, it requires `prelude_revision`, a
 lowercase 64-digit SHA-256 digest of the ordered compiler-owned input.
 When false (`bvm_lizp_static(NO_PRELUDE ...)`), the revision must be absent.
-Legacy compositions without either field are analyzed without prelude
-exports, matching builds from before the static prelude was introduced.
+Legacy compositions without either field are analyzed without convenience
+prelude exports. Core syntax, including `deffeature`, remains available.
 Neither field accepts a path. To replay with
 `lizpc`, pass `--tier` and either `--prelude-revision` with the recorded
 digest (true), or `--no-prelude` (false/legacy), along with the same snapshot.

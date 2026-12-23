@@ -1,4 +1,4 @@
-; Compiler-owned macros for static configuration.
+; Compiler-owned convenience macros for static configuration.
 (defmacro defproperties (&rest properties)
   (labels ((expand (slots)
              (if (null slots)

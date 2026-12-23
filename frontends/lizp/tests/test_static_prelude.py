@@ -110,7 +110,7 @@ class StaticPreludeTests(unittest.TestCase):
                 for _ in range(5):
                     with self.assertRaisesRegex(Diagnostic, "static prelude must be a regular file"):
                         self.prepare("(assert t)")
-                self.assertEqual(close.call_count, 5)
+                self.assertEqual(close.call_count, 10)  # core file and rejected directory
         self.prepare("(assert t)")
 
         with patch.object(static_prelude, "PRELUDE_FILES", (file,)):
@@ -170,7 +170,7 @@ class StaticPreludeTests(unittest.TestCase):
                 self.prepare(bad_call)
             self.assertEqual(problem.exception.span.start, bad_call.index("bad"))
             self.assertEqual([span.source for span in problem.exception.trace],
-                             ["app.lizp", str(file)])
+                             ["app.lizp", str(static_prelude.CORE_MACRO_FILE), "app.lizp", str(file)])
 
     def test_prelude_errors_on_synthetic_and_derived_lists_point_at_invocation(self):
         file = self.root / "prelude.lizp"
@@ -188,7 +188,8 @@ class StaticPreludeTests(unittest.TestCase):
                     self.assertEqual(error.code, "macro-error")
                     self.assertEqual((error.span.source, error.span.line, error.span.column),
                                      ("app.lizp", 2, 3))
-                    self.assertEqual([span.source for span in error.trace], ["app.lizp", str(file)])
+                    self.assertEqual([span.source for span in error.trace],
+                                     ["app.lizp", str(static_prelude.CORE_MACRO_FILE), "app.lizp", str(file)])
                     related, = error.related
                     self.assertEqual(related[0].source, str(file))
                     self.assertEqual(related[1], "Prelude expansion failed here")
@@ -251,7 +252,9 @@ bvm_lizpc(OUTPUT direct/lizp_generated.h INPUTS app.lizp
           ARGS --emit static --out-dir direct -- "{source.as_posix()}")
 add_custom_target(direct ALL DEPENDS direct/lizp_generated.h)
 """)
-        (app / "primitive.lizp").write_text("(defmacro value () `4)\n(defconst x (value))")
+        (app / "primitive.lizp").write_text(
+            "(deffeature schema (defprop n i32 :default 4))\n"
+            "(feature instance :compatible schema :enabled t)\n")
         build = self.root / "build"
         database = build / "lizp_commands.json"
         prelude = dist / "frontends/lizp/stdlib/prelude.lizp"
@@ -317,3 +320,14 @@ add_custom_target(direct ALL DEPENDS direct/lizp_generated.h)
         times = tuple(path.stat().st_mtime_ns for path in artifacts)
         command("cmake", "--build", str(build))
         self.assertEqual(tuple(path.stat().st_mtime_ns for path in artifacts), times)
+
+        core = prelude.with_name("schema.lizp")
+        core_only_header = build / "primitive-generated/lizp_generated.h"
+        previous_header = core_only_header.read_bytes()
+        core.write_text(core.read_text().replace(
+            "`($deffeature ,name ,@body)",
+            "`($deffeature ,name (defprop from-core bool :default t) ,@body)"))
+        self.assertIn("revision mismatch", command(*replay, refreshed["prelude_revision"], status=1))
+        command("cmake", "--build", str(build))
+        self.assertNotEqual(core_only_header.read_bytes(), previous_header)
+        self.assertIn(b"_from_core 1\n", core_only_header.read_bytes())

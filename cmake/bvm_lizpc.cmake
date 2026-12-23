@@ -122,7 +122,7 @@ endfunction()
 function(_bvm_lizpc_prelude revision_out paths_out)
     set(manifest "${BVM_ROOT}/frontends/lizp/static_prelude.py")
     execute_process(
-        COMMAND "${Python3_EXECUTABLE}" -B -m frontends.lizp.static_prelude
+        COMMAND "${Python3_EXECUTABLE}" -B -m frontends.lizp.static_prelude ${ARGN}
         WORKING_DIRECTORY "${BVM_ROOT}"
         RESULT_VARIABLE status OUTPUT_VARIABLE metadata ERROR_VARIABLE error)
     if(NOT status STREQUAL "0")
@@ -197,7 +197,9 @@ function(bvm_lizpc)
     endforeach()
     if(emit STREQUAL "static")
         set(static_args "")
-        if(NOT "--no-prelude" IN_LIST options)
+        if("--no-prelude" IN_LIST options)
+            _bvm_lizpc_prelude(prelude_revision prelude_paths --no-prelude)
+        else()
             _bvm_lizpc_prelude(prelude_revision prelude_paths)
             if(NOT "${options}" MATCHES "(^|;)--prelude-revision(;|=)")
                 list(APPEND static_args --prelude-revision "${prelude_revision}")

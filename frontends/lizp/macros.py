@@ -27,7 +27,7 @@ _EVALUATOR_OPERATORS = frozenset({
     "if", "quote", "quasiquote", "let", "labels", "list", "cons", "car", "cdr",
     "null", "gensym", "+", "-", "=", "<", ">",
 })
-STATIC_SYNTAX_OPERATORS = frozenset({"symbolp", "keywordp", "consp", "eq", "error"})
+STATIC_SYNTAX_OPERATORS = frozenset({"symbolp", "keywordp", "consp", "eq", "error", "mapcar"})
 _DEFINITION_RESERVED = frozenset({
     "quote", "quasiquote", "let", "behavior", "defvar", "defentry", "defentry-default",
     "defun", "on", "setf", "if", "progn", "defmacro", "when", "dotimes",
@@ -187,7 +187,7 @@ class Expander:
         self.macros[name] = _Definition(tuple(required), rest, body, form.span,
                                         self.tier == "templates", scope)
 
-    def _define_helper(self, form, *, prelude_export=None):
+    def _define_helper(self, form, *, prelude_exports=()):
         x = form.items
         if len(x) != 4 or not sym(x[1]) or x[1].name.startswith(("&", ":")) or not isinstance(x[2], ListNode):
             raise Diagnostic("helper-definition: expected (defun name (params...) body)", form.span)
@@ -202,7 +202,7 @@ class Expander:
                 raise Diagnostic("helper-definition: duplicate parameter", param.span)
             required.add(param.name)
         self._check_definition_name(x[1], "helper", related_duplicate=True)
-        if name == prelude_export:
+        if name in prelude_exports:
             raise Diagnostic("helper-definition: reserved name", x[1].span)
         self._bindings[name] = _Helper(tuple(p.name for p in x[2].items), x[3],
                                        form.span, len(self._bindings) + 1)
@@ -654,11 +654,14 @@ class Expander:
             if len(args)!=len(binding.params):
                 raise Diagnostic(f"macro-eval: helper call arity: {op}",n.span)
             additions={p:self._eval(v,env,depth+1,functions) for p,v in zip(binding.params,args)}
-            # The caller's `let` bindings and `labels` functions do not escape
-            # into a top-level helper. That helper sees its own table prefix.
-            scope=_Functions({},functions.bindings,binding.order)
-            return self._eval(binding.body,additions,depth+1,scope)
+            return self._run_helper(binding,additions,depth,functions)
         raise Diagnostic("macro-eval: unsupported form",n.span)
+
+    def _run_helper(self, binding, arguments, depth, functions):
+        # A top-level helper sees its own table prefix, not the caller's
+        # lexical variables or local functions.
+        scope=_Functions({},functions.bindings,binding.order)
+        return self._eval(binding.body,arguments,depth+1,scope)
 
     def _eval_structure(self, operation, span, args, env, depth, functions):
         owner = operation.owner
@@ -718,7 +721,7 @@ class Expander:
             raise Diagnostic(f"macro-eval: slot {slot.name} expects {slot.type}", span)
 
     def _eval_static_syntax(self,n,op,args,env,depth,functions):
-        arity=2 if op in ("eq","error") else 1
+        arity=2 if op in ("eq","error","mapcar") else 1
         if len(args)!=arity:
             raise Diagnostic(f"macro-eval: {op} expects {arity} operand(s)",n.span)
         if op=="error":
@@ -729,6 +732,23 @@ class Expander:
             self._reject_record_syntax(offending,args[0].span)
             raise Diagnostic(bounded_text(message.value,1024),offending.span,self.trace,code="macro-error")
         value=self._eval(args[0],env,depth+1,functions)
+        if op=="mapcar":
+            helper=functions.bindings.get(value.name) if sym(value) else None
+            if (not isinstance(helper,_Helper) or len(helper.params)!=1
+                    or helper.order>functions.visible_through):
+                raise Diagnostic("macro-eval: mapcar expects a visible unary defun",args[0].span)
+            source=self._eval(args[1],env,depth+1,functions)
+            if not (isinstance(source,ListNode) or self._nil(source)):
+                raise Diagnostic("macro-eval: mapcar expects a syntax list",source.span)
+            items=source.items if isinstance(source,ListNode) else ()
+            self._reserve_work(len(items),n.span)
+            self._reserve_values(1+len(items),n.span)
+            def mapped():
+                for item in items:
+                    result=self._run_helper(helper,{helper.params[0]:item},depth,functions)
+                    self._reject_record_syntax(result,item.span)
+                    yield result
+            return self._seq(mapped(),n.span,node_limit=self._value_tree_limit())
         if op=="eq":
             other=self._eval(args[1],env,depth+1,functions)
             left,right=self._symbol_key(value),self._symbol_key(other)

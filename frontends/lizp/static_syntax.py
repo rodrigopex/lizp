@@ -13,9 +13,11 @@ if TYPE_CHECKING:
 
 
 SCHEMA_INCLUDE = ":include"
+PUBLIC_SCHEMA = "deffeature"
 SCHEMA_PRIMITIVE = "$deffeature"
 REFINE_PROPERTY = "$refineprop"
-SCHEMA_FORMS = frozenset(("deffeature", SCHEMA_PRIMITIVE))
+SCHEMA_FORMS = frozenset((SCHEMA_PRIMITIVE,))
+SCHEMA_SYNTAX = SCHEMA_FORMS | {PUBLIC_SCHEMA}
 PROPERTY_FORMS = frozenset(("defprop", REFINE_PROPERTY))
 _Syntax = ListNode | Literal | Symbol | Fresh
 DeclarationSite = tuple[_Syntax, int]  # syntax and its written depth
@@ -93,7 +95,7 @@ def map_operands(node: ListNode, site: Site,
             operand(3)
     elif op == "format":
         body = 2
-    elif op in SCHEMA_FORMS:
+    elif op in SCHEMA_SYNTAX:
         body, body_site = 2, Site.SCHEMA
         if count > 1 and keyword(items[1]):
             # An option in the missing name slot does not start a body.

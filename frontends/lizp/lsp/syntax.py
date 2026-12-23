@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 from ..reader import FLOAT, INTEGER, RADIX, SYMBOL, Limits, Token, scan
 from ..resolve import ARITHMETIC, COMPARISONS, CORE, DEFERRED_TYPES, TYPE_NAMES
-from ..static_syntax import SCHEMA_FORMS, SCHEMA_INCLUDE
+from ..static_syntax import SCHEMA_SYNTAX, SCHEMA_INCLUDE
 
 TOKEN_TYPES = ("comment", "keyword", "type", "number", "operator", "function",
                "variable", "property", "namespace", "macro")
@@ -108,7 +108,7 @@ def schema_include_completion(text: str, offset: int) -> tuple[int, int] | None:
     else:
         return None
 
-    if node.head() not in SCHEMA_FORMS or len(node.children) not in (2, 3):
+    if node.head() not in SCHEMA_SYNTAX or len(node.children) not in (2, 3):
         return None
     name = node.children[1].token
     if name is None or name.kind != "atom" or name.text.startswith(":") or name.span.end == offset:

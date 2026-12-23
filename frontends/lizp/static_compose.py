@@ -12,7 +12,7 @@ from .reader import Diagnostic, Limits, ListNode, Literal, Span, Symbol, node_si
 from .static_build import _planned_alias, check_static_paths, read_static_source, render_prepared, write_static_output
 from .static_expand import STATIC_LIMITS
 from .static_kconfig import Substitution, prepare_static_forms
-from .static_prelude import PRELUDE_FILES, PreludeOptions
+from .static_prelude import PreludeOptions, static_macro_files
 
 
 COMBINED = "lizp_combined.lizp"
@@ -141,7 +141,7 @@ def configure_output_dir(sources: Sequence[str | Path], output_dir: Path,
             if kconfig is None:
                 raise Diagnostic("Zephyr static composition requires a Kconfig snapshot path")
             snapshot = Path(kconfig).resolve()
-            for protected in (*sources, *used_sources, *previous_paths, *used_kconfigs, *PRELUDE_FILES):
+            for protected in (*sources, *used_sources, *previous_paths, *used_kconfigs, *static_macro_files()):
                 if _planned_alias(Path(protected).resolve(), snapshot):
                     raise Diagnostic(f"Zephyr Kconfig snapshot would replace a composition input or output: {protected}")
             for used in used_dirs:

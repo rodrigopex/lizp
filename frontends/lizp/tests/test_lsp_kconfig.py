@@ -378,6 +378,13 @@ class LspKconfigTests(unittest.TestCase):
         error, = self.client.wait_diagnostics(
             uri(self.app), lambda ds: any("duplicate schema inclusion option" in d["message"] for d in ds))
         self.assertEqual(error["range"]["start"], {"line": 1, "character": 34})
+        grouped = app.replace(":include base", ":include (base (include bool :default kconfig.OFF))")
+        grouped = grouped.replace(":include kconfig.OFF", ":include nil")
+        self.client.change(self.app, grouped)
+        self.client.wait_diagnostics(uri(self.app), lambda ds: not ds)
+        self.assertIn("resolved: nil", self.hover(self.app, grouped, "kconfig.OFF"))
+        self.assertIn("OFF", [item["label"] for item in self.request_at(
+            "completion", self.app, grouped, "kconfig.O", after=True)])
 
     def test_primitive_refinement_completion_and_cross_file_diagnostics(self):
         base = self.root / "schema.lizp"
@@ -795,8 +802,8 @@ class LspKconfigTests(unittest.TestCase):
         member = self.hover(self.app, app, "feat.one.answer")
         self.assertIn("feat.one.answer: type.i32 = 6", member)
         prop = self.hover(self.app, app, "base 1")
-        self.assertIn("base: type.i32 = 5 (instance at", prop)
-        self.assertIn("base: type.i32 = 9 (instance at", prop)
+        for value in (5, 9):
+            self.assertRegex(prop, rf"base: type.i32 = {value} \(expansion at [^\n]+ \(instance at")
         lazy = self.hover(self.app, app, "level 0")
         self.assertIn("level: type.i32 = not evaluated", lazy)
         self.assertNotIn("division by zero", str(self.client.diagnostics.get(uri(self.app))))
