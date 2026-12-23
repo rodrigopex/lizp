@@ -6,6 +6,7 @@ import unittest
 from frontends.lizp.reader import Diagnostic, Limits, read
 from frontends.lizp.static_build import render_prepared
 from frontends.lizp.static_eval import EvalLimits, _Budget, evaluate_file
+from frontends.lizp.static_expand import STATIC_LIMITS
 from frontends.lizp.static_kconfig import completion_prefix, prepare_static_forms
 from frontends.lizp.static_prelude import PreludeOptions
 from frontends.lizp.static_schema import (
@@ -66,7 +67,7 @@ class StaticPrimitiveTests(unittest.TestCase):
         cases = [
             "".join(f"(deffeature s{i})\n" for i in range(12_000)),
             "(deffeature wide " + " ".join(
-                f"(defprop p{i} u32 :default {i})" for i in range(2_000)) + ")\n"
+                f"(defprop p{i} u32 :default {i})" for i in range(8_000)) + ")\n"
             "(feature item :compatible wide :enabled t)",
         ]
         for source in cases:
@@ -79,6 +80,34 @@ class StaticPrimitiveTests(unittest.TestCase):
         direct = "\n($deffeature child :include base " + " ".join(f"($refineprop {row})" for row in rows) + ")"
         feature = "\n(feature item :compatible child :enabled t)"
         self.assertEqual(outputs(base + grouped + feature), outputs(base + direct + feature))
+
+    def test_nested_macro_calls_in_a_wide_written_schema(self):
+        props = " ".join(f"(defprop p{i} u32 :default {i})" for i in range(200))
+        calls = " ".join(f"(property p{i} {i})" for i in range(200))
+        source = "(defmacro property (name value) `(defprop ,name u32 :default ,value))\n"
+        feature = "\n(feature item :compatible child :enabled t)"
+        self.assertEqual(
+            render_prepared(self.prepare(source + f"(deffeature child {calls})" + feature,
+                                         tier="templates", limits=STATIC_LIMITS)),
+            render_prepared(self.prepare(f"($deffeature child {props})" + feature, limits=STATIC_LIMITS)))
+        rows = [[f"(g{i}-p{j} u32 :default {j})" for j in range(19)] for i in range(120)]
+        groups = " ".join("(defproperties " + " ".join(group) + ")" for group in rows)
+        direct = " ".join("(defprop " + row[1:] for group in rows for row in group)
+        self.assertEqual(
+            render_prepared(prepare_static_forms(read(f"(deffeature child {groups})" + feature), None)),
+            render_prepared(self.prepare(f"($deffeature child {direct})" + feature, limits=STATIC_LIMITS)))
+
+    def test_public_schema_diagnostics_hide_internal_lowering(self):
+        for text, message, highlight in (
+            ("(deffeature)", r"expected \(deffeature name", "(deffeature)"),
+            ("(when t (deffeature s))", "unsupported static form: deffeature", "deffeature"),
+            ("(deffeature a (deffeature b))", "deffeature must be a direct top-level", "deffeature"),
+            ("(deffeature s (defprop r u8))", "type", "u8"),
+        ):
+            with self.subTest(text=text):
+                error = self.check_error(text, message, highlight)
+                self.assertFalse(error.trace)
+                self.assertFalse(error.related)
 
     def test_grouped_refinements_preserve_literal_and_expression_sites(self):
         for prefix, expected in (
@@ -98,7 +127,7 @@ class StaticPrimitiveTests(unittest.TestCase):
         self.check_error(source + "(deffeature child :include (base (x u32) bad))",
                          "expected \\(property-name type", "bad")
         self.check_error(source + "(deffeature child :include (base (x u32) (missing-type)))",
-                         r"expected \(\$refineprop name type", "missing-type")
+                         r"expected \(property-name type", "missing-type")
 
     def test_explicit_refinement_cannot_introduce_a_property(self):
         for source in (

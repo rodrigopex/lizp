@@ -22,7 +22,7 @@ from .static_diagnostics import (
 from .static_format import MAX_ARGUMENTS, parse as parse_format
 from .static_kconfig import KconfigLiteral
 from .static_facts import StaticFacts
-from .static_syntax import DeclarationSite, SCHEMA_FORMS, declaration_sequence
+from .static_syntax import DeclarationSite, SCHEMA_FORMS, declaration_sequence, operator_display
 from .static_values import STRING, STATIC_TYPE_NAMES, StaticType, StaticValue, StringValue
 
 
@@ -578,7 +578,7 @@ class _Checker:
             value = child(1)
             _expect(value, _INT)
             return _Expr("cast", span, typ, (value,))
-        raise Diagnostic(f"unsupported static form: {op}", head.span)
+        raise Diagnostic(f"unsupported static form: {operator_display(head)}", head.span)
 
 
 def _complete(expr: _Expr, budget: _Budget, expected: _ResultType = None, origin: Span | None = None):

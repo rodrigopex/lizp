@@ -501,9 +501,8 @@ class LspKconfigTests(unittest.TestCase):
         definition = """\
 (defun churn (xs n)
   (if (= n 0) t (let ((y (cons 't xs))) (churn (cdr y) (- n 1)))))
-(defmacro group (&rest xs) (churn xs 20))
-"""
-        app = "(assert (group " + "t " * 2200 + "))\n"
+""" + "(defmacro group () (churn '(" + "t " * 2200 + ") 20))\n"
+        app = "(assert (group))\n"
         self.database(database, dict(row, tier="programmable", prelude=False))
         defs.write_text(definition)
         self.app.write_text(app)
@@ -512,7 +511,7 @@ class LspKconfigTests(unittest.TestCase):
         error, = self.client.wait_diagnostics(uri(self.app), lambda ds: any(
             message in d["message"] for d in ds))
         related, = (item for item in error["relatedInformation"] if item["message"] == "Limit reached here")
-        start = {"line": 1, "character": 25}
+        start = {"line": 1, "character": 47}
         self.assertEqual(related["location"]["range"]["start"], start)
         self.assertEqual(related["location"]["uri"], uri(defs))
         single.write_text(definition + app)
@@ -523,7 +522,7 @@ class LspKconfigTests(unittest.TestCase):
             with self.subTest(command=command[0]):
                 cli = subprocess.run([sys.executable, "-B", *command, *options], capture_output=True, text=True)
                 self.assertEqual(cli.returncode, 1, cli.stderr)
-                self.assertIn(f"{source}:{call_line}:9: expansion-budget: {message} (at {failing_source}:2:26)",
+                self.assertIn(f"{source}:{call_line}:9: expansion-budget: {message} (at {failing_source}:2:48)",
                               cli.stderr)
                 self.assertFalse((Path(row["out_dir"]) / "lizp_generated.h").exists())
 
@@ -803,7 +802,8 @@ class LspKconfigTests(unittest.TestCase):
         self.assertIn("feat.one.answer: type.i32 = 6", member)
         prop = self.hover(self.app, app, "base 1")
         for value in (5, 9):
-            self.assertRegex(prop, rf"base: type.i32 = {value} \(expansion at [^\n]+ \(instance at")
+            self.assertIn(f"base: type.i32 = {value} (instance at", prop)
+        self.assertNotIn("expansion at", prop)
         lazy = self.hover(self.app, app, "level 0")
         self.assertIn("level: type.i32 = not evaluated", lazy)
         self.assertNotIn("division by zero", str(self.client.diagnostics.get(uri(self.app))))

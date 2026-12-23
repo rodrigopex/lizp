@@ -170,7 +170,7 @@ class StaticPreludeTests(unittest.TestCase):
                 self.prepare(bad_call)
             self.assertEqual(problem.exception.span.start, bad_call.index("bad"))
             self.assertEqual([span.source for span in problem.exception.trace],
-                             ["app.lizp", str(static_prelude.CORE_MACRO_FILE), "app.lizp", str(file)])
+                             ["app.lizp", str(file)])
 
     def test_prelude_errors_on_synthetic_and_derived_lists_point_at_invocation(self):
         file = self.root / "prelude.lizp"
@@ -189,7 +189,7 @@ class StaticPreludeTests(unittest.TestCase):
                     self.assertEqual((error.span.source, error.span.line, error.span.column),
                                      ("app.lizp", 2, 3))
                     self.assertEqual([span.source for span in error.trace],
-                                     ["app.lizp", str(static_prelude.CORE_MACRO_FILE), "app.lizp", str(file)])
+                                     ["app.lizp", str(file)])
                     related, = error.related
                     self.assertEqual(related[0].source, str(file))
                     self.assertEqual(related[1], "Prelude expansion failed here")
@@ -325,7 +325,7 @@ add_custom_target(direct ALL DEPENDS direct/lizp_generated.h)
         core_only_header = build / "primitive-generated/lizp_generated.h"
         previous_header = core_only_header.read_bytes()
         core.write_text(core.read_text().replace(
-            "`($deffeature ,name ,@body)",
+            "`($deffeature ,@parts)",
             "`($deffeature ,name (defprop from-core bool :default t) ,@body)"))
         self.assertIn("revision mismatch", command(*replay, refreshed["prelude_revision"], status=1))
         command("cmake", "--build", str(build))

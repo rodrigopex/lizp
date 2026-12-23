@@ -17,7 +17,7 @@ from .static_schema import (
     _BINDINGS, _NODES, _OTHER_DECLARATIONS, _Position, _children, _head, _keyword,
     _schema_name,
 )
-from .static_syntax import DeclarationSite, PROPERTY_FORMS, SCHEMA_FORMS, declaration_sequence
+from .static_syntax import DeclarationSite, PROPERTY_FORMS, SCHEMA_FORMS, declaration_sequence, operator_display
 
 
 _MAX_NODES = 4096
@@ -168,7 +168,7 @@ def index_node_syntax(sites: Iterable[DeclarationSite], schemas: Mapping[str, Re
             return True
         if op in SCHEMA_FORMS:
             if site is not _Site.TOP:
-                raise Diagnostic(f"{op} must be a direct top-level declaration", head.span)
+                raise Diagnostic(f"{operator_display(head)} must be a direct top-level declaration", head.span)
             # Skip only a known, already checked schema site, not just any
             # declaration that happens to have a matching name.
             name = form.items[1] if len(form.items) > 1 else None

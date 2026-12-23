@@ -23,6 +23,13 @@ _Syntax = ListNode | Literal | Symbol | Fresh
 DeclarationSite = tuple[_Syntax, int]  # syntax and its written depth
 
 
+def operator_display(head: Symbol) -> str:
+    """Use the public spelling retained by transparent schema lowering."""
+    if head.name == SCHEMA_PRIMITIVE and head.spelling == PUBLIC_SCHEMA:
+        return PUBLIC_SCHEMA
+    return head.name
+
+
 class Site(Enum):
     TOP = auto()
     SCHEMA = auto()

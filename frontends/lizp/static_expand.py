@@ -28,8 +28,10 @@ class _MacroBudget:
     values: int
 
     @classmethod
-    def local(cls, limits: Limits):
-        return cls(limits.rewrites, limits.evaluator_work, limits.value_nodes)
+    def local(cls, limits: Limits, written_nodes: int):
+        # Keep the base guardrail for small calls. Grant the same per-node
+        # headroom as the aggregate budget to larger original calls.
+        return cls.aggregate(limits, max(0, written_nodes - _LOCAL_BASE_NODES))
 
     @classmethod
     def aggregate(cls, limits: Limits, written_nodes: int):
@@ -41,6 +43,7 @@ class _MacroBudget:
 
 
 _AGGREGATE_CAPS = _MacroBudget(32_000, 2_000_000, 2_000_000)
+_LOCAL_BASE_NODES = 256
 _RESOURCE_NAMES = {"rewrites": "rewrite", "work": "work", "values": "value size"}
 _DISTRIBUTED_MACROS = CORE_EXPORTS | PRELUDE_EXPORTS
 
@@ -74,7 +77,8 @@ def _load_prelude(options: PreludeOptions):
     return bootstrap.macros, frozenset(str(path) for path, _ in source.contents)
 
 
-def _mark_output(result: _Syntax, call: ListNode, trace: tuple[Span, ...], merge_trace) -> _Syntax:
+def _mark_output(result: _Syntax, call: ListNode, trace: tuple[Span, ...], merge_trace, *,
+                 core_syntax: bool = False) -> _Syntax:
     """Retain argument locations; mark newly emitted nodes for use-site diagnostics."""
     arguments = set()
     pending = list(islice(call.items, 1, None))
@@ -115,7 +119,14 @@ def _mark_output(result: _Syntax, call: ListNode, trace: tuple[Span, ...], merge
             mapped.append(ListNode(children, span))
         else:
             mapped.append(replace(node, span=span))
-    return mapped[0]
+    output = mapped[0]
+    if core_syntax and isinstance(output, ListNode) and output.items and sym(output.items[0]):
+        # Transparent language syntax keeps the written declaration and
+        # keyword locations even though semantic validation sees a primitive.
+        written = call.items[0]
+        head = replace(output.items[0], span=replace(written.span, trace=trace), spelling=written.name)
+        return ListNode((head, *islice(output.items, 1, None)), replace(call.span, trace=trace))
+    return output
 
 
 def at_macro_use(error: Diagnostic, *, preserve_trace: bool = False) -> Diagnostic:
@@ -176,7 +187,7 @@ class _StaticExpansion(Expander):
         previous = self.trace
         outermost = self.local is None and head(node) in self.macros
         if outermost:
-            self.local = _MacroBudget.local(self.limits)
+            self.local = _MacroBudget.local(self.limits, node_size(node))
             self.root_span = node.span
         try:
             return self._static_walk(node, site, depth)
@@ -196,11 +207,12 @@ class _StaticExpansion(Expander):
         while op in self.macros:
             self._charge("rewrites", 1, node.span)
             prior_trace = self._merge_trace(self.trace, node.span.trace, node.span)
+            core_syntax = op in CORE_EXPORTS
             # The two new frames are fixed metadata per dispatch. Copying
             # an existing trace is additional work and storage.
             self._reserve_work(len(prior_trace), node.span)
             self._reserve_values(len(prior_trace), node.span)
-            self.trace = (*prior_trace, node.span, self.macros[op].span)
+            self.trace = prior_trace if core_syntax else (*prior_trace, node.span, self.macros[op].span)
             try:
                 # A rewrite can be discarded. Bound its individual tree
                 # independently of how much final output has been retained.
@@ -218,6 +230,9 @@ class _StaticExpansion(Expander):
                 # Evaluator errors in distributed code must be visible on the
                 # application invocation, with the actual failing syntax related.
                 origin = node.span.call_origin or node.span
+                if core_syntax:
+                    raise Diagnostic(error.message, origin, error.trace, code=error.code,
+                                     related=error.related) from error
                 related = ((error.span, "Prelude expansion failed here"),) if error.span else ()
                 raise Diagnostic(error.message, origin, error.trace, code=error.code,
                                  related=(*related, *error.related)) from error
@@ -230,7 +245,10 @@ class _StaticExpansion(Expander):
             # syntax/span placement per result node, even for shared payloads.
             self._reserve_work(node_size(node) - 2 + size, node.span)
             self._reserve_values(size, node.span)
-            node = _mark_output(result, node, self.trace, self._merge_trace)
+            if core_syntax and isinstance(result, ListNode):
+                self._reserve_work(len(result.items), node.span)
+                self._reserve_values(len(result.items) + 2, node.span)
+            node = _mark_output(result, node, self.trace, self._merge_trace, core_syntax=core_syntax)
             op = head(node)
             rewritten = True
 
