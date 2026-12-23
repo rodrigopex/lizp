@@ -13,8 +13,15 @@ from .reader import Diagnostic, Limits, Span, invalid_utf8
 
 
 # Ordered relative to this distribution, never to the application's directory.
-PRELUDE_FILES = (Path(__file__).resolve().parent / "stdlib" / "prelude.lizp",)
-PRELUDE_EXPORT = "defproperties"
+_STDLIB = Path(__file__).resolve().parent / "stdlib"
+CORE_MACRO_FILE = _STDLIB / "schema.lizp"
+PRELUDE_FILES = (_STDLIB / "prelude.lizp",)
+CORE_EXPORTS = frozenset(("deffeature",))
+PRELUDE_EXPORTS = frozenset(("defproperties",))
+
+
+def static_macro_files(prelude: bool = True) -> tuple[Path, ...]:
+    return (CORE_MACRO_FILE, *PRELUDE_FILES) if prelude else (CORE_MACRO_FILE,)
 BOOTSTRAP_LIMITS = Limits(source_bytes=8192, ast_nodes=512, depth=32)
 
 
@@ -51,12 +58,12 @@ class PreludeInput:
                 raise invalid_utf8(str(path), error, "static prelude is not valid UTF-8") from error
 
 
-def read_prelude() -> PreludeInput:
+def read_prelude(enabled: bool = True) -> PreludeInput:
     """Read bounded raw bytes; the same bytes identify replay and feed the reader."""
     remaining = BOOTSTRAP_LIMITS.source_bytes
     digest = hashlib.sha256(b"lizp-static-prelude-v1\0")
     contents = []
-    for path in PRELUDE_FILES:
+    for path in static_macro_files(enabled):
         span = Span(str(path), 0, 0, 1, 1)
         try:
             fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
@@ -82,7 +89,7 @@ if __name__ == "__main__":
     # In-tree CMake tooling uses this manifest rather than duplicating paths
     # or the revision algorithm. No application inputs are read at configure.
     try:
-        source = read_prelude()
+        source = read_prelude("--no-prelude" not in sys.argv[1:])
     except Diagnostic as exc:
         sys.exit(str(exc))
-    print(json.dumps({"revision": source.revision, "paths": list(map(str, PRELUDE_FILES))}))
+    print(json.dumps({"revision": source.revision, "paths": [str(path) for path, _ in source.contents]}))

@@ -1,9 +1,11 @@
 import unittest
 
-from frontends.lizp.reader import Diagnostic, ListNode, Symbol, read
+from frontends.lizp.reader import Diagnostic, ListNode, Symbol
+from frontends.lizp.tests.static_core import read_core as read
 from frontends.lizp.static_eval import EvalLimits, _Budget, evaluate_file
 from frontends.lizp.static_nodes import NodeTree, index_node_syntax
 from frontends.lizp.static_schema import DuplicateDeclaration, register_schemas, resolve_schemas
+from frontends.lizp.static_syntax import SCHEMA_PRIMITIVE
 
 
 SOURCE = "nodes.lizp"
@@ -15,7 +17,7 @@ def index(source, *, budget=None):
     forms = read(source, SOURCE)
     registry = register_schemas(
         (form for form in forms if isinstance(form, ListNode) and form.items
-         and isinstance(form.items[0], Symbol) and form.items[0].name == "deffeature"),
+         and isinstance(form.items[0], Symbol) and form.items[0].name == SCHEMA_PRIMITIVE),
         budget=budget,
     )
     schemas = resolve_schemas(registry, budget=budget)

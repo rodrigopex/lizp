@@ -19,10 +19,14 @@ class Command:
     origin: str
 
     @property
-    def uses_prelude(self) -> bool:
-        return "--no-prelude" not in self.arguments and (
+    def uses_static_macros(self) -> bool:
+        return (
             "--emit=static" in self.arguments
             or ("--emit", "static") in zip(self.arguments, self.arguments[1:]))
+
+    @property
+    def uses_prelude(self) -> bool:
+        return self.uses_static_macros and "--no-prelude" not in self.arguments
 
 
 @dataclass(frozen=True)
@@ -38,6 +42,10 @@ class StaticComposition:
     @property
     def uses_prelude(self) -> bool:
         return self.prelude.enabled
+
+    @property
+    def uses_static_macros(self) -> bool:
+        return True
 
     @property
     def identity(self) -> tuple[str, str]:

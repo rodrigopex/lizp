@@ -1,7 +1,8 @@
 import unittest
 from unittest.mock import patch
 
-from frontends.lizp.reader import Diagnostic, read
+from frontends.lizp.reader import Diagnostic
+from frontends.lizp.tests.static_core import read_core as read
 from frontends.lizp.scalar import Cell, Scalar
 from frontends.lizp.static_eval import EvalLimits, evaluate_constants, evaluate_file
 

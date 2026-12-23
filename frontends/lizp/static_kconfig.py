@@ -15,8 +15,8 @@ from .reader import (
 from .macros import MACRO_TIERS
 from .scalar import Cell, Scalar
 from .static_expand import STATIC_LIMITS, at_macro_use, expand_static
-from .static_prelude import PRELUDE_EXPORT, PreludeOptions
-from .static_syntax import Site, _Syntax, map_operands, property_value_positions
+from .static_prelude import PreludeOptions
+from .static_syntax import PUBLIC_SCHEMA, SCHEMA_INCLUDE, Site, _Syntax, keyword, map_operands, property_value_positions
 from .static_values import STRING, StaticType, StaticValue, StringValue
 
 
@@ -388,7 +388,7 @@ def substitute_kconfig(forms: Iterable[_Syntax], snapshot: Snapshot | None = Non
             reject("cannot assign to an immutable Kconfig input", items[1].span)
         if op == "format" and count > 1 and _is_reference(items[1]):
             reject("format requires a written string literal template", items[1].span)
-        if complete_prelude and site is Site.SCHEMA and op == PRELUDE_EXPORT:
+        if complete_prelude and site is Site.SCHEMA and op == "defproperties":
             # Only classify the known public surface for completion. Do not
             # execute an incomplete macro or substitute in any literal slot.
             for row in items[1:]:
@@ -396,6 +396,16 @@ def substitute_kconfig(forms: Iterable[_Syntax], snapshot: Snapshot | None = Non
                     for index in property_value_positions(row.items, 2, strict=True):
                         visit(row.items[index], Site.EXPRESSION)
             return node
+
+        if (site is Site.TOP and op == PUBLIC_SCHEMA
+                and count > 3 and isinstance(items[1], Symbol) and not keyword(items[1])
+                and isinstance(items[2], Symbol) and items[2].name == SCHEMA_INCLUDE
+                and isinstance(parent := items[3], ListNode) and parent.items
+                and isinstance(parent.items[0], Symbol) and not keyword(parent.items[0])):
+            for row in parent.items[1:]:
+                if isinstance(row, ListNode):
+                    for index in property_value_positions(row.items, 2, strict=True):
+                        visit(row.items[index], Site.EXPRESSION)
 
         return map_operands(node, site, visit, check_bound=check_bound,
                             stop_at_bad_options=stop_at_bad_options)

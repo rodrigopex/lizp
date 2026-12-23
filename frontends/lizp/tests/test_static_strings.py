@@ -10,6 +10,7 @@ from frontends.lizp.resolve import EntryBinding, FixtureExports, FixtureInterfac
 from frontends.lizp.static_build import render_static
 from frontends.lizp.static_compose import compose
 from frontends.lizp.static_eval import evaluate_constants, evaluate_file
+from frontends.lizp.tests.static_core import read_core
 from frontends.lizp.static_values import STRING
 
 
@@ -70,7 +71,7 @@ class StringReaderTests(unittest.TestCase):
 
 class StaticStringTests(unittest.TestCase):
     def compile(self, source):
-        return evaluate_file(read(source, "strings"))
+        return evaluate_file(read_core(source, "strings"))
 
     def error(self, source, message, use, origin=None):
         with self.assertRaisesRegex(Diagnostic, message) as caught:

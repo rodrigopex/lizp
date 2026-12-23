@@ -14,6 +14,7 @@ from frontends.lizp.scalar import Cell, Scalar
 from frontends.lizp.static_build import analyze_static, write_static_header
 from frontends.lizp.static_compose import COMBINED, HEADER, build, compose, configure_output_dir
 from frontends.lizp.static_eval import evaluate_file
+from frontends.lizp.tests.static_core import read_core
 from frontends.lizp.static_kconfig import (
     MAX_BYTES, MAX_SYMBOLS, KconfigLiteral, load_snapshot, substitute_kconfig,
 )
@@ -205,7 +206,7 @@ class SnapshotTests(_Fixture):
 class SubstitutionTests(_Fixture):
     def prepare(self, text, *, with_snapshot=True):
         snapshot = load_snapshot(self.snapshot) if with_snapshot else None
-        return substitute_kconfig(read(text, "fixture.lizp"), snapshot)
+        return substitute_kconfig(read_core(text, "fixture.lizp"), snapshot)
 
     def test_names_properties_bindings_and_structural_selection(self):
         source = """\

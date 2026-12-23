@@ -23,7 +23,7 @@ from ..static_compose import COMBINED, HEADER
 from ..static_diagnostics import bounded_text
 from ..static_facts import placement
 from ..static_kconfig import SnapshotInput, completion_prefix, read_snapshot_input, substitute_kconfig
-from ..static_prelude import PRELUDE_FILES, read_prelude
+from ..static_prelude import read_prelude, static_macro_files
 from ..static_syntax import SCHEMA_INCLUDE
 from .context import BuildContext, Contexts, StaticComposition, stamp
 from .syntax import TOKEN_TYPES, Lines, folding_ranges, outline, schema_include_completion, semantic_tokens
@@ -61,7 +61,7 @@ def _plan(overrides, roots, configured):
     databases = Contexts()
     contexts, revisions, inputs, snapshots = {}, {}, {}, {}
     problems = set()
-    prelude_revision = None
+    macro_revisions = {}
     for file in overrides:
         contexts[file], rejected = databases.commands_for(file, roots, configured)
         problems.update(rejected)
@@ -74,14 +74,15 @@ def _plan(overrides, roots, configured):
             for source in sources:
                 real = os.path.realpath(source)
                 revision.append((real, overrides[real]) if real in overrides else stamp(source))
-            if command.uses_prelude:
-                if prelude_revision is None:
+            if command.uses_static_macros:
+                enabled = command.uses_prelude
+                if enabled not in macro_revisions:
                     try:
-                        content = read_prelude().revision
+                        content = read_prelude(enabled).revision
                     except ReaderDiagnostic as error:
                         content = str(error)
-                    prelude_revision = (content, *(stamp(path) for path in PRELUDE_FILES))
-                revision.append(prelude_revision)
+                    macro_revisions[enabled] = (content, *(stamp(path) for path in static_macro_files(enabled)))
+                revision.append(macro_revisions[enabled])
             if isinstance(command, StaticComposition):
                 paths = (command.out_dir, *(os.path.join(command.out_dir, name)
                                              for name in (COMBINED, HEADER)))
@@ -286,8 +287,9 @@ class LizpServer(LanguageServer):
                 continue
             static = isinstance(result, StaticAnalysis)
             for issue in result.issues if static else result:
-                if issue.location is not None and command.uses_prelude and any(
-                        os.path.realpath(issue.location.file) == os.path.realpath(path) for path in PRELUDE_FILES):
+                if issue.location is not None and command.uses_static_macros and any(
+                        os.path.realpath(issue.location.file) == os.path.realpath(path)
+                        for path in static_macro_files(command.uses_prelude)):
                     issue = replace(issue, location=None,
                                     related=(*issue.related, (issue.location, "Compiler prelude")))
                 # An unlocated failure invalidates each open fragment in

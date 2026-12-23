@@ -1,7 +1,8 @@
 from dataclasses import FrozenInstanceError
 import unittest
 
-from frontends.lizp.reader import Diagnostic, TOKEN_LENGTH_LIMIT, read
+from frontends.lizp.reader import Diagnostic, TOKEN_LENGTH_LIMIT
+from frontends.lizp.tests.static_core import read_core as read
 from frontends.lizp.scalar import Scalar
 from frontends.lizp.static_eval import EvalLimits, _Budget, evaluate_file
 from frontends.lizp.static_schema import (
@@ -112,7 +113,7 @@ class StaticSchemaTests(unittest.TestCase):
 
     def test_names_and_schema_header(self):
         cases = (
-            ("(deffeature)", "expected (deffeature", "(deffeature)"),
+            ("(deffeature)", "expected ($deffeature", "(deffeature)"),
             ("(deffeature :bad)", "literal simple or qualified schema name", ":bad"),
             ("(deffeature nil)", "literal simple or qualified schema name", "nil"),
             ("(deffeature 3)", "literal simple or qualified schema name", "3"),

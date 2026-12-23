@@ -394,7 +394,7 @@ class StaticExpansionTests(unittest.TestCase):
             with self.subTest(tier=tier):
                 for source, message in (
                     ("(invalid) (when nil kconfig.UNKNOWN)", "configuration unavailable for UNKNOWN"),
-                    ("(deffeature s :include :extends kconfig.UNKNOWN)", "missing literal parent name"),
+                    ("($deffeature s :include :extends kconfig.UNKNOWN)", "missing literal parent name"),
                 ):
                     with self.assertRaisesRegex(Diagnostic, message) as caught:
                         render_prepared(prepared(source, tier=tier))
@@ -461,7 +461,7 @@ class StaticExpansionTests(unittest.TestCase):
     def test_speculative_warning_does_not_spend_presentation_allowance(self):
         source = """\
 (defmacro cast () `(i32 u32.max))
-(deffeature s
+($deffeature s
   (defvar state 1)
   (defprop first i32 :default (+ (cast) state))
   (defprop second i32 :default (cast)))
@@ -478,7 +478,7 @@ class StaticExpansionTests(unittest.TestCase):
             ("(feature a :enabled :compatible (bad))", "missing operand for node option :enabled"),
             ("(feature-group a (progn) :label (bad))", "node options must precede the body"),
             ("(feature-group a (progn :label (bad)))", "node options must precede the body"),
-            ("(deffeature s (defprop p u32 :default :required :max (bad)))",
+            ("($deffeature s (defprop p u32 :default :required :max (bad)))",
              "missing operand for property option :default"),
         ):
             with self.subTest(text=text), self.assertRaisesRegex(Diagnostic, message) as caught:

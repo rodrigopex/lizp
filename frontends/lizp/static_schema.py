@@ -234,7 +234,8 @@ def _binding(form: ListNode, op: str) -> BindingDecl:
 
 def _property(form: ListNode, op: str, budget: _Budget) -> PropertyDecl:
     if len(form.items) < 3:
-        raise Diagnostic(f"expected ({op} name type [options ...])", form.span)
+        span = form.items[1].span if op == REFINE_PROPERTY and len(form.items) == 2 else form.span
+        raise Diagnostic(f"expected ({op} name type [options ...])", span)
     binder, annotation = form.items[1:3]
     name = _binding_name(binder)
     _check_public_name(name, binder.span)

@@ -14,7 +14,7 @@ from .scalar import Scalar
 from .static_eval import ConstantExport, StaticFileResult, evaluate_file
 from .static_expand import at_macro_use
 from .static_kconfig import Substitution, prepare_static_forms
-from .static_prelude import PRELUDE_FILES, PreludeOptions
+from .static_prelude import PreludeOptions, static_macro_files
 from .static_values import StaticValue, StringValue
 
 if TYPE_CHECKING:
@@ -129,7 +129,7 @@ def check_static_paths(sources: Sequence[str | Path], output_dir: str | Path,
             for destination in existing:
                 if _same_file(source, destination):
                     raise Diagnostic(f"static output would replace its source file: {source}")
-    for prelude in PRELUDE_FILES:
+    for prelude in static_macro_files():
         if any(_same_file(prelude, destination) for destination in existing):
             raise Diagnostic(f"static output would replace its compiler prelude: {prelude}")
     for index, first in enumerate(existing):
