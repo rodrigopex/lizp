@@ -222,17 +222,20 @@ No dispatch within that walk renews it. The next independent root receives
 a fresh local budget. The **aggregate** budget covers the entire application
 compilation, including ordered fragments.
 
-| Resource | Local per outermost expansion | Aggregate for `N` written AST nodes |
+| Resource | Local, with `S` = max(0, outermost call nodes − 256) | Aggregate for `N` written AST nodes |
 |---|---:|---:|
-| Rewrites | 128 | min(32,000, 128 + `N`) |
-| Work | 64,000 | min(2,000,000, 64,000 + 32 × `N`) |
-| Value allocation units | 64,000 | min(2,000,000, 64,000 + 32 × `N`) |
+| Rewrites | min(32,000, 128 + `S`) | min(32,000, 128 + `N`) |
+| Work | min(2,000,000, 64,000 + 32 × `S`) | min(2,000,000, 64,000 + 32 × `N`) |
+| Value allocation units | min(2,000,000, 64,000 + 32 × `S`) | min(2,000,000, 64,000 + 32 × `N`) |
 
 Count `N` once before expansion, including all written definitions and
-fragments but excluding comments, prelude and generated syntax. Each
-application dispatch, including a prelude call, uses one rewrite. The public
-Python `deffeature` parser and the `$deffeature` primitive do not dispatch
-macros. There are no exceptions based on the macro name or declaration.
+fragments but excluding comments, prelude and generated syntax. Determine
+`S` once, before expanding the outermost written call. Generated syntax
+never grows either allowance. Each dispatch, including core `deffeature`
+and prelude calls, uses one rewrite. The `$deffeature` primitive does not
+dispatch macros. There are no budget exceptions based on the macro name
+or declaration. Core syntax lowering preserves written diagnostic locations
+without adding a trace frame for the internal implementation.
 
 Work includes evaluator and quasiquote steps, operand and scope processing,
 generated-placement marking and structure-definition processing. A written

@@ -16,7 +16,7 @@ from .static_eval import (
 )
 from .static_syntax import (
     DeclarationSite, PROPERTY_FORMS, REFINE_PROPERTY, SCHEMA_FORMS, SCHEMA_INCLUDE,
-    declaration_sequence,
+    declaration_sequence, operator_display,
 )
 from .static_values import StaticType, StaticValue
 
@@ -207,7 +207,7 @@ def _check_context(form: _SYNTAX, budget: _Budget, depth: int, direct: frozenset
         if op in _DECLARATIONS and not (len(stack) == 1 and op in direct):
             expected = "top-level" if op in SCHEMA_FORMS else (
                 "schema member" if op in PROPERTY_FORMS else "top-level or schema member")
-            raise Diagnostic(f"{op} must be a direct {expected} declaration", head.span)
+            raise Diagnostic(f"{operator_display(head)} must be a direct {expected} declaration", head.span)
         if node.items:
             stack.append(_children(node, op, position))
 
