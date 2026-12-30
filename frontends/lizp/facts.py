@@ -71,6 +71,7 @@ class Facts:
         if hasattr(descriptor, "binding_kind"):
             fact.binding = descriptor.binding_kind
             fact.c_function = descriptor.symbol
+        if hasattr(descriptor, "library"):
             fact.library = descriptor.library
         if declaration is not None:
             fact.declaration, fact.name_span = declaration, name_span

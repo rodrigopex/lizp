@@ -342,6 +342,40 @@ if(BUILD_TESTING)
              frontends.lizp.tests.test_trait_build)
     set_tests_properties(lizp_trait_build PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
 
+    set(contract_source "${PROJECT_SOURCE_DIR}/samples/host/machine_contract")
+    set(contract_generated "${PROJECT_BINARY_DIR}/generated/machine_contract")
+    set(contract_machine "${contract_generated}/bvm_machine_monitor.c")
+    set(contract_access "${contract_generated}/lz_vms.h")
+    set(machine_contract "${contract_generated}/machine-contract.lizp")
+    add_custom_command(
+        OUTPUT "${contract_machine}" "${contract_generated}/bvm_machine_monitor.h"
+               "${contract_generated}/vm_resources.json" "${contract_access}" "${machine_contract}"
+        COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tools/lizpc"
+                "${contract_source}/machine.lizp" --emit vm --declarations board_api.h
+                --trait "${contract_source}/trait.lizp"
+                --behavior-source "${contract_source}/initial.lizp"
+                --export-machine-contract --out-dir "${contract_generated}"
+        COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tools/lizpc"
+                "${contract_source}/machine.lizp" --emit vm-access --out-dir "${contract_generated}"
+        DEPENDS "${contract_source}/machine.lizp" "${contract_source}/trait.lizp"
+                "${contract_source}/initial.lizp" ${BVM_LIZPC_DEPENDS}
+        VERBATIM)
+    add_executable(bvm_machine_contract_sample "${contract_source}/main.c"
+                   "${contract_machine}" "${contract_access}" "${machine_contract}")
+    target_include_directories(bvm_machine_contract_sample PRIVATE
+                               libraries/std "${contract_source}" "${contract_generated}")
+    target_link_libraries(bvm_machine_contract_sample PRIVATE bvm)
+    target_compile_options(bvm_machine_contract_sample PRIVATE
+                           ${bvm_strict_prototype_flags} ${bvm_sanitizer_flags})
+    # Replacement packages are not build inputs: the test compiles them
+    # after linking, and the same executable loads both candidates.
+    add_test(NAME machine_contract_replacement COMMAND "${Python3_EXECUTABLE}" -B
+             "${contract_source}/run.py" "$<TARGET_FILE:bvm_machine_contract_sample>"
+             "${machine_contract}" "${PROJECT_BINARY_DIR}/machine-contract-sample")
+    add_test(NAME lizp_machine_contract COMMAND "${Python3_EXECUTABLE}" -B -m unittest
+             frontends.lizp.tests.test_machine_contract)
+    set_tests_properties(lizp_machine_contract PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+
     set(std_source "${PROJECT_SOURCE_DIR}/samples/host/std")
     set(std_generated "${PROJECT_BINARY_DIR}/generated/std")
     set(std_machine "${std_generated}/bvm_machine_counter.c")

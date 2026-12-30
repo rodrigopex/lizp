@@ -1,0 +1,5 @@
+(import std)
+
+(behavior replacement :requires monitoring :input reading
+  (defvar total 100 :type u32)
+  (setf total (+ total (sensor.adjust reading))))
