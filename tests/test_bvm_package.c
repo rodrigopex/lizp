@@ -136,6 +136,7 @@ static bool counter_vectors(void)
     } edits[] = {
         {0, 0, BVM_PACKAGE_FORMAT},
         {4, 2, BVM_PACKAGE_VERSION},
+        {4, 3, BVM_PACKAGE_VERSION},
         {5, 1, BVM_PACKAGE_VERSION},
         {64, 0, BVM_PACKAGE_FORMAT},
         {79, 0, BVM_PACKAGE_FORMAT},

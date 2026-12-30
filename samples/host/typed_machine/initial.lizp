@@ -1,0 +1,6 @@
+(import std)
+
+(behavior factory :requires typed-monitoring :args ((enabled bool) (offset i32) (raw u32))
+  (defvar visits 1 :type i32)
+  (setf visits (+ visits 1))
+  (if enabled (sensor.adjust (+ offset visits) raw) offset))

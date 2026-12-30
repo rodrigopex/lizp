@@ -11,9 +11,9 @@ struct bvm_behavior_image {
 
 struct bvm_vm_config {
     uint32_t interface_id;
-    /* Fixed at provisioning, including for an empty VM. The machine
-     * supports exactly one u32 input and one u32 result. Types are immutable
-     * caller-owned bytes, arguments then results, live until deinit. */
+    /* Fixed at provisioning, including for an empty VM. Types are immutable
+     * caller-owned bytes, arguments then results, live until deinit. Legacy
+     * machines require one u32 input and one u32 result. */
     struct bvm_signature signature;
     /* Sorted, strictly increasing IDs. This is the entire exposed set. */
     const struct bvm_native_authority *natives;
@@ -55,6 +55,7 @@ struct bvm_vm {
     struct bvm_package_instance private_instance;
     struct bvm_behavior_image private_image;
     bool private_input_pending;
+    bool private_typed; /* Includes the immutable mode of a generated object. */
     unsigned int private_bank;
 };
 
@@ -76,7 +77,12 @@ struct bvm_vm_load_result {
  * requires an initial image. */
 struct bvm_vm_load_result bvm_vm_init(struct bvm_vm *vm, const struct bvm_vm_config *config,
                                       const struct bvm_behavior_image *initial);
-/* Generated objects only. Same initialization/admission result as bvm_vm_init.
+/* Caller-provisioned v3 only: 0..255 scalar arguments, 0..1 scalar result,
+ * no msleep. Argument cells count against data capacity. Same span and
+ * lifecycle rules as bvm_vm_init. Use bvm_init for generated objects. */
+struct bvm_vm_load_result bvm_vm_init_typed(struct bvm_vm *vm, const struct bvm_vm_config *config,
+                                            const struct bvm_behavior_image *initial);
+/* Generated objects only. Selects the generated provisioning, including its mode.
  * Call deinit before reinitializing. Provisioning survives deinit; runtime
  * state does not. Caller serializes this call with all other VM operations. */
 struct bvm_vm_load_result bvm_init(struct bvm_vm *vm);
@@ -111,5 +117,23 @@ enum bvm_status bvm_vm_run(struct bvm_vm *vm, enum bvm_call_context context);
 enum bvm_status bvm_vm_pop_bool(struct bvm_vm *vm, bool *value);
 enum bvm_status bvm_vm_pop_i32(struct bvm_vm *vm, int32_t *value);
 enum bvm_status bvm_vm_pop_u32(struct bvm_vm *vm, uint32_t *value);
+
+/* Typed (v3) machine only. Legacy push/run/pop reject a loaded typed machine
+ * with ARGUMENT; this call rejects loaded legacy machines the same way.
+ * Supply the actual thread context and the exact ordered call signature.
+ * args has signature.argc cells, and signature.types has argc + resultc bytes;
+ * each pointer is ignored when its count is zero. The type vector may be the
+ * immutable one used in provisioning. Bool input bits must be 0 or 1.
+ * result must be non-NULL for one result, NULL for void. It may point to a
+ * writable input cell, because the VM copies all arguments before execution.
+ * All supplied storage must be live, suitably sized and aligned, and disjoint
+ * from mutable VM backing. The cell spans must also be disjoint from the
+ * provisioning, native descriptors, type vectors and active package bytes.
+ * No pointer is retained. Preflight changes no state. A fault leaves *result
+ * unchanged but does not undo stores or native effects. On success only, a
+ * scalar result is written as one untagged cell. No result is staged. */
+enum bvm_status bvm_vm_invoke(struct bvm_vm *vm, enum bvm_call_context context,
+                              struct bvm_signature signature, const uint32_t *args,
+                              uint32_t *result);
 
 #endif

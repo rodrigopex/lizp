@@ -376,6 +376,66 @@ if(BUILD_TESTING)
              frontends.lizp.tests.test_machine_contract)
     set_tests_properties(lizp_machine_contract PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
 
+    set(typed_source "${PROJECT_SOURCE_DIR}/samples/host/typed_machine")
+    set(typed_generated "${PROJECT_BINARY_DIR}/generated/typed_machine")
+    set(typed_c "${typed_generated}/bvm_machine_typed_monitor.c")
+    set(typed_h "${typed_generated}/bvm_machine_typed_monitor.h")
+    set(typed_contract "${typed_generated}/machine-contract.lizp")
+    set(typed_access "${typed_generated}/lz_vms.h")
+    add_custom_command(
+        OUTPUT "${typed_c}" "${typed_h}" "${typed_contract}" "${typed_access}"
+               "${typed_generated}/vm_resources.json"
+        COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tools/lizpc"
+                "${typed_source}/machine.lizp" --emit vm --declarations board_api.h
+                --trait "${typed_source}/trait.lizp" --behavior-source "${typed_source}/initial.lizp"
+                --export-machine-contract --out-dir "${typed_generated}"
+        COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tools/lizpc"
+                "${typed_source}/machine.lizp" --emit vm-access --out-dir "${typed_generated}"
+        DEPENDS "${typed_source}/machine.lizp" "${typed_source}/trait.lizp"
+                "${typed_source}/initial.lizp" ${BVM_LIZPC_DEPENDS}
+        VERBATIM)
+    add_executable(bvm_typed_machine_sample "${typed_source}/main.c"
+                   "${typed_c}" "${typed_h}" "${typed_access}")
+    target_include_directories(bvm_typed_machine_sample PRIVATE
+                               libraries/std "${typed_source}" "${typed_generated}")
+    target_link_libraries(bvm_typed_machine_sample PRIVATE bvm)
+    target_compile_options(bvm_typed_machine_sample PRIVATE
+                           ${bvm_strict_prototype_flags} ${bvm_sanitizer_flags})
+    add_test(NAME typed_machine_replacement COMMAND "${Python3_EXECUTABLE}" -B -m
+             samples.host.typed_machine.run "$<TARGET_FILE:bvm_typed_machine_sample>"
+             "${typed_contract}" "${PROJECT_BINARY_DIR}/typed-machine-sample")
+    set_tests_properties(typed_machine_replacement PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+    add_test(NAME lizp_typed_machine COMMAND "${Python3_EXECUTABLE}" -B -m unittest
+             frontends.lizp.tests.test_typed_machine)
+    set_tests_properties(lizp_typed_machine PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+
+    set(tick_source "${PROJECT_SOURCE_DIR}/tests/fixtures/typed_machine")
+    set(tick_generated "${typed_generated}/tick")
+    set(tick_c "${tick_generated}/bvm_machine_tick.c")
+    set(tick_h "${tick_generated}/bvm_machine_tick.h")
+    add_custom_command(OUTPUT "${tick_c}" "${tick_h}"
+        COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tools/lizpc"
+                "${tick_source}/tick_vm.lizp" --emit vm --declarations board_api.h
+                --trait "${tick_source}/tick_trait.lizp" --behavior-source "${tick_source}/tick_body.lizp"
+                --out-dir "${tick_generated}"
+        DEPENDS "${tick_source}/tick_vm.lizp" "${tick_source}/tick_trait.lizp"
+                "${tick_source}/tick_body.lizp" ${BVM_LIZPC_DEPENDS}
+        VERBATIM)
+    set(poll_inc "${tick_generated}/poll/package.inc")
+    add_custom_command(OUTPUT "${poll_inc}"
+        COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tools/lizpc"
+                "${tick_source}/poll_body.lizp" --emit package
+                --trait "${tick_source}/poll_trait.lizp" --out-dir "${tick_generated}/poll"
+        DEPENDS "${tick_source}/poll_trait.lizp" "${tick_source}/poll_body.lizp"
+                ${BVM_LIZPC_DEPENDS}
+        VERBATIM)
+    add_executable(bvm_typed_tick_test tests/test_bvm_typed_tick.c "${tick_c}" "${tick_h}" "${poll_inc}")
+    target_include_directories(bvm_typed_tick_test PRIVATE "${tick_generated}" "${typed_source}")
+    target_link_libraries(bvm_typed_tick_test PRIVATE bvm)
+    target_compile_options(bvm_typed_tick_test PRIVATE
+                           ${bvm_strict_prototype_flags} ${bvm_sanitizer_flags})
+    add_test(NAME typed_machine_zero_frame COMMAND bvm_typed_tick_test)
+
     set(std_source "${PROJECT_SOURCE_DIR}/samples/host/std")
     set(std_generated "${PROJECT_BINARY_DIR}/generated/std")
     set(std_machine "${std_generated}/bvm_machine_counter.c")

@@ -1,4 +1,4 @@
-"""Deterministic v1 emitter and explicitly opted-in fixed-machine v2 emission."""
+"""Deterministic package emitter with opt-in v2 sleep and v3 typed slots."""
 
 from __future__ import annotations
 
@@ -32,6 +32,7 @@ class ResourceReport:
     sleep: bvm_package.SleepContract | None = None
     sleep_calls: int = 0
     sleep_reservation_ms: int = 0
+    argument_cells: int | None = None
 
 
 @dataclass(frozen=True)
@@ -154,7 +155,8 @@ def emit_package(behavior: Behavior, *, package_version: int = 1,
     """Emit deterministic bytes and resources; v1 remains the unchanged default."""
     if type(behavior) is not Behavior:
         raise TypeError("behavior must be an ir.Behavior")
-    if type(package_version) is not int or package_version not in (1, 2):
+    typed = package_version == bvm_package.TYPED_PACKAGE_VERSION
+    if type(package_version) is not int or package_version not in (1, 2, bvm_package.TYPED_PACKAGE_VERSION):
         raise ValueError("unsupported package version")
     if trim_discarded_reloads:
         if package_version != 1 or sleep is not None:
@@ -187,6 +189,9 @@ def emit_package(behavior: Behavior, *, package_version: int = 1,
             raise ValueError(f"entry {entry.id} name must be a string or None")
         _signature(entry.args, entry.result, f"entry {entry.id}")
     entries = tuple(sorted(behavior.entries, key=lambda e: e.id))
+    if typed and (len(entries) != 1 or entries[0].id != bvm_package.TYPED_ENTRY_ID or
+                  entries[0].profile is not Profile.THREAD or sleep is not None):
+        raise ValueError("package v3 requires one thread body at wire ID 1 and no sleep")
     if len(entries) > 0xFFFF or len(behavior.slots) > 0xFFFF or len(behavior.imports) > 0xFFFF:
         raise ValueError("entry, slot, or import count exceeds u16 wire count")
     entry_ids = [_uint(e.id, 32, "entry ID") for e in entries]
@@ -215,6 +220,10 @@ def emit_package(behavior: Behavior, *, package_version: int = 1,
         if type(slot.initial.value) is not int or not slot.initial.type.fits(slot.initial.value):
             raise ValueError(f"{slot.initial.type.value} slot initializer is out of range")
         slots.append((typ, slot.initial.bits))
+    argument_cells = len(entries[0].args) if typed else 0
+    if typed and (slots[:argument_cells] != [(_typ(t, "argument"), 0) for t in entries[0].args]
+                  or any(slot.persistent_name is not None for slot in behavior.slots[:argument_cells])):
+        raise ValueError("missing or invalid argument slot prefix")
 
     contracts = []
     codes = []
@@ -239,9 +248,9 @@ def emit_package(behavior: Behavior, *, package_version: int = 1,
         try:
             resources = bvm_package.analyze_code_resources(
                 code, slot_types, tuple(native_contracts), entry.id, profile, signature,
-                sleep=sleep if package_version == 2 else None)
+                sleep=sleep if package_version == 2 else None, typed=typed)
         except bvm_package.AnalysisError as exc:
-            if package_version == 2 and exc.offset is not None:
+            if package_version != 1 and exc.offset is not None:
                 pc = 0
                 for instruction in entry.code:
                     if instruction.op is Op.LABEL:
@@ -285,7 +294,8 @@ def emit_package(behavior: Behavior, *, package_version: int = 1,
     scratch = max(scratch_requirements)
     report = ResourceReport(
         len(data), max(r.stack_cells for r in reports), len(slots), len(imports),
-        scratch, behavior.persistent_cells, behavior.private_cells, tuple(reports),
+        scratch, behavior.persistent_cells, behavior.private_cells - argument_cells, tuple(reports),
         sleep if package_version == 2 else None, sleep_calls,
-        sleep_calls * sleep.max_call_ms if package_version == 2 else 0)
+        sleep_calls * sleep.max_call_ms if package_version == 2 else 0,
+        argument_cells if typed else None)
     return CompiledPackage(data, report)

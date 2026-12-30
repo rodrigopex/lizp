@@ -1,0 +1,3 @@
+(vm typed_monitor :implements typed-monitoring :preload factory
+  :stack-cells 4 :data-cells 6 :binding-slots 4
+  :scratch-bytes 256 :package-bytes 256 :fuel 64)

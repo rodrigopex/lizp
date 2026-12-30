@@ -1,6 +1,8 @@
 #include "bvm_vm.h"
 #include "bvm_package_internal.h"
 
+#include <string.h>
+
 struct span {
     const void *ptr;
     size_t size;
@@ -73,13 +75,9 @@ static bool overlaps_authority(struct span span, const struct bvm_vm_config *con
     return false;
 }
 
-static bool valid_config(const struct bvm_vm *vm, const struct bvm_vm_config *config)
+static bool valid_config(const struct bvm_vm *vm, const struct bvm_vm_config *config, bool typed)
 {
     if (config == NULL || config->interface_id == 0u || config->fuel_ceiling == 0u ||
-        config->signature.argc != 1u || config->signature.resultc != 1u ||
-        config->signature.types == NULL ||
-        config->signature.types[0] != BVM_LITERAL_U32 ||
-        config->signature.types[1] != BVM_LITERAL_U32 ||
         config->package_limit < BVM_PACKAGE_HEADER_SIZE ||
         config->stack_capacity > SIZE_MAX / sizeof(*config->stack) ||
         config->data_capacity > SIZE_MAX / sizeof(*config->data) ||
@@ -89,6 +87,13 @@ static bool valid_config(const struct bvm_vm *vm, const struct bvm_vm_config *co
     }
     if (config->native_count != 0u &&
         SIZE_MAX / (size_t)config->native_count < sizeof(*config->natives)) {
+        return false;
+    }
+    const struct bvm_signature sig = config->signature;
+    if (typed ? (config->msleep != NULL || sig.argc > config->data_capacity ||
+                 !bvm_package_typed_signature_valid(sig))
+              : (sig.argc != 1u || sig.resultc != 1u || sig.types == NULL ||
+                 sig.types[0] != BVM_LITERAL_U32 || sig.types[1] != BVM_LITERAL_U32)) {
         return false;
     }
     const struct bvm_package_authority authority = vm_authority(config);
@@ -159,10 +164,14 @@ static struct bvm_vm_load_result admit(struct bvm_vm *vm, struct bvm_behavior_im
         .bindings = config->bindings[bank], .binding_capacity = config->binding_capacity,
     };
     struct bvm_verified_package *view = &vm->private_views[bank];
-    const enum bvm_package_admission admission = bvm_package_verify_machine_msleep(
-        view, image.bytes, image.size, &authority, &storage,
-        config->scratch, config->scratch_size, config->fuel_ceiling, config->signature,
-        config->msleep);
+    const enum bvm_package_admission admission = vm->private_typed
+        ? bvm_package_verify_typed_machine(
+            view, image.bytes, image.size, &authority, &storage,
+            config->scratch, config->scratch_size, config->fuel_ceiling, config->signature)
+        : bvm_package_verify_machine_msleep(
+            view, image.bytes, image.size, &authority, &storage,
+            config->scratch, config->scratch_size, config->fuel_ceiling, config->signature,
+            config->msleep);
     if (admission != BVM_PACKAGE_ACCEPT) {
         return (struct bvm_vm_load_result){BVM_ERR_ADMISSION, admission};
     }
@@ -177,8 +186,8 @@ static struct bvm_vm_load_result admit(struct bvm_vm *vm, struct bvm_behavior_im
     return (struct bvm_vm_load_result){BVM_OK, BVM_PACKAGE_ACCEPT};
 }
 
-struct bvm_vm_load_result bvm_vm_init(struct bvm_vm *vm, const struct bvm_vm_config *config,
-                                      const struct bvm_behavior_image *initial)
+static struct bvm_vm_load_result init(struct bvm_vm *vm, const struct bvm_vm_config *config,
+                                      const struct bvm_behavior_image *initial, bool typed)
 {
     if (vm != NULL && vm->private_self == vm && vm->private_instance.private_busy) {
         return (struct bvm_vm_load_result){BVM_ERR_BUSY, BVM_PACKAGE_ACCEPT};
@@ -186,8 +195,8 @@ struct bvm_vm_load_result bvm_vm_init(struct bvm_vm *vm, const struct bvm_vm_con
     if (vm == NULL || vm->private_self != NULL ||
         (vm->private_provision != NULL &&
          (vm->private_provision->object != vm || vm->private_provision->config != config ||
-          vm->private_provision->initial != initial)) ||
-        !valid_config(vm, config) ||
+          vm->private_provision->initial != initial || vm->private_typed != typed)) ||
+        !valid_config(vm, config, typed) ||
         (config->sealed && initial == NULL)) {
         return (struct bvm_vm_load_result){BVM_ERR_ARGUMENT, BVM_PACKAGE_ACCEPT};
     }
@@ -201,8 +210,20 @@ struct bvm_vm_load_result bvm_vm_init(struct bvm_vm *vm, const struct bvm_vm_con
         }
     }
     *vm = (struct bvm_vm){.private_provision = vm->private_provision,
-                          .private_self = vm, .private_config = config};
+                          .private_self = vm, .private_config = config, .private_typed = typed};
     return initial != NULL && check.status == BVM_OK ? admit(vm, image) : check;
+}
+
+struct bvm_vm_load_result bvm_vm_init(struct bvm_vm *vm, const struct bvm_vm_config *config,
+                                      const struct bvm_behavior_image *initial)
+{
+    return init(vm, config, initial, false);
+}
+
+struct bvm_vm_load_result bvm_vm_init_typed(struct bvm_vm *vm, const struct bvm_vm_config *config,
+                                            const struct bvm_behavior_image *initial)
+{
+    return init(vm, config, initial, true);
 }
 
 struct bvm_vm_load_result bvm_init(struct bvm_vm *vm)
@@ -211,14 +232,15 @@ struct bvm_vm_load_result bvm_init(struct bvm_vm *vm)
         vm->private_provision->object != vm) {
         return (struct bvm_vm_load_result){BVM_ERR_ARGUMENT, BVM_PACKAGE_ACCEPT};
     }
-    return bvm_vm_init(vm, vm->private_provision->config, vm->private_provision->initial);
+    return init(vm, vm->private_provision->config, vm->private_provision->initial, vm->private_typed);
 }
 
 enum bvm_status bvm_vm_deinit(struct bvm_vm *vm)
 {
     const enum bvm_status status = ready(vm);
     if (status == BVM_OK) {
-        *vm = (struct bvm_vm){.private_provision = vm->private_provision};
+        *vm = (struct bvm_vm){.private_provision = vm->private_provision,
+                              .private_typed = vm->private_provision != NULL && vm->private_typed};
     }
     return status;
 }
@@ -249,9 +271,15 @@ static enum bvm_status runnable(const struct bvm_vm *vm)
            ? BVM_ERR_NO_PROGRAM : status;
 }
 
-static enum bvm_status push(struct bvm_vm *vm, uint8_t type, uint32_t value)
+static enum bvm_status legacy_runnable(const struct bvm_vm *vm)
 {
     const enum bvm_status status = runnable(vm);
+    return status == BVM_OK && vm->private_typed ? BVM_ERR_ARGUMENT : status;
+}
+
+static enum bvm_status push(struct bvm_vm *vm, uint8_t type, uint32_t value)
+{
+    const enum bvm_status status = legacy_runnable(vm);
     if (status != BVM_OK) {
         return status;
     }
@@ -284,7 +312,7 @@ enum bvm_status bvm_vm_push_u32(struct bvm_vm *vm, uint32_t value)
 
 enum bvm_status bvm_vm_run(struct bvm_vm *vm, enum bvm_call_context context)
 {
-    const enum bvm_status status = runnable(vm);
+    const enum bvm_status status = legacy_runnable(vm);
     if (status != BVM_OK) {
         return status;
     }
@@ -300,7 +328,7 @@ enum bvm_status bvm_vm_run(struct bvm_vm *vm, enum bvm_call_context context)
 
 static enum bvm_status pop(struct bvm_vm *vm, uint8_t type, bool has_output, uint32_t *cell)
 {
-    const enum bvm_status status = runnable(vm);
+    const enum bvm_status status = legacy_runnable(vm);
     if (status != BVM_OK) {
         return status;
     }
@@ -348,4 +376,42 @@ enum bvm_status bvm_vm_pop_u32(struct bvm_vm *vm, uint32_t *value)
         *value = cell;
     }
     return status;
+}
+
+enum bvm_status bvm_vm_invoke(struct bvm_vm *vm, enum bvm_call_context context,
+                              struct bvm_signature signature, const uint32_t *args,
+                              uint32_t *result)
+{
+    const enum bvm_status status = runnable(vm);
+    if (status != BVM_OK) {
+        return status;
+    }
+    if (!vm->private_typed) {
+        return BVM_ERR_ARGUMENT;
+    }
+    if (context != BVM_CALL_THREAD) {
+        return BVM_ERR_CONTEXT;
+    }
+    const struct bvm_signature expected = vm->private_config->signature;
+    if (signature.argc != expected.argc) {
+        return BVM_ERR_INPUT_COUNT;
+    }
+    if ((expected.argc != 0u && args == NULL) ||
+        ((expected.resultc != 0u) != (result != NULL)) ||
+        (bvm_signature_size(signature) != 0u && signature.types == NULL)) {
+        return BVM_ERR_ARGUMENT;
+    }
+    if (expected.argc != 0u && memcmp(expected.types, signature.types, expected.argc) != 0) {
+        return BVM_ERR_INPUT_TYPE;
+    }
+    if (signature.resultc != expected.resultc ||
+        (expected.resultc != 0u && signature.types[expected.argc] != expected.types[expected.argc])) {
+        return BVM_ERR_RESULT_TYPE;
+    }
+    for (size_t i = 0; i < expected.argc; ++i) {
+        if (!bvm_cell_valid(expected.types[i], args[i])) {
+            return BVM_ERR_INPUT_TYPE;
+        }
+    }
+    return bvm_exec_typed_machine(&vm->private_instance, args, result);
 }

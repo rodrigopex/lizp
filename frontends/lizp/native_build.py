@@ -483,7 +483,8 @@ def parse_binding_forms(text, forms, *, infer_default=False, infer_native_ids=Fa
 
 
 def _source_signatures(manifest: Manifest[NativeGrant], source: str, tier: str,
-                       source_name: str = "source.lizp", *, forms=None, sleep_native=None):
+                       source_name: str = "source.lizp", *, forms=None, sleep_native=None,
+                       argument_slots=False):
     if (recorder := _facts.active()) is not None:
         for descriptor in manifest.natives:
             recorder.native(descriptor)
@@ -494,7 +495,7 @@ def _source_signatures(manifest: Manifest[NativeGrant], source: str, tier: str,
     interface = FixtureInterface(
         manifest.behavior, manifest.interface_id,
         tuple(EntryBinding(e.name, e.id, e.profile) for e in manifest.entries)
-        or (EntryBinding(None, 0, Profile.THREAD),), sleep_native)
+        or (EntryBinding(None, 0, Profile.THREAD),), sleep_native, argument_slots)
     try:
         lower = lower_sources if forms is None else lower_forms
         lowered = lower({source_name: source if forms is None else forms},
@@ -505,6 +506,8 @@ def _source_signatures(manifest: Manifest[NativeGrant], source: str, tier: str,
                                 if d.library is not None)),
                         interfaces=(interface,), tier=tier)
     except (ValueError, Diagnostic) as exc:
+        if argument_slots and isinstance(exc, Diagnostic):
+            raise
         raise ManifestError(str(exc)) from exc
     behavior = lowered.behaviors[0]
     if not manifest.entries:
@@ -847,6 +850,8 @@ def _report_json(compiled) -> bytes:
         "stack_cells": report.stack_cells,
         "verifier_scratch_bytes": report.verifier_scratch_bytes,
     }
+    if report.argument_cells is not None:
+        data["argument_cells"] = report.argument_cells
     if report.sleep is not None:
         data["msleep"] = {
             "sleep_native_id": report.sleep.sleep_native_id,

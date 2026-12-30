@@ -1,0 +1,4 @@
+(vm-trait typed-monitoring :id 9301 :args (bool i32 u32) :result i32
+  :libraries (std)
+  (defnative sensor.adjust :id 17 :args (i32 u32) :returns i32
+    :c-function board_adjust :binding frame :effects nonblocking))

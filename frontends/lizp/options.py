@@ -18,13 +18,13 @@ NATIVE_OPTIONS = frozenset((":id", ":effects", ":binding"))
 DEFNATIVE_OPTIONS = NATIVE_OPTIONS | {":kind", ":args", ":returns", ":c-function"}
 DEFNATIVE_REQUIRED = frozenset((":args", ":returns", ":c-function", ":effects", ":binding"))
 
-TRAIT_OPTIONS = frozenset((":id", ":input", ":result", ":libraries", ":msleep"))
-TRAIT_REQUIRED = frozenset((":id", ":input", ":result"))
+TRAIT_OPTIONS = frozenset((":id", ":input", ":args", ":result", ":libraries", ":msleep"))
+TRAIT_REQUIRED = frozenset((":id", ":result"))
 MSLEEP_OPTIONS = frozenset((":id", ":max-call-ms", ":max-invocation-ms"))
 
-BEHAVIOR_OPTIONS = frozenset((":requires", ":input", ":package-version"))
-BEHAVIOR_REQUIRED = frozenset((":requires", ":input"))
-PACKAGE_VERSIONS = (1, 2)
+BEHAVIOR_OPTIONS = frozenset((":requires", ":input", ":args", ":package-version"))
+BEHAVIOR_REQUIRED = frozenset((":requires",))
+PACKAGE_VERSIONS = (1, 2, 3)
 
 # Units match bvm_vm_config, including scratch bytes and per-bank binding slots.
 # A minimal u32 echo package is a 50-byte header, 15-byte entry and HALT;
@@ -34,5 +34,17 @@ VM_LIMITS = {
     ":binding-slots": (65535, 0), ":scratch-bytes": (0xFFFFFFFF, 8),
     ":package-bytes": (0xFFFFFFFF, 66), ":fuel": (65535, 1),
 }
+
+
+def vm_limits(typed, argc=0):
+    if not typed:
+        return VM_LIMITS
+    # A zero-argument void body can be HALT alone with no operand/data cells.
+    return {
+        **VM_LIMITS, ":stack-cells": (65534, 0), ":data-cells": (65535, argc),
+        ":scratch-bytes": (0xFFFFFFFF, 6), ":package-bytes": (0xFFFFFFFF, 64),
+    }
+
+
 VM_FLAGS = frozenset((":sealed", ":implements", ":preload", ":allow-msleep"))
 VM_OPTIONS = frozenset(VM_LIMITS) | VM_FLAGS

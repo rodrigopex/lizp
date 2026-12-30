@@ -1,0 +1,6 @@
+(import std)
+
+(behavior updated :requires typed-monitoring :args ((active bool) (bias i32) (sample u32))
+  (defvar visits 100 :type i32)
+  (setf visits (+ visits 2))
+  (if active (sensor.adjust (+ bias visits) sample) bias))

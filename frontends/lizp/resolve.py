@@ -28,6 +28,7 @@ class FixtureInterface:
     id: int
     entries: tuple[EntryBinding, ...]
     sleep_native: Native | None = None
+    argument_slots: bool = False
 
 
 INTRINSIC_PREFIX = "lizp.scalar."

@@ -49,6 +49,16 @@ def _copy_compiler(dst):
         shutil.copyfile(path, frontend / path.name)
 
 
+def compile_isolated(compiler, consumer, source, contract, output):
+    # Windows may need SystemRoot to start the interpreter.
+    env = {key: os.environ[key] for key in ("SystemRoot",) if key in os.environ}
+    subprocess.run([sys.executable, "-I", "-S", "-B", "-c", _AUDITED_CLI,
+                    str(compiler / "tools/lizpc"), source, "--emit", "package",
+                    "--machine-contract", contract, "--out-dir", output],
+                   cwd=consumer, env=env, check=True)
+    return consumer / output
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, help="already linked bvm_machine_contract_sample")
@@ -68,16 +78,7 @@ def main():
     shutil.copyfile(args.contract, consumer / _CONTRACT)
     shutil.copyfile(_SAMPLE / "replacement.lizp", consumer / "replacement.lizp")
 
-    def isolated(contract, output):
-        # Windows may need SystemRoot to start the interpreter.
-        env = {key: os.environ[key] for key in ("SystemRoot",) if key in os.environ}
-        subprocess.run([sys.executable, "-I", "-S", "-B", "-c", _AUDITED_CLI,
-                        str(compiler / "tools/lizpc"), "replacement.lizp", "--emit", "package",
-                        "--machine-contract", contract, "--out-dir", output],
-                       cwd=consumer, env=env, check=True)
-        return consumer / output
-
-    replacement = isolated(_CONTRACT, "replacement")
+    replacement = compile_isolated(compiler, consumer, "replacement.lizp", _CONTRACT, "replacement")
     reference = run / "trait-reference"
     subprocess.run([sys.executable, "-B", str(_ROOT / "tools/lizpc"),
                     str(_SAMPLE / "replacement.lizp"), "--emit", "package",
@@ -95,7 +96,7 @@ def main():
         raise RuntimeError("expected one public sensor.adjust grant with ID 17")
     (consumer / "wrong-grant.lizp").write_bytes(contract.replace(
         before, b"(native sensor.adjust :id 18 "))
-    rejected = isolated("wrong-grant.lizp", "wrong-grant")
+    rejected = compile_isolated(compiler, consumer, "replacement.lizp", "wrong-grant.lizp", "wrong-grant")
     if (replacement / "resources.json").read_bytes() != (rejected / "resources.json").read_bytes():
         raise RuntimeError("rejection candidate must have the same resource requirements")
     subprocess.run([str(binary), str(replacement / "package.bvmp"),
