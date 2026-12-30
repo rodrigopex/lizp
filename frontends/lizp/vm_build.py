@@ -1,21 +1,19 @@
-"""Generate fixed u32 machines and C access declarations from Lizp."""
+"""Generate fixed machine provisioning and C access declarations from Lizp."""
 
 from dataclasses import dataclass
 import json
 import re
-from tools.bvm_package import SleepContract
+from tools.bvm_package import SleepContract, TYPED_PACKAGE_VERSION
 
 from .macros import head
 from .native_build import (
-    Manifest, ManifestError, NativeDescriptor, Output, _declaration_include, _symbol,
+    Manifest, ManifestError, NativeDescriptor, Output, _c_literal_types, _c_type, _declaration_include, _symbol,
     _uint, generate_c, read_source, write_outputs,
 )
-from .options import VM_LIMITS, VM_OPTIONS
+from .options import VM_LIMITS as LIMITS, VM_OPTIONS, vm_limits
+from .ir import Scalar
 from .package import CompiledPackage
 from .reader import Diagnostic, ListNode, Literal, Span, Symbol, read
-
-LIMITS = VM_LIMITS
-
 
 def machine_name(node):
     name = _symbol(node, "a machine name")
@@ -91,6 +89,7 @@ class Machine:
     trait_name: str
     span: Span
     sleep: SleepContract | None = None
+    typed: bool = False
 
 
 def _form(span, name, *items):
@@ -162,7 +161,7 @@ def read_machine(path, tier="builtins", *, trait_path=None, behavior_source=None
         raise Diagnostic("sealed VM requires a preload", vm.span)
     inferred = machine_requirements(preload) if preload is not None else {}
     limits = {}
-    for key, (maximum, minimum) in LIMITS.items():
+    for key, (maximum, minimum) in vm_limits(trait.typed, len(manifest.entries[0].args)).items():
         if key in fields:
             limits[key] = _uint(fields[key], maximum, key, minimum)
         elif key in inferred:
@@ -172,7 +171,7 @@ def read_machine(path, tier="builtins", *, trait_path=None, behavior_source=None
         if limits[key] < inferred.get(key, 0):
             raise Diagnostic(f"{key} does not fit preload requirement {inferred[key]}", vm.span)
     return Machine(name, manifest, limits, sealed, preload, warnings,
-                   trait.name, vm.span, trait.sleep)
+                   trait.name, vm.span, trait.sleep, trait.typed)
 
 
 def machine_resources(machine):
@@ -191,6 +190,11 @@ def machine_resources(machine):
         "capacities": machine.limits,
         "preload_requirements": machine_requirements(machine.preload) if machine.preload else None,
     }
+    if machine.typed:
+        entry, = machine.manifest.entries
+        data["package_version"] = TYPED_PACKAGE_VERSION
+        data["signature"] = {"input": [t.value for t in entry.args],
+                             "result": [t.value for t in entry.results]}
     if machine.sleep is not None:
         data["msleep"] = {
             "sleep_native_id": machine.sleep.sleep_native_id,
@@ -202,6 +206,38 @@ def machine_resources(machine):
                 sleep_calls=machine.preload.report.sleep_calls,
                 reservation_ms=machine.preload.report.sleep_reservation_ms)
     return data
+
+
+def _typed_invoke(prefix, object_symbol, entry):
+    """Generate a normal C prototype, plus packing/unpacking at the call site."""
+    result = entry.results[0] if entry.results else None
+    params = ["enum bvm_call_context context"]
+    params.extend(f"{_c_type(typ)} arg{i}" for i, typ in enumerate(entry.args))
+    if result is not None:
+        params.append(f"{_c_type(result)} *result")
+    decl = f"enum bvm_status {prefix}_invoke({', '.join(params)})"
+    signature = f"{prefix}_signature"
+    body = [f"const struct bvm_signature {signature} = "
+            f"{{{len(entry.args)}, {len(entry.results)}, "
+            f"{prefix + '_types' if entry.args or entry.results else 'NULL'}}};",
+            decl, "{"]
+    if entry.args:
+        # C defines signed -> unsigned conversion modulo 2^32. bool is 0 or 1.
+        values = ", ".join(f"(uint32_t)arg{i}" for i in range(len(entry.args)))
+        body.append(f"    const uint32_t args[] = {{{values}}};")
+    call_args = "args" if entry.args else "NULL"
+    call = f"bvm_vm_invoke(&{object_symbol}, context, {signature}, {call_args},"
+    if result is None:
+        body.append(f"    return {call} NULL);")
+    else:
+        value = {Scalar.BOOL: "cell != 0u", Scalar.I32: "bvm_cell_as_i32(cell)",
+                 Scalar.U32: "cell"}[result]
+        body.extend(("    uint32_t cell;",
+                     f"    const enum bvm_status status = {call} result != NULL ? &cell : NULL);",
+                     "    if (status == BVM_OK) {", f"        *result = {value};", "    }",
+                     "    return status;"))
+    body.append("}")
+    return f"extern const struct bvm_signature {signature};\n{decl};", "\n".join(body)
 
 
 def build_vm(source, output_dir, *, declarations=None, tier="builtins",
@@ -262,12 +298,20 @@ enum bvm_status {prefix}_run(void);
         pointers[name] = f"{prefix}_{name}" if size else "NULL"
         if size:
             lines.append(f"static {typ} {prefix}_{name}[{size}];")
-    lines.append(f"static const uint8_t {prefix}_types[] = {{BVM_LITERAL_U32, BVM_LITERAL_U32}};")
+    entry, = machine.manifest.entries
+    types = entry.args + entry.results
+    types_pointer = f"{prefix}_types" if types else "NULL"
+    if types:
+        lines.append(f"static const uint8_t {prefix}_types[] = {{{_c_literal_types(types)}}};")
+    if machine.typed:
+        prototype, implementation = _typed_invoke(prefix, object_symbol, entry)
+        header = header.replace("/* Call deinit", f"{prototype}\n/* Call deinit")
+        lines.append(implementation)
     l = machine.limits
     sleep_field = f",\n    .msleep = &{prefix}_msleep" if machine.sleep else ""
     lines.append(f"""static const struct bvm_vm_config {prefix}_config = {{
     .interface_id = UINT32_C({machine.manifest.interface_id}),
-    .signature = {{1, 1, {prefix}_types}},
+    .signature = {{{len(entry.args)}, {len(entry.results)}, {types_pointer}}},
     .natives = {"bvm_manifest_natives" if machine.manifest.natives else "NULL"},
     .native_count = {len(machine.manifest.natives)},
     .fuel_ceiling = {l[":fuel"]},
@@ -325,10 +369,11 @@ enum bvm_status {prefix}_run(void)
 }}
 """)
     else:
+        mode = ", .private_typed = true" if machine.typed else ""
         lines.append(f"""static const struct bvm_vm_provision {prefix}_provision = {{
     &{object_symbol}, &{prefix}_config, {initial}
 }};
-struct bvm_vm {object_symbol} = {{.private_provision = &{prefix}_provision}};
+struct bvm_vm {object_symbol} = {{.private_provision = &{prefix}_provision{mode}}};
 """)
     return ((
         (f"{prefix}.h", header, "ascii"),

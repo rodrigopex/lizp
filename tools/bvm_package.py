@@ -1,4 +1,4 @@
-"""Independent host analysis for package v1 and opted-in fixed-machine v2.
+"""Independent host analysis for v1 and opted-in fixed-machine v2/v3.
 
 This is analysis only. It does not execute packages, provision firmware
 bindings, or make a deployment admission decision. The caller supplies the
@@ -88,6 +88,8 @@ class NativeContract:
 
 
 MSLEEP_NATIVE_ID = 0x5A4D0001
+TYPED_PACKAGE_VERSION = 3
+TYPED_ENTRY_ID = 1
 
 
 @dataclass(frozen=True)
@@ -323,10 +325,12 @@ def interface_fingerprint(interface_id: int, entries: tuple[EntryContract, ...],
         raise ValueError("duplicate entry ID")
     if len({native.id for native in checked_imports}) != len(checked_imports):
         raise ValueError("duplicate native ID")
-    if type(package_version) is not int or package_version not in (1, 2):
+    if type(package_version) is not int or package_version not in (1, 2, TYPED_PACKAGE_VERSION):
         raise ValueError("unsupported package version")
     if package_version == 2:
         validate_sleep_contract(sleep)
+    if package_version == TYPED_PACKAGE_VERSION and sleep is not None:
+        raise ValueError("package v3 does not support sleep")
     preimage = bytearray(f"BVM-IFACE-v{package_version}\0".encode("ascii"))
     preimage.extend((0).to_bytes(1, "little"))
     preimage.extend(interface_id.to_bytes(4, "little"))
@@ -378,7 +382,7 @@ def _sleep_profile(imports, entry_id, profile, signature, decoded, sleep):
 def analyze_code_resources(code: bytes, slots: tuple[Type, ...],
                            imports: tuple[NativeContract, ...], entry_id: int,
                            profile: Profile, signature: Signature, *,
-                           sleep: SleepContract | None = None) -> CodeResources:
+                           sleep: SleepContract | None = None, typed: bool = False) -> CodeResources:
     """Analyze one trusted-host code slice using the package verifier's rules."""
     if type(code) is not bytes or not 1 <= len(code) <= 0xFFFF:
         raise ValueError("code slice length must be in 1..65535 bytes")
@@ -388,7 +392,8 @@ def analyze_code_resources(code: bytes, slots: tuple[Type, ...],
         # Preserve the legacy trusted-host emitter's v1 diagnostic precedence.
         raise AnalysisError(Outcome.PROFILE, "MAY_BLOCK import is disallowed", entry_id)
     internal_imports = tuple(_Native(n.id, n.effects, n.signature) for n in imports)
-    decoded = _decode(code, slots, internal_imports, entry_id)
+    read_only = len(signature.args) if typed else 0
+    decoded = _decode(code, slots, internal_imports, entry_id, read_only)
     edges = _edges(decoded, entry_id)
     _reachable(decoded, edges, entry_id)
     count = _sleep_profile(internal_imports, entry_id, profile, signature, decoded, sleep)
@@ -399,14 +404,14 @@ def analyze_code_resources(code: bytes, slots: tuple[Type, ...],
                             "INLINE entry calls a non-INLINE_SAFE native", entry_id)
     peak, fuel = _flow(
         _Entry(entry_id, len(code), 0xFFFF, 0xFFFF, profile, signature),
-        decoded, edges, slots, internal_imports)
+        decoded, edges, slots, internal_imports, typed=typed)
     scratch = 2 * len(code) + len(decoded) * (4 + peak) + peak
     return CodeResources(len(decoded), peak, fuel, scratch, count,
                          count * sleep.max_call_ms if sleep else 0)
 
 
 def _decode(code: bytes, slots: tuple[Type, ...], imports: tuple[_Native, ...],
-            entry_id: int) -> dict[int, _Instruction]:
+            entry_id: int, read_only: int = 0) -> dict[int, _Instruction]:
     ins: dict[int, _Instruction] = {}
     pc = 0
     while pc < len(code):
@@ -429,6 +434,8 @@ def _decode(code: bytes, slots: tuple[Type, ...], imports: tuple[_Native, ...],
             arg = _u16(code, pc + 1)
             if op in (2, 3) and arg >= len(slots):
                 _fail(Outcome.CODE, "slot ordinal out of range", entry_id, pc)
+            if op == 3 and arg < read_only:
+                _fail(Outcome.CODE, "STORE to read-only argument slot", entry_id, pc)
             if op == 7 and arg >= len(imports):
                 _fail(Outcome.CODE, "import ordinal out of range", entry_id, pc)
         ins[pc] = _Instruction(pc, op, end, arg, typ)
@@ -474,11 +481,12 @@ def _reachable(ins: dict[int, _Instruction], edges: dict[int, tuple[int, ...]],
 
 def _flow(entry: _Entry, ins: dict[int, _Instruction],
           edges: dict[int, tuple[int, ...]], slots: tuple[Type, ...],
-          imports: tuple[_Native, ...]) -> tuple[int, int]:
-    shapes: dict[int, tuple[Type, ...]] = {0: entry.signature.args}
-    if len(entry.signature.args) > entry.stack_claim:
+          imports: tuple[_Native, ...], *, typed: bool = False) -> tuple[int, int]:
+    initial = () if typed else entry.signature.args
+    shapes: dict[int, tuple[Type, ...]] = {0: initial}
+    if len(initial) > entry.stack_claim:
         _fail(Outcome.STACK_CLAIM, "arguments exceed stack claim", entry.id, 0)
-    peak = len(entry.signature.args)
+    peak = len(initial)
     longest: dict[int, int] = {}
     for pc in sorted(ins):
         item = ins[pc]
@@ -543,9 +551,14 @@ def analyze(package: bytes, provisioning: Provisioning) -> Analysis:
 
 
 def analyze_fixed(package: bytes, provisioning: Provisioning, *,
-                  sleep: SleepContract | None = None) -> Analysis:
+                  sleep: SleepContract | None = None, typed: bool = False) -> Analysis:
     """Host fixed-machine analysis; does not validate C wrapper/user identity."""
     entries = _validate_provisioning(provisioning)
+    if typed:
+        _config(sleep is None and len(entries) == 1 and entries[0].id == TYPED_ENTRY_ID
+                and entries[0].profile == Profile.THREAD and len(entries[0].signature.results) <= 1,
+                "typed machine requires thread body 1 with at most one result and no sleep")
+        return _analyze(package, provisioning, fixed=True, typed=True)
     _config(len(entries) == 1 and
             entries[0].signature == Signature((Type.U32,), (Type.U32,)),
             "fixed machine requires one u32 -> u32 signature")
@@ -559,15 +572,15 @@ def analyze_fixed(package: bytes, provisioning: Provisioning, *,
     return _analyze(package, provisioning, fixed=True, sleep=sleep)
 
 
-def _analyze(package, provisioning, *, fixed=False, sleep=None):
+def _analyze(package, provisioning, *, fixed=False, sleep=None, typed=False):
     expected_entries = _validate_provisioning(provisioning)
     if len(package) > provisioning.package_bytes:
         _fail(Outcome.PACKAGE_CAPACITY, "package exceeds provisioned byte limit")
     if len(package) < 50 or package[:4] != b"BVMP":
         _fail(Outcome.FORMAT, "short header or wrong magic")
     version = package[4]
-    if (version not in ((1, 2) if fixed and sleep is not None else (1,)) or
-            package[5] != 0):
+    versions = (TYPED_PACKAGE_VERSION,) if typed else ((1, 2) if sleep is not None else (1,))
+    if version not in versions or package[5] != 0:
         _fail(Outcome.VERSION, "unsupported package or ISA version")
     entry_count, slot_count, import_count, code_bytes = (
         _u16(package, 6), _u16(package, 8), _u16(package, 10), _u16(package, 12))
@@ -599,6 +612,7 @@ def _analyze(package, provisioning, *, fixed=False, sleep=None):
                               Signature(all_types[:argc], all_types[argc:])))
         previous_id, pos = ident, pos + 13 + argc + resultc
     slot_types: list[Type] = []
+    slot_bits: list[int] = []
     for _ in range(slot_count):
         if pos + 5 > metadata_end:
             _fail(Outcome.FORMAT, "truncated slot")
@@ -610,6 +624,8 @@ def _analyze(package, provisioning, *, fixed=False, sleep=None):
         if typ == Type.BOOL and bits > 1:
             _fail(Outcome.FORMAT, "noncanonical bool slot initializer")
         slot_types.append(typ)
+        if typed:
+            slot_bits.append(bits)
         pos += 5
     imports: list[_Native] = []
     previous_id = 0
@@ -630,8 +646,9 @@ def _analyze(package, provisioning, *, fixed=False, sleep=None):
         _fail(Outcome.FORMAT, "metadata or code slices do not partition package")
 
     if fixed and len(entries) == 1 and len(expected_entries) == 1:
-        # Fixed matching uses wire ID/profile with the trusted fixed signature.
-        expected_entries = (EntryContract(entries[0].id, entries[0].profile,
+        # The wire profile is checked after structure; v3 fixes the ID too.
+        expected_id = TYPED_ENTRY_ID if typed else entries[0].id
+        expected_entries = (EntryContract(expected_id, entries[0].profile,
                             expected_entries[0].signature, expected_entries[0].fuel_limit),)
     if (interface_id != provisioning.interface_id or
             tuple((e.id, e.profile, e.signature) for e in entries) !=
@@ -648,6 +665,10 @@ def _analyze(package, provisioning, *, fixed=False, sleep=None):
         _fail(Outcome.INTERFACE, "compatibility fingerprint mismatch")
     if not fixed and any(n.id not in provisioning.grants for n in imports):
         _fail(Outcome.CAPABILITY, "native import is not granted")
+    read_only = len(entries[0].signature.args) if typed else 0
+    if typed and (tuple(slot_types[:read_only]) != entries[0].signature.args or
+                  any(slot_bits[:read_only])):
+        _fail(Outcome.FORMAT, "missing or invalid argument slot prefix")
     if len(slot_types) > provisioning.data_cells:
         _fail(Outcome.DATA_CAPACITY, "insufficient persistent data cells")
     if len(imports) > provisioning.binding_slots:
@@ -663,7 +684,7 @@ def _analyze(package, provisioning, *, fixed=False, sleep=None):
     offset = code_start
     for entry in entries:
         code = package[offset:offset + entry.length]
-        decoded = _decode(code, tuple(slot_types), tuple(imports), entry.id)
+        decoded = _decode(code, tuple(slot_types), tuple(imports), entry.id, read_only)
         # Quota is checked before structural analysis and using arbitrary precision.
         quota = 2 * entry.length + len(decoded) * (4 + entry.stack_claim) + entry.stack_claim
         slices.append((entry, offset, code, decoded, {}, quota))
@@ -691,7 +712,7 @@ def _analyze(package, provisioning, *, fixed=False, sleep=None):
                       entry.id)
     reports: list[EntryAnalysis] = []
     for entry, start, _code, decoded, edges, quota in slices:
-        peak, fuel = _flow(entry, decoded, edges, tuple(slot_types), tuple(imports))
+        peak, fuel = _flow(entry, decoded, edges, tuple(slot_types), tuple(imports), typed=typed)
         if entry.stack_claim != peak:
             _fail(Outcome.STACK_CLAIM, "stack claim differs from computed peak", entry.id)
         if entry.fuel_claim != fuel:

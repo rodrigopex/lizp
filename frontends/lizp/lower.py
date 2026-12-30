@@ -112,6 +112,7 @@ class _Binding:
     name: str | FreshIdentity
     type: _Type
     span: Span
+    read_only: bool = False
 
 
 @dataclass
@@ -216,18 +217,18 @@ def split_behavior_constants(forms):
     return constants, remaining
 
 
-def _type_name(node, enclosing):
+def _type_name(node, enclosing, package_label):
     span = _span(node, enclosing)
     if isinstance(node, Symbol):
         key = builtin(node.name)
         if key in TYPE_NAMES:
             return TYPE_NAMES[key]
         if key and key.split(".")[0] in DEFERRED_TYPES:
-            raise Diagnostic(f"type {node.name} is unsupported in package v1", span)
-    raise Diagnostic("expected package v1 type: bool, i32, u32, or void result", span)
+            raise Diagnostic(f"type {node.name} is unsupported in {package_label}", span)
+    raise Diagnostic(f"expected {package_label} type: bool, i32, u32, or void result", span)
 
 
-def _routine(params, forms, span):
+def _routine(params, forms, span, package_label, *, read_only=False):
     params_span = _span(params, span)
     if not isinstance(params, ListNode):
         raise Diagnostic("expected a parameter list", params_span)
@@ -240,7 +241,7 @@ def _routine(params, forms, span):
             if len(row.items) != 2:
                 raise Diagnostic("expected (parameter type)", row_span)
             node, annotation = row.items
-            typ = _type_name(annotation, row_span)
+            typ = _type_name(annotation, row_span, package_label)
             if typ is None:
                 raise Diagnostic("void is not a parameter type", _span(annotation, row_span))
             inferred = _fixed(typ)
@@ -250,12 +251,12 @@ def _routine(params, forms, span):
         name_span = _span(node, row_span)
         if name in bindings:
             raise Diagnostic("duplicate parameter", name_span)
-        bindings[name] = _Binding(name, inferred, name_span)
+        bindings[name] = _Binding(name, inferred, name_span, read_only)
     annotation = _INFER
     if forms and sym(forms[0], ":returns"):
         if len(forms) < 2:
             raise Diagnostic("missing :returns type", _span(forms[0], span))
-        annotation, forms = _type_name(forms[1], span), forms[2:]
+        annotation, forms = _type_name(forms[1], span, package_label), forms[2:]
     return _Routine(tuple(bindings.values()), annotation, forms, span)
 
 
@@ -263,6 +264,7 @@ class _Compiler:
     def __init__(self, scope, interface, warnings, constants):
         self.scope = scope
         self.interface = interface
+        self.package_label = "package v3" if interface.argument_slots else "package v1"
         self.warnings = warnings
         self.constants: Mapping[str, static_eval.ConstantExport] = constants
         self.state: dict[str, _Binding] = {}
@@ -270,6 +272,7 @@ class _Compiler:
         self.functions: dict[str, _Routine] = {}
         self.slots: list[Slot] = []
         self.state_indices: dict[_Binding, int] = {}
+        self.argument_indices: dict[_Binding, int] = {}
         self.depth = 0
         self.emitted = 0
         self.lowering_work = 0
@@ -280,8 +283,8 @@ class _Compiler:
         for decl in form.items[2:]:
             op = head(decl)
             if op == "on":
-                raise Diagnostic("event entries and structured fields are unsupported in package v1",
-                                 decl.span)
+                raise Diagnostic(f"event entries and structured fields are unsupported in "
+                                 f"{self.package_label}", decl.span)
             if op in ("defvar", "defun", "defentry"):
                 if len(decl.items) < 3:
                     raise Diagnostic(f"malformed {op} declaration", decl.span)
@@ -295,13 +298,15 @@ class _Compiler:
                     variables.append((name, decl))
                 else:
                     table = self.functions if op == "defun" else named
-                    table[name] = _routine(decl.items[2], decl.items[3:], decl.span)
+                    table[name] = _routine(decl.items[2], decl.items[3:], decl.span, self.package_label,
+                                           read_only=op == "defentry" and
+                                           self.interface.argument_slots)
             elif op == "defentry-default":
                 if defaults is not None:
                     raise Diagnostic("duplicate default entry", decl.span)
                 if len(decl.items) < 2:
                     raise Diagnostic("expected default entry parameter list", decl.span)
-                defaults = _routine(decl.items[1], decl.items[2:], decl.span)
+                defaults = _routine(decl.items[1], decl.items[2:], decl.span, self.package_label)
                 if defaults.params:
                     raise Diagnostic("default entry cannot take arguments", decl.span)
             else:
@@ -322,6 +327,12 @@ class _Compiler:
             show = lambda names: ", ".join(sorted(n if n is not None else "<default>" for n in names))
             raise Diagnostic(f"fixture entry bindings differ: missing [{show(missing)}], "
                              f"extra [{show(extra)}]", form.span)
+        if self.interface.argument_slots:
+            if len(named) != 1 or defaults is not None:
+                raise Diagnostic("argument slots require one named body", form.span)
+            for param in next(iter(named.values())).params:
+                typ = param.type.concrete(param.span)
+                self.argument_indices[param] = self.slot(Cell(typ, 0), None, param.span)
         for name, decl in variables:
             self._state_slot(name, decl)
         # Validate private definitions even when they are never called.
@@ -343,7 +354,7 @@ class _Compiler:
             raise Diagnostic("expected (defvar name initializer [:type type])", decl.span)
         allowed = _SCALARS
         if len(args) == 5:
-            typ = _type_name(args[4], decl.span)
+            typ = _type_name(args[4], decl.span, self.package_label)
             if typ is None:
                 raise Diagnostic("void is not a persistent cell type", _span(args[4], decl.span))
             allowed = frozenset((typ,))
@@ -358,7 +369,7 @@ class _Compiler:
 
     def slot(self, cell, name, span):
         if len(self.slots) >= 65535:
-            raise Diagnostic("package v1 slot count exceeded", span)
+            raise Diagnostic(f"{self.package_label} slot count exceeded", span)
         self.slots.append(Slot(cell, name, span))
         return len(self.slots) - 1
 
@@ -406,7 +417,8 @@ class _Compiler:
         if isinstance(node, (Symbol, Fresh)):
             name = node.name if isinstance(node, Symbol) else node.identity
             if isinstance(name, str) and name.startswith("&"):
-                raise Diagnostic("runtime references/handles are unsupported in package v1", span)
+                raise Diagnostic(f"runtime references/handles are unsupported in {self.package_label}",
+                                 span)
             if initializer and name in self.state_names and name not in env:
                 raise Diagnostic("state reads are not allowed in a persistent initializer", span)
             if name in env:
@@ -472,6 +484,8 @@ class _Compiler:
                 raise Diagnostic("unknown assignment target", target_span)
             binding = env[name]
             _record_local(args[0], binding)
+            if binding.read_only:
+                raise Diagnostic(f"cannot assign to read-only machine argument: {name}", target_span)
             value = child(args[1])
             value.type.equal(binding.type, value.span)
             return _Expr("setf", binding.type, span, (value,), (binding, target_span))
@@ -518,7 +532,8 @@ class _Compiler:
         if op in CORE:
             raise Diagnostic(f"{op} is unsupported here in the scalar frontend", span)
         if op.startswith("&"):
-            raise Diagnostic("runtime references/handles are unsupported in package v1", span)
+            raise Diagnostic(f"runtime references/handles are unsupported in {self.package_label}",
+                             span)
         if initializer:
             raise Diagnostic("calls are not allowed in a persistent initializer", span)
         if op in self.functions:
@@ -600,11 +615,13 @@ class _Emitter:
         self.inline: tuple[Span, ...] = ()
 
     def entry(self, routine):
-        locals_ = self._locals(routine.params)
-        # Entry arguments already occupy the stack, bottom to top. STORE
-        # consumes the top first. The body cannot read until all are stored.
-        for param in reversed(routine.params):
-            self._emit(Op.STORE, param.span, locals_[param])
+        if self.compiler.interface.argument_slots:
+            locals_ = self.compiler.argument_indices
+        else:
+            locals_ = self._locals(routine.params)
+            # Legacy entry arguments already occupy the stack, bottom to top.
+            for param in reversed(routine.params):
+                self._emit(Op.STORE, param.span, locals_[param])
         self._expr(routine.body, ChainMap(locals_))
         self._emit(Op.HALT, routine.span)
         signature = tuple(param.type.concrete(param.span) for param in routine.params)

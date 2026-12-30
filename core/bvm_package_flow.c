@@ -19,6 +19,7 @@ static enum bvm_package_admission decode_all(const struct bvm_verified_package *
     struct bvm_entry_cursor cursor = bvm_package_entries(view);
     for (size_t i = 0; i < view->private_entry_count; ++i) {
         const struct bvm_package_entry entry = bvm_package_next_entry(&cursor);
+        const size_t read_only = bvm_package_is_typed(view) ? entry.signature.argc : 0u;
         uint16_t count = 0u;
         for (size_t pc = 0; pc < entry.length; ++count) {
             const uint8_t op = entry.code[pc];
@@ -30,6 +31,7 @@ static enum bvm_package_admission decode_all(const struct bvm_verified_package *
             if ((op == BVM_OP_PUSH && !bvm_cell_valid(operand[0], bvm_read_u32(operand + 1))) ||
                 ((op == BVM_OP_LOAD || op == BVM_OP_STORE) &&
                  bvm_read_u16(operand) >= view->private_slot_count) ||
+                (op == BVM_OP_STORE && bvm_read_u16(operand) < read_only) ||
                 (op == BVM_OP_NATIVE && bvm_read_u16(operand) >= view->private_import_count)) {
                 return BVM_PACKAGE_CODE;
             }
@@ -250,7 +252,7 @@ static enum bvm_package_admission transfer(const struct bvm_verified_package *vi
 static enum bvm_package_admission verify_shapes(const struct bvm_verified_package *view,
                                                   const struct bvm_package_entry *entry, uint8_t *scratch)
 {
-    const size_t argc = entry->signature.argc;
+    const size_t argc = bvm_package_is_typed(view) ? 0u : entry->signature.argc;
     const size_t resultc = entry->signature.resultc;
     if (argc > entry->stack) {
         return BVM_PACKAGE_STACK_CLAIM;
@@ -289,7 +291,8 @@ static enum bvm_package_admission verify_shapes(const struct bvm_verified_packag
         const size_t next = pc + bvm_instruction_width(op);
         if (op == BVM_OP_HALT) {
             if (depth != resultc ||
-                (depth != 0u && memcmp(work.top, entry->signature.types + argc, depth) != 0)) {
+                (depth != 0u &&
+                 memcmp(work.top, entry->signature.types + entry->signature.argc, depth) != 0)) {
                 return BVM_PACKAGE_STACK_SHAPE;
             }
             if (path > longest) {

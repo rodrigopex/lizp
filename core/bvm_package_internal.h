@@ -17,7 +17,14 @@ enum bvm_status bvm_exec_entry(struct bvm_package_instance *instance,
 enum bvm_status bvm_exec_machine(struct bvm_package_instance *instance,
                                  enum bvm_call_context context);
 
+/* Only for a verified v3 view after the wrapper has checked readiness,
+ * context and the entire call frame. No argument cells enter the stack. */
+enum bvm_status bvm_exec_typed_machine(struct bvm_package_instance *instance,
+                                       const uint32_t *args, uint32_t *result);
+
 enum {
+    BVM_PACKAGE_TYPED_VERSION = 3,
+    BVM_PACKAGE_MACHINE_ENTRY_ID = 1,
     BVM_PACKAGE_HEADER_SIZE = 50,
     BVM_PACKAGE_ENTRY_PREFIX = 13,
     BVM_PACKAGE_SLOT_SIZE = 5,
@@ -75,9 +82,21 @@ enum bvm_package_admission bvm_package_verify_machine(
     const struct bvm_package_storage *storage, uint8_t *scratch, size_t scratch_size,
     uint16_t fuel_ceiling, struct bvm_signature signature);
 
+bool bvm_package_typed_signature_valid(struct bvm_signature signature);
+enum bvm_package_admission bvm_package_verify_typed_machine(
+    struct bvm_verified_package *out, const uint8_t *bytes, size_t size,
+    const struct bvm_package_authority *authority,
+    const struct bvm_package_storage *storage, uint8_t *scratch, size_t scratch_size,
+    uint16_t fuel_ceiling, struct bvm_signature signature);
+
 static inline size_t bvm_signature_size(struct bvm_signature sig)
 {
     return (size_t)sig.argc + sig.resultc;
+}
+
+static inline bool bvm_package_is_typed(const struct bvm_verified_package *view)
+{
+    return view->private_bytes[4] == BVM_PACKAGE_TYPED_VERSION;
 }
 
 static inline struct bvm_entry_cursor bvm_package_entries(const struct bvm_verified_package *view)

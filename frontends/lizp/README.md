@@ -100,6 +100,35 @@ selects the library; `(import std)` makes it available in the source.
 The [Zephyr sleep binding](../../samples/zephyr/msleep/README.md) requires
 an explicit sleep contract, package v2 and dedicated init/run functions.
 
+### Typed thread machine signatures
+
+Use `:args` **instead of** `:input` in both declarations to opt into v3:
+
+```lisp
+(vm-trait selector :id 9303 :args (bool i32 i32) :result i32)
+
+(behavior select-value :requires selector :args ((take-left bool) (left i32) (right i32))
+  (if take-left left right))
+```
+
+Arguments are ordered `bool`, `i32` or `u32` scalars, 0..255. Use `:args ()`
+for no arguments, `:result void` for no result, and ordinary nonempty body
+syntax (for example `(progn)` for a no-op). A void body discards its last
+value. The type annotation on each parameter must match the corresponding
+trait type exactly; names are local and do not affect package identity.
+Parameters are read-only, including in macro expansions. A `let` binding or
+private function parameter with the same name is a different binding.
+The VM supplies the arguments in data cells; the operand stack starts empty.
+Sleep and blocking native grants are not supported in the typed profile.
+
+Use the same `--emit vm` and `--emit package` commands as above. A typed
+behavior defaults to package v3 and accepts `:package-version 3` explicitly.
+The generated C header declares the signature and a function
+`bvm_machine_NAME_invoke(context, args..., result_ptr)`, with the last
+parameter omitted for `void`. Use `bvm_init()` on the generated machine.
+The [host example](../../samples/host/typed_machine/README.md) covers this
+API and package replacement.
+
 ## Compile a replacement against a public machine contract
 
 The trait path already compiles without C headers, but it does not constrain
@@ -134,6 +163,9 @@ thread-mode `u32` to `u32` machines using package v1, not sealed or
 sleep-enabled machines. Firmware still independently verifies replacements.
 See the [specification](../../spec/lizp-machine-contract-v1.md) and
 [runnable host sample](../../samples/host/machine_contract/README.md).
+For a v3 typed machine the export is
+[machine contract v2](../../spec/lizp-machine-contract-v2.md); the same
+commands apply and the replacement specifies its `:args` bindings.
 
 ## Static configuration header
 

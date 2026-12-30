@@ -90,6 +90,28 @@ independent package compilation for an already-linked machine. No update
 transport, package authentication, durable storage, rollback or state
 migration is provided.
 
+### Typed thread machines
+
+Choose `:args` in a trait and its behavior instead of the legacy `:input`
+option to use [package v3](spec/package-v3.md). A machine has one thread body,
+zero to 255 `bool`, `i32` or `u32` inputs, and either one scalar result or none.
+For generated machines, use `bvm_init()` and `bvm_machine_NAME_invoke()` with
+the actual call context and ordinary C values. For caller provisioning, use
+`bvm_vm_init_typed()` and `bvm_vm_invoke()`; the latter takes the complete call
+signature and untagged cells. No entry selection, dummy input, or staged result.
+
+The verified argument prefix uses data cells and is refreshed on every call.
+Bytecode can read it but cannot write it. The operand stack starts empty.
+Preflight failures do not execute code or modify caller output. Execution
+faults preserve prior stores and native effects but publish no result.
+Replacement still verifies before activating the candidate. No sleep,
+structured inputs, object locations or borrowed storage are introduced.
+
+[Machine contract v2](spec/lizp-machine-contract-v2.md) exports the signature,
+grants and limits of a replaceable typed machine. See the
+[typed machine sample](samples/host/typed_machine/README.md) for an
+independent replacement build and an example C call.
+
 ## Language, encoding and admission
 
 The [language reference](frontends/lizp/README.md#evaluation-and-typing)

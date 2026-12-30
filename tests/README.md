@@ -34,6 +34,16 @@ cmake --build build/host --target bvm_machine_contract_sample
 ctest --test-dir build/host --output-on-failure -R 'machine_contract'
 ```
 
+The [typed machine sample](../samples/host/typed_machine/README.md) repeats
+independent replacement for package v3. It compares Python and C admission
+on packages with invalid types, arity, argument locations, flow and capacities,
+and checks preflight, runtime faults and state retention.
+
+```sh
+cmake --build build/host --target bvm_typed_machine_sample bvm_typed_tick_test
+ctest --test-dir build/host --output-on-failure -R 'typed_machine'
+```
+
 For `lizp_lsp` and `lizp_lsp_composition`, configure with
 `-DBVM_LSP_PYTHON=/path/to/venv/bin/python3`, using an environment with the
 [server dependencies](../frontends/lizp/lsp/requirements.txt). Without

@@ -1,7 +1,8 @@
-"""Public machine contract v1: data only, with no firmware binding information."""
+"""Public machine contracts: data only, with no firmware binding information."""
 
 from dataclasses import dataclass, replace
 from pathlib import Path
+from tools.bvm_package import TYPED_PACKAGE_VERSION
 
 from . import facts as _facts
 from .macros import head
@@ -9,7 +10,8 @@ from .native_build import (
     ManifestError, NativeGrant, Output, _symbol, _uint, native_namespace_conflict,
     parse_binding_forms, parse_native_grant, planned_path_alias, read_source,
 )
-from .options import VM_LIMITS
+from .ir import Effects
+from .options import VM_LIMITS, vm_limits
 from .reader import Diagnostic, ListNode, Span, invalid_utf8, read
 from .trait_build import (
     MACHINE_ENTRY_ID, Trait, _name, _options, add_trait_libraries, compile_trait_behavior,
@@ -19,10 +21,8 @@ from .vm_build import Machine, machine_name, machine_requirements
 
 
 CONTRACT_FILE = "machine-contract.lizp"
-_VERSION = 1
-_PACKAGE_VERSION = 1
 _FIELDS = frozenset((":version", ":package-version", ":trait", ":interface-id",
-                     ":entry-id", ":profile", ":input", ":result", *VM_LIMITS))
+                     ":entry-id", ":profile", ":result", *VM_LIMITS))
 _NATIVE_FIELDS = frozenset((":id", ":args", ":returns", ":effects"))
 
 
@@ -63,16 +63,20 @@ def _native_line(row: NativeGrant):
 
 def export_contract(machine: Machine) -> Output:
     """Project the public contract from the exact machine used to generate C."""
+    version = 2 if machine.typed else 1
     if machine.sealed or machine.sleep is not None:
-        raise Diagnostic("machine contract v1 requires a replaceable machine without sleep",
+        raise Diagnostic(f"machine contract v{version} requires a replaceable machine without sleep",
                          machine.span)
     entry, = machine.manifest.entries
-    lines = [f"(machine-contract {machine.name} :version {_VERSION}"
-             f" :package-version {_PACKAGE_VERSION}",
+    args = (f":args ({' '.join(t.value for t in entry.args)})"
+            if machine.typed else f":input {entry.args[0].value}")
+    result = entry.results[0].value if entry.results else "void"
+    package_version = TYPED_PACKAGE_VERSION if machine.typed else 1
+    lines = [f"(machine-contract {machine.name} :version {version}"
+             f" :package-version {package_version}",
              f"  :trait {machine.trait_name} :interface-id {machine.manifest.interface_id}"
              f" :entry-id {entry.id}",
-             f"  :profile {entry.profile.name.lower()} :input {entry.args[0].value}"
-             f" :result {entry.results[0].value}"]
+             f"  :profile {entry.profile.name.lower()} {args} :result {result}"]
     lines.extend(f"  {key} {machine.limits[key]}" for key in VM_LIMITS)
     libraries: dict[str, list[NativeGrant]] = {}
     for row in sorted(machine.manifest.natives, key=lambda row: row.native.id):
@@ -137,18 +141,26 @@ def read_contract(path) -> MachineContract:
         raise Diagnostic("expected only one machine-contract form", forms[1].span)
     form = forms[0]
     machine_name(form.items[1])
-    fields, children = _options(form.items[2:], _FIELDS, _FIELDS, form)
-    for key, expected in ((":version", _VERSION), (":package-version", _PACKAGE_VERSION),
+    fields, children = _options(form.items[2:], _FIELDS | {":input", ":args"}, _FIELDS, form)
+    version = _uint(fields[":version"], 2, ":version", 1)
+    typed = version == 2
+    for key, expected in ((":package-version", TYPED_PACKAGE_VERSION if typed else 1),
                           (":entry-id", MACHINE_ENTRY_ID)):
         _uint(fields[key], expected, key, expected)
+    parameter_key, other_key = (":args", ":input") if typed else (":input", ":args")
+    if other_key in fields:
+        raise Diagnostic(f"unknown or duplicate declaration option: {other_key}",
+                         fields[other_key].span)
+    if parameter_key not in fields:
+        raise Diagnostic(f"machine-contract requires {parameter_key}", form.span)
     if _symbol(fields[":profile"], "thread profile") != "thread":
         raise Diagnostic("machine contract requires the thread profile", fields[":profile"].span)
     name = _name(fields[":trait"], "trait name")
-    limits = {key: (_uint(fields[key], maximum, key, minimum), fields[key].span)
-              for key, (maximum, minimum) in VM_LIMITS.items()}
     binding_forms = trait_binding_forms(form.span, fields[":interface-id"],
-                                        fields[":input"], fields[":result"])
+                                        fields[parameter_key], fields[":result"], typed=typed)
     manifest, _ = parse_binding_forms("", binding_forms)
+    limits = {key: (_uint(fields[key], maximum, key, minimum), fields[key].span)
+              for key, (maximum, minimum) in vm_limits(typed, len(manifest.entries[0].args)).items()}
 
     libraries, custom = [], []
     for child in children:
@@ -157,11 +169,15 @@ def read_contract(path) -> MachineContract:
         else:
             custom.append(child)
     grants = _read_grants(custom)
+    if typed:
+        for row, span, _ in grants.values():
+            if row.native.effects is Effects.MAY_BLOCK:
+                raise Diagnostic("typed machine contracts cannot grant blocking natives", span)
     if conflict := native_namespace_conflict(grants):
         raise Diagnostic(f"native export conflicts with namespace: {conflict}", grants[conflict][2])
     manifest = replace(manifest, natives=tuple(row for row, _, _ in grants.values()))
     selection = ListNode(tuple(child.items[1] for child in libraries), form.span)
-    manifest, _ = add_trait_libraries(manifest, selection, public=True)
+    manifest, _ = add_trait_libraries(manifest, selection, contract_version=version)
 
     # Library selection is explicit and the supplied descriptors must match
     # the maintained library exactly; do not infer any additional grants.
@@ -187,14 +203,14 @@ def read_contract(path) -> MachineContract:
         for row in manifest.natives:
             _, span, name_span = grants[row.native.name]
             recorder.native(row, span, name_span)
-    return MachineContract(Trait(name, manifest), limits)
+    return MachineContract(Trait(name, manifest, typed=typed), limits)
 
 
 def analyze_contract(source, *, contract_path, behavior_name=None, tier="builtins"):
     contract = read_contract(contract_path)
     compiled, warnings = compile_trait_behavior(
         source, contract.trait, behavior_name=behavior_name, tier=tier,
-        required_package_version=_PACKAGE_VERSION)
+        required_package_version=TYPED_PACKAGE_VERSION if contract.trait.typed else 1)
     for key, required in machine_requirements(compiled).items():
         limit, span = contract.limits[key]
         if required > limit:

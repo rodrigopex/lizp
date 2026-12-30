@@ -1,21 +1,21 @@
 """Host-only portable behavior selection over the existing package pipeline."""
 
 from dataclasses import dataclass, replace
-from tools.bvm_package import SleepContract, validate_sleep_contract
+from tools.bvm_package import SleepContract, TYPED_PACKAGE_VERSION, validate_sleep_contract
 
 from . import facts as _facts
 from .lower import split_behavior_constants
 from .macros import head
 from .native_build import (
     Manifest, ManifestError, NativeDescriptor, NativeGrant, _report_json, _symbol, _uint, _unqualified,
-    Output, parse_binding_forms, read_source, _source_signatures, write_outputs,
+    Output, parse_binding_forms, read_source, scalar_type, _source_signatures, write_outputs,
 )
 from .native_libraries import LIBRARIES
 from .options import (
     BEHAVIOR_OPTIONS, BEHAVIOR_REQUIRED, MSLEEP_OPTIONS, PACKAGE_VERSIONS, TRAIT_OPTIONS,
     TRAIT_REQUIRED,
 )
-from .ir import Scalar
+from .ir import Effects
 from .package import CompiledPackage, emit_package
 from .reader import Diagnostic, ListNode, Literal, Span, Symbol, read
 from .vm_build import _form
@@ -26,6 +26,7 @@ class Trait:
     name: str
     manifest: Manifest[NativeGrant]
     sleep: SleepContract | None = None
+    typed: bool = False
 
 
 MACHINE_ENTRY_ID = 1
@@ -60,21 +61,26 @@ def _options(items, allowed, required, owner):
     return fields, children
 
 
-def trait_binding_forms(span, interface_id, input_type, result_type):
+def trait_binding_forms(span, interface_id, input_type, result_type, *, typed=False):
     """Shared fixed machine signature; synthesize only the lowering fixture."""
     _uint(interface_id, 0xFFFFFFFF, "interface ID", 1)
-    for node in (input_type, result_type):
-        if _symbol(node, "u32") not in ("u32", "type.u32"):
-            raise Diagnostic("trait contract supports only u32 input and result", node.span)
+    if not typed:
+        for node in (input_type, result_type):
+            if _symbol(node, "u32") not in ("u32", "type.u32"):
+                raise Diagnostic("trait contract supports only u32 input and result", node.span)
+    else:
+        if not isinstance(input_type, ListNode) or len(input_type.items) > 255:
+            raise Diagnostic(":args requires a list with at most 255 scalar types", input_type.span)
+    args = input_type if typed else ListNode((input_type,), span)
     return (
         _form(span, "interface", interface_id),
         _form(span, "entry-abi", Symbol("machine_run", span), Literal(MACHINE_ENTRY_ID, span),
-              ListNode((input_type,), span), result_type, Symbol("thread", span)),
+              args, result_type, Symbol("thread", span)),
         _form(span, "behavior", Symbol("machine_body", span)),
     )
 
 
-def add_trait_libraries(manifest, selection, *, public=False):
+def add_trait_libraries(manifest, selection, *, contract_version=None):
     if not isinstance(selection, ListNode):
         raise Diagnostic(":libraries requires a list of library names", selection.span)
     selected = set()
@@ -86,8 +92,8 @@ def add_trait_libraries(manifest, selection, *, public=False):
         library = _name(item, "library name")
         if library not in LIBRARIES or library in selected:
             raise Diagnostic(f"unknown or duplicate library: {library}", item.span)
-        if public and library == "zephyr":
-            raise Diagnostic("machine contract v1 does not support the zephyr sleep library",
+        if contract_version is not None and library == "zephyr":
+            raise Diagnostic(f"machine contract v{contract_version} does not support the zephyr sleep library",
                              item.span)
         if library in roots:
             raise Diagnostic(f"library namespace conflicts with native declarations: {library}",
@@ -103,7 +109,7 @@ def add_trait_libraries(manifest, selection, *, public=False):
                                  item.span)
             ids.add(row.native.id)
             names.add(row.native.name)
-            combined.append(NativeGrant(row.native, library=library) if public else row)
+            combined.append(NativeGrant(row.native, library=library) if contract_version else row)
     if len(combined) > 0xFFFF:
         raise Diagnostic("package mode supports at most 65535 native declarations",
                          selection.span)
@@ -123,7 +129,12 @@ def read_trait(path):
     if (recorder := _facts.active()) is not None:
         recorder.traits[name] = form.items[1].span
     fields, natives = _options(form.items[2:], TRAIT_OPTIONS, TRAIT_REQUIRED, form)
-    contract = trait_binding_forms(form.span, fields[":id"], fields[":input"], fields[":result"])
+    parameters = _parameter_option(form, fields)
+    typed = parameters == ":args"
+    if typed and ":msleep" in fields:
+        raise Diagnostic("typed machine traits do not support :msleep", fields[":msleep"].span)
+    contract = trait_binding_forms(form.span, fields[":id"], fields[parameters], fields[":result"],
+                                   typed=typed)
     for native in natives:
         if head(native) != "defnative":
             raise Diagnostic("vm-trait permits only keyword defnative declarations", native.span)
@@ -141,6 +152,13 @@ def read_trait(path):
     selected = set()
     if ":libraries" in fields:
         manifest, selected = add_trait_libraries(manifest, fields[":libraries"])
+    if typed:
+        if "zephyr" in selected:
+            raise Diagnostic("typed machine traits cannot grant the zephyr sleep library",
+                             fields[":libraries"].span)
+        for row, node in zip(manifest.natives, natives):
+            if row.native.effects is Effects.MAY_BLOCK:
+                raise Diagnostic("typed machine traits cannot grant blocking natives", node.span)
     if ("zephyr" in selected) != (":msleep" in fields):
         raise Diagnostic(":libraries (zephyr) and :msleep must occur together", form.span)
     sleep = None
@@ -162,7 +180,35 @@ def read_trait(path):
     if (recorder := _facts.active()) is not None:
         for descriptor in manifest.natives:
             recorder.native(descriptor)
-    return Trait(name, manifest, sleep)
+    return Trait(name, manifest, sleep, typed)
+
+
+def _parameter_option(form, fields):
+    if ":args" in fields:
+        if ":input" in fields:
+            raise Diagnostic(":args and :input are mutually exclusive", fields[":args"].span)
+        return ":args"
+    if ":input" not in fields:
+        raise Diagnostic(f"{head(form)} requires :input or :args", form.span)
+    return ":input"
+
+
+def _typed_behavior_args(node, expected):
+    if not isinstance(node, ListNode):
+        raise Diagnostic(":args requires a list of (name type) parameters", node.span)
+    if len(node.items) != len(expected):
+        raise Diagnostic(f"behavior requires {len(expected)} parameter(s), got {len(node.items)}",
+                         node.span)
+    for row, typ in zip(node.items, expected):
+        if not isinstance(row, ListNode) or len(row.items) != 2:
+            raise Diagnostic("expected (name type) machine parameter", row.span)
+        name, annotation = row.items
+        _name(name, "machine parameter name")
+        actual = scalar_type(annotation)
+        if actual != typ:
+            raise Diagnostic(f"machine parameter {name.name} requires {typ.value}, got {actual.value}",
+                             annotation.span)
+    return node
 
 
 def compile_trait_behavior(source, trait, *, behavior_name=None, tier="builtins",
@@ -183,14 +229,16 @@ def compile_trait_behavior(source, trait, *, behavior_name=None, tier="builtins"
         if name in behaviors:
             raise Diagnostic(f"duplicate behavior name: {name}", form.items[1].span)
         fields, body = _options(form.items[2:], BEHAVIOR_OPTIONS, BEHAVIOR_REQUIRED, form)
+        parameters = _parameter_option(form, fields)
         if ":package-version" in fields:
             version = fields[":package-version"]
             if (not isinstance(version, Literal) or type(version.value) is not int or
                     version.value not in PACKAGE_VERSIONS):
-                raise Diagnostic(":package-version requires integer literal 1 or 2", version.span)
+                raise Diagnostic(":package-version requires integer literal 1, 2 or 3", version.span)
         _name(fields[":requires"], "required trait")
-        _name(fields[":input"], "input binding")
-        behaviors[name] = (form, fields, body)
+        if parameters == ":input":
+            _name(fields[":input"], "input binding")
+        behaviors[name] = (form, fields, body, parameters)
     location = source_forms[0].span if source_forms else Span(str(source), 0, 0, 1, 1)
     if not behaviors:
         raise Diagnostic("portable source requires at least one behavior", location)
@@ -203,13 +251,17 @@ def compile_trait_behavior(source, trait, *, behavior_name=None, tier="builtins"
     behavior_name = behavior_name.lower()
     if behavior_name not in behaviors:
         raise Diagnostic(f"unknown behavior: {behavior_name}", location)
-    form, fields, body = behaviors[behavior_name]
-    version = fields[":package-version"].value if ":package-version" in fields else 1
+    form, fields, body, parameters = behaviors[behavior_name]
+    version = fields[":package-version"].value if ":package-version" in fields else (
+        TYPED_PACKAGE_VERSION if parameters == ":args" else 1)
     if required_package_version is not None and version != required_package_version:
         raise Diagnostic(f"machine contract requires package v{required_package_version}",
                          fields.get(":package-version", form).span)
     if version == 2 and trait.sleep is None:
         raise Diagnostic("package v2 requires an msleep-enabled trait", form.span)
+    if trait.typed != (parameters == ":args") or trait.typed != (version == TYPED_PACKAGE_VERSION):
+        raise Diagnostic("package v3 requires :args in both behavior and trait; "
+                         "legacy machines use :input and package v1/v2", fields[parameters].span)
     # Namespace directives are file-wide, but the normal expander registers
     # macros sequentially. Later definitions cannot rewrite an earlier body.
     trailing = tuple(directive for directive in prelude
@@ -248,10 +300,15 @@ def compile_trait_behavior(source, trait, *, behavior_name=None, tier="builtins"
     while entry_name in names:
         suffix += 1
         entry_name = f"machine_run_{suffix}"
-    param, span = fields[":input"], form.span
-    args = ListNode((ListNode((param, Symbol("u32", param.span)), param.span),), param.span)
+    param, span = fields[parameters], form.span
+    descriptor, = trait.manifest.entries
+    args = (_typed_behavior_args(param, descriptor.args) if trait.typed else
+            ListNode((ListNode((param, Symbol("u32", param.span)), param.span),), param.span))
+    result_name = descriptor.results[0].value if descriptor.results else "void"
+    if not trait.typed:
+        result_name = "u32"
     entry = _form(span, "defentry", Symbol(entry_name, span), args,
-                  Symbol(":returns", span), Symbol("u32", span), *expressions)
+                  Symbol(":returns", span), Symbol(result_name, span), *expressions)
     behavior = _form(span, "behavior", Symbol("machine_body", span), *declarations, entry)
     manifest = trait.manifest
     manifest = replace(manifest, entries=(replace(manifest.entries[0], name=entry_name),))
@@ -259,14 +316,12 @@ def compile_trait_behavior(source, trait, *, behavior_name=None, tier="builtins"
         manifest, text, tier, source_name=str(source),
         forms=(*constants, *imports, *prelude, behavior, *trailing),
         sleep_native=next((row.native for row in manifest.natives if row.library == "zephyr"),
-                          None) if version == 2 else None)
-    if (len(lowered.entries) != 1 or lowered.entries[0].args != (Scalar.U32,)
-            or lowered.entries[0].result is not Scalar.U32):
-        raise ManifestError("behavior requires one u32-to-u32 body")
+                          None) if version == 2 else None,
+        argument_slots=trait.typed)
     try:
         compiled = emit_package(lowered, package_version=version, sleep=trait.sleep)
     except ValueError as exc:
-        if required_package_version is None or isinstance(exc, Diagnostic):
+        if (required_package_version is None and not trait.typed) or isinstance(exc, Diagnostic):
             raise
         raise Diagnostic(str(exc), form.span) from exc
     return compiled, tuple(warnings)

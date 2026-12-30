@@ -1,0 +1,5 @@
+(behavior poll :requires poll :args ()
+  (defvar seen nil :type bool)
+  (let ((previous seen))
+    (setf seen t)
+    previous))

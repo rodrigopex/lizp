@@ -21,6 +21,11 @@ static bool valid_types(const uint8_t *types, size_t count)
     return true;
 }
 
+bool bvm_package_typed_signature_valid(struct bvm_signature signature)
+{
+    return signature.resultc <= 1u && valid_types(signature.types, bvm_signature_size(signature));
+}
+
 static bool valid_authority(const struct bvm_package_authority *a, bool machine)
 {
     if (a == NULL || a->interface_id == 0u ||
@@ -105,7 +110,7 @@ static bool valid_storage(const struct bvm_package_storage *storage)
 static enum bvm_package_admission frame_package(struct bvm_verified_package *view,
                                                  const uint8_t *bytes, size_t size,
                                                  size_t package_limit, const uint8_t **imports,
-                                                 bool allow_v2)
+                                                 bool allow_v2, bool typed)
 {
     static const uint8_t magic[] = {0x42, 0x56, 0x4d, 0x50};
     if (size > package_limit) {
@@ -114,7 +119,8 @@ static enum bvm_package_admission frame_package(struct bvm_verified_package *vie
     if (size < BVM_PACKAGE_HEADER_SIZE || memcmp(bytes, magic, sizeof(magic)) != 0) {
         return BVM_PACKAGE_FORMAT;
     }
-    if ((bytes[4] != 1u && !(allow_v2 && bytes[4] == 2u)) || bytes[5] != 0u) {
+    if (bytes[5] != 0u || (typed ? bytes[4] != BVM_PACKAGE_TYPED_VERSION
+                                  : bytes[4] != 1u && !(allow_v2 && bytes[4] == 2u))) {
         return BVM_PACKAGE_VERSION;
     }
     const uint16_t entry_count = bvm_read_u16(bytes + 6);
@@ -240,9 +246,7 @@ static bool interface_matches(const struct bvm_verified_package *view,
         0x42, 0x56, 0x4d, 0x2d, 0x49, 0x46, 0x41, 0x43, 0x45, 0x2d, 0x76, 0x31, 0x00,
     };
     const bool v2 = view->private_bytes[4] == 2u;
-    if (v2) {
-        domain[11] = 0x32;
-    }
+    domain[11] = (uint8_t)(0x30u + view->private_bytes[4]);
     const uint16_t entry_count = view->private_entry_count;
     uint8_t preface[] = {0u, 0u, 0u, 0u, 0u, (uint8_t)entry_count,
                          (uint8_t)(entry_count >> 8)};
@@ -256,12 +260,12 @@ static bool interface_matches(const struct bvm_verified_package *view,
     for (size_t i = 0; i < entry_count; ++i) {
         const struct bvm_package_entry wire = bvm_package_next_entry(&cursor);
         if (machine_signature != NULL) {
-            if (!signature_matches(*machine_signature, wire.signature)) {
+            if ((bvm_package_is_typed(view) && wire.id != BVM_PACKAGE_MACHINE_ENTRY_ID) ||
+                !signature_matches(*machine_signature, wire.signature)) {
                 return false;
             }
-            /* The wire ID and profile are encoding metadata. The signature
-             * is independently fixed by the machine; code analysis and the
-             * thread-only policy still follow the normal diagnostic order. */
+            /* V1 has no fixed wire ID. Thread-only policy still follows code
+             * decoding and structural validation, as for legacy machines. */
             hash_descriptor(&hash, wire.id, wire.profile, *machine_signature);
         } else {
             const struct bvm_entry_authority *entry = &a->entries[i];
@@ -341,12 +345,26 @@ static enum bvm_package_admission check_capacities(const struct bvm_verified_pac
     return fuel_fits ? BVM_PACKAGE_ACCEPT : BVM_PACKAGE_FUEL_CAPACITY;
 }
 
+static bool valid_argument_slots(const struct bvm_verified_package *view, struct bvm_signature sig)
+{
+    if (view->private_slot_count < sig.argc) {
+        return false;
+    }
+    const uint8_t *slot = view->private_slots;
+    for (size_t i = 0; i < sig.argc; ++i, slot += BVM_PACKAGE_SLOT_SIZE) {
+        if (slot[0] != sig.types[i] || bvm_read_u32(slot + 1u) != 0u) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static enum bvm_package_admission verify_package(
     struct bvm_verified_package *out, const uint8_t *bytes, size_t size,
     const struct bvm_package_authority *authority,
     const struct bvm_package_storage *storage, uint8_t *scratch, size_t scratch_size,
     uint16_t machine_fuel_ceiling, const struct bvm_signature *machine_signature,
-    const struct bvm_msleep_config *msleep)
+    const struct bvm_msleep_config *msleep, bool typed)
 {
     if (out == NULL) {
         return BVM_PACKAGE_CONFIGURATION;
@@ -361,6 +379,7 @@ static enum bvm_package_admission verify_package(
           machine_signature->resultc != 1u || machine_signature->types == NULL ||
           machine_signature->types[0] != BVM_LITERAL_U32 ||
           machine_signature->types[1] != BVM_LITERAL_U32)) ||
+        (typed && (!machine || !bvm_package_typed_signature_valid(*machine_signature))) ||
         (machine && (machine_fuel_ceiling == 0u ||
                      !valid_types(machine_signature->types,
                                   bvm_signature_size(*machine_signature))))) {
@@ -374,12 +393,15 @@ static enum bvm_package_admission verify_package(
     const uint8_t *import = NULL;
     enum bvm_package_admission status = frame_package(&view, bytes, size,
                                                        authority->package_limit, &import,
-                                                       machine && msleep != NULL);
+                                                       machine && msleep != NULL, typed);
     if (status != BVM_PACKAGE_ACCEPT) {
         return status;
     }
     if (!interface_matches(&view, authority, import, machine_signature, msleep)) {
         return BVM_PACKAGE_INTERFACE;
+    }
+    if (typed && !valid_argument_slots(&view, *machine_signature)) {
+        return BVM_PACKAGE_FORMAT;
     }
     /* The replaceable VM's registry is exactly its exposed subset. */
     if (!machine && !imports_granted(&view, authority, import)) {
@@ -408,7 +430,7 @@ enum bvm_package_admission bvm_package_verify(
     const struct bvm_package_storage *storage, uint8_t *scratch, size_t scratch_size)
 {
     return verify_package(out, bytes, size, authority, storage, scratch, scratch_size,
-                          0u, NULL, NULL);
+                          0u, NULL, NULL, false);
 }
 
 enum bvm_package_admission bvm_package_verify_machine(
@@ -436,7 +458,17 @@ enum bvm_package_admission bvm_package_verify_machine_msleep(
         return BVM_PACKAGE_CONFIGURATION;
     }
     return verify_package(out, bytes, size, authority, storage, scratch, scratch_size,
-                          fuel_ceiling, &signature, msleep);
+                          fuel_ceiling, &signature, msleep, false);
+}
+
+enum bvm_package_admission bvm_package_verify_typed_machine(
+    struct bvm_verified_package *out, const uint8_t *bytes, size_t size,
+    const struct bvm_package_authority *authority,
+    const struct bvm_package_storage *storage, uint8_t *scratch, size_t scratch_size,
+    uint16_t fuel_ceiling, struct bvm_signature signature)
+{
+    return verify_package(out, bytes, size, authority, storage, scratch, scratch_size,
+                          fuel_ceiling, &signature, NULL, true);
 }
 
 void bvm_package_activate_verified(struct bvm_package_instance *instance,
@@ -472,6 +504,32 @@ static bool context_matches(uint8_t profile, enum bvm_call_context context)
            (profile == BVM_PROFILE_INLINE && context == BVM_CALL_INLINE);
 }
 
+static enum bvm_status run_entry(struct bvm_package_instance *instance,
+                                  const struct bvm_package_entry *entry, size_t depth)
+{
+    const struct bvm_verified_package *view = instance->private_view;
+    const struct bvm_execution execution = {
+        .code = entry->code,
+        .code_size = entry->length,
+        .stack = view->private_stack,
+        .stack_capacity = entry->stack,
+        .data = view->private_data,
+        .data_capacity = view->private_slot_count,
+        .native_count = view->private_import_count,
+        .bindings = view->private_bindings,
+        .code_validated = true,
+    };
+    instance->private_result_count = 0u;
+    instance->private_busy = true;
+    size_t result_count = 0u;
+    const enum bvm_status status = bvm_run(&execution, depth, entry->fuel, &result_count);
+    instance->private_busy = false;
+    if (status == BVM_OK) {
+        instance->private_result_count = result_count;
+    }
+    return status;
+}
+
 static enum bvm_status invoke_entry(struct bvm_package_instance *instance,
                                      const struct bvm_package_entry *entry,
                                      enum bvm_call_context context, const uint32_t *args, size_t argc,
@@ -488,30 +546,10 @@ static enum bvm_status invoke_entry(struct bvm_package_instance *instance,
             return BVM_ERR_ARGUMENT;
         }
     }
-    const struct bvm_verified_package *view = instance->private_view;
-    const struct bvm_execution execution = {
-        .code = entry->code,
-        .code_size = entry->length,
-        .stack = view->private_stack,
-        .stack_capacity = entry->stack,
-        .data = view->private_data,
-        .data_capacity = view->private_slot_count,
-        .native_count = view->private_import_count,
-        .bindings = view->private_bindings,
-        .code_validated = true,
-    };
     if (argc != 0u && !staged) {
-        memcpy(execution.stack, args, argc * sizeof(*args));
+        (void)memcpy(instance->private_view->private_stack, args, argc * sizeof(*args));
     }
-    instance->private_result_count = 0u;
-    instance->private_busy = true;
-    size_t result_count = 0u;
-    const enum bvm_status status = bvm_run(&execution, argc, entry->fuel, &result_count);
-    instance->private_busy = false;
-    if (status == BVM_OK) {
-        instance->private_result_count = result_count;
-    }
-    return status;
+    return run_entry(instance, entry, argc);
 }
 
 bool bvm_package_find_entry(const struct bvm_verified_package *view, uint32_t id,
@@ -541,6 +579,9 @@ enum bvm_status bvm_exec_entry(struct bvm_package_instance *instance,
     if (instance->private_busy) {
         return BVM_ERR_BUSY;
     }
+    if (bvm_package_is_typed(instance->private_view)) {
+        return BVM_ERR_ARGUMENT;
+    }
     instance->private_result_count = 0u;
     struct bvm_package_entry entry;
     return bvm_package_find_entry(instance->private_view, id == NULL ? 0u : *id, &entry)
@@ -557,7 +598,7 @@ enum bvm_status bvm_exec_machine(struct bvm_package_instance *instance,
         return BVM_ERR_BUSY;
     }
     const struct bvm_verified_package *view = instance->private_view;
-    if (view->private_entry_count != 1u) {
+    if (view->private_entry_count != 1u || bvm_package_is_typed(view)) {
         return BVM_ERR_ARGUMENT;
     }
     /* Admission validated framing and this sole record's code slice. */
@@ -569,6 +610,23 @@ enum bvm_status bvm_exec_machine(struct bvm_package_instance *instance,
         return BVM_ERR_ARGUMENT;
     }
     return invoke_entry(instance, &entry, context, view->private_stack, 1u, true);
+}
+
+enum bvm_status bvm_exec_typed_machine(struct bvm_package_instance *instance,
+                                       const uint32_t *args, uint32_t *result)
+{
+    const struct bvm_verified_package *view = instance->private_view;
+    struct bvm_entry_cursor cursor = bvm_package_entries(view);
+    const struct bvm_package_entry entry = bvm_package_next_entry(&cursor);
+    if (entry.signature.argc != 0u) {
+        (void)memcpy(view->private_data, args, (size_t)entry.signature.argc * sizeof(*args));
+    }
+    const enum bvm_status status = run_entry(instance, &entry, 0u);
+    if (status == BVM_OK && result != NULL) {
+        *result = view->private_stack[0];
+    }
+    instance->private_result_count = 0u;
+    return status;
 }
 
 struct bvm_package_results bvm_package_results(const struct bvm_package_instance *instance)
