@@ -59,6 +59,8 @@ preloads a behavior. All files are explicit build inputs.
 |---|---|
 | `--emit package --trait …` | `package.bvmp`, C initializer `package.inc` and `resources.json` for a selected behavior, independent of any one machine. |
 | `--emit vm --trait …` | `bvm_machine_NAME.c`, `.h` and `vm_resources.json`, including the fixed capacities and optional preload requirements. |
+| `--emit vm … --export-machine-contract` | Also write `machine-contract.lizp` for a replaceable package v1 machine without sleep. It contains only public grants and resolved limits. |
+| `--emit package --machine-contract …` | Same portable package outputs as the trait path, with the requirements checked against the exported machine limits. |
 | `--emit vm-access` | `lz_vms.h` with `LZ_VM_GET(name)` for the explicitly listed machines. No runtime registry. |
 
 For a normal generated machine, call `bvm_init(LZ_VM_GET(name))`, then
@@ -82,8 +84,11 @@ provisioning via `bvm_vm_init()`.
   preserves input. Execution consumes it even on fault; a fault publishes
   no result and does not undo prior stores or native effects.
 
-Idle replacement is exercised on the host. No update transport, package
-authentication, durable storage, rollback or state migration is provided.
+The [machine contract specification](spec/lizp-machine-contract-v1.md) and
+[replacement sample](samples/host/machine_contract/README.md) describe
+independent package compilation for an already-linked machine. No update
+transport, package authentication, durable storage, rollback or state
+migration is provided.
 
 ## Language, encoding and admission
 

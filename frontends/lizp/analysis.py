@@ -282,6 +282,7 @@ def _run(arguments: Sequence[str], directory: Path,
         args.source = _absolute(directory, args.source)
         args.out_dir = _absolute(directory, args.out_dir)
         args.trait = _absolute(directory, args.trait)
+        args.machine_contract = [_absolute(directory, path) for path in args.machine_contract]
         args.behavior_source = _absolute(directory, args.behavior_source)
         args.vm_source = [_absolute(directory, path) for path in args.vm_source]
         args.kconfig = [_absolute(directory, path) for path in args.kconfig]

@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .ir import Effects, Native
 from .lower import lower_sources
+from .machine_contract import analyze_contract, check_contract_paths
 from .macros import MACRO_TIERS, head
 from .native_build import (
     Output, analyze_build, native_signature, read_source, without_declarations, write_outputs,
@@ -143,9 +144,14 @@ def make_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParser
     parser.add_argument("--trusted-embedded", action="store_true",
                         help="emit build-checked linked data instead of embedding a target package")
     parser.add_argument("--trim-discarded-reloads", action="store_true",
-                        help="omit unused assignment readbacks in non-trait package or instance output")
+                        help="omit unused assignment readbacks in C-bound package or instance output")
     parser.add_argument("--grant", action="append", type=int, default=[])
-    parser.add_argument("--trait", type=Path, help="explicit VM trait for portable package or VM output")
+    contract = parser.add_mutually_exclusive_group()
+    contract.add_argument("--trait", type=Path, help="explicit VM trait for portable package or VM output")
+    contract.add_argument("--machine-contract", type=Path, action="append", default=[],
+                          help="public machine contract for --emit package")
+    parser.add_argument("--export-machine-contract", action="store_true",
+                        help="also write machine-contract.lizp with --emit vm")
     parser.add_argument("--behavior", help="named portable behavior to compile")
     parser.add_argument("--behavior-source", type=Path,
                         help="explicit named preload source for --emit vm")
@@ -156,6 +162,18 @@ def make_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParser
 
 def analyze(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Analysis:
     """Validate options and compile without writing; usage errors go to parser.error."""
+    if args.export_machine_contract and args.emit != "vm":
+        parser.error("--export-machine-contract requires --emit vm")
+    if args.machine_contract:
+        if args.emit != "package":
+            parser.error("--machine-contract requires --emit package")
+        if len(args.machine_contract) != 1:
+            parser.error("--machine-contract may be given only once")
+        if (args.declarations is not None or args.embedded_instance is not None or args.grant
+                or args.trusted_embedded or args.trim_discarded_reloads
+                or args.behavior_source is not None or args.vm_source):
+            parser.error("--machine-contract does not accept C declaration, instance, grant, "
+                         "trust, reload trimming, or VM source options")
     if args.kconfig and args.emit != "static":
         parser.error("--kconfig requires --emit static")
     if (args.no_prelude or args.prelude_revision is not None) and args.emit != "static":
@@ -189,11 +207,15 @@ def analyze(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Analys
         return Analysis(args.out_dir, analyze_access([args.source, *args.vm_source]), ())
     if args.behavior_source is not None and (args.emit != "vm" or args.trait is None):
         parser.error("--behavior-source requires --emit vm and --trait")
-    if args.behavior is not None and args.trait is None:
-        parser.error("--behavior requires --trait")
+    if args.behavior is not None and args.trait is None and not args.machine_contract:
+        parser.error("--behavior requires --trait or --machine-contract")
     if args.emit == "vm" and args.behavior is not None:
         parser.error("--emit vm selects behavior with :preload, not --behavior")
-    if args.trait is not None and args.emit != "vm":
+    if args.machine_contract:
+        outputs, warnings = analyze_contract(args.source, contract_path=args.machine_contract[0],
+                                             behavior_name=args.behavior, tier=args.tier or "builtins")
+        check_contract_paths(args.out_dir, outputs, args.source, args.machine_contract[0])
+    elif args.trait is not None and args.emit != "vm":
         if args.emit != "package":
             parser.error("--trait requires --emit package or --emit vm")
         if (args.declarations is not None
@@ -208,7 +230,10 @@ def analyze(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Analys
             parser.error("--emit vm requires --declarations")
         outputs, warnings = analyze_vm(args.source, declarations=args.declarations,
                                        tier=args.tier or "builtins",
-                                       trait_path=args.trait, behavior_source=args.behavior_source)
+                                       trait_path=args.trait, behavior_source=args.behavior_source,
+                                       export_machine_contract=args.export_machine_contract)
+        if args.export_machine_contract:
+            check_contract_paths(args.out_dir, outputs, args.source, args.trait, args.behavior_source)
     elif args.emit == "raw":
         if (args.declarations is not None or args.tier is not None
                 or args.embedded_instance is not None or args.grant or args.trusted_embedded):

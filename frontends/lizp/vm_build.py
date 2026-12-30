@@ -7,25 +7,33 @@ from tools.bvm_package import SleepContract
 
 from .macros import head
 from .native_build import (
-    Manifest, ManifestError, Output, _declaration_include, _symbol,
+    Manifest, ManifestError, NativeDescriptor, Output, _declaration_include, _symbol,
     _uint, generate_c, read_source, write_outputs,
 )
 from .options import VM_LIMITS, VM_OPTIONS
-from .reader import Diagnostic, ListNode, Literal, Symbol, read
+from .package import CompiledPackage
+from .reader import Diagnostic, ListNode, Literal, Span, Symbol, read
 
 LIMITS = VM_LIMITS
+
+
+def machine_name(node):
+    name = _symbol(node, "a machine name")
+    if not re.fullmatch(r"[a-z][a-z0-9_]*", name, re.ASCII):
+        raise Diagnostic("machine name must be a lowercase C identifier", node.span)
+    return name
 
 
 def machine_declaration(path, *, text=None):
     """Read identity only: no trait/preload loading or behavior lowering."""
     forms = read(read_source(path) if text is None else text, str(path), allow_strings=False)
-    if len(forms) != 1 or head(forms[0]) != "vm" or len(forms[0].items) < 2:
-        raise Diagnostic("expected exactly one (vm NAME ...) declaration")
+    if not forms or head(forms[0]) != "vm" or len(forms[0].items) < 2:
+        raise Diagnostic("expected exactly one (vm NAME ...) declaration",
+                         forms[0].span if forms else Span(str(path), 0, 0, 1, 1))
+    if len(forms) != 1:
+        raise Diagnostic("expected exactly one (vm NAME ...) declaration", forms[1].span)
     vm = forms[0]
-    name = _symbol(vm.items[1], "a machine name")
-    if not re.fullmatch(r"[a-z][a-z0-9_]*", name, re.ASCII):
-        raise Diagnostic("machine name must be a lowercase C identifier", vm.span)
-    return vm, name
+    return vm, machine_name(vm.items[1])
 
 
 def machine_symbol(name):
@@ -60,7 +68,7 @@ def analyze_access(sources) -> tuple[Output, ...]:
     return (("lz_vms.h", "\n".join(lines) + "\n", "ascii"),)
 
 
-def _requirements(compiled):
+def machine_requirements(compiled: CompiledPackage) -> dict[str, int]:
     report = compiled.report
     return {
         ":stack-cells": report.stack_cells,
@@ -75,12 +83,13 @@ def _requirements(compiled):
 @dataclass(frozen=True)
 class Machine:
     name: str
-    manifest: Manifest
+    manifest: Manifest[NativeDescriptor]
     limits: dict[str, int]
     sealed: bool
-    preload: object
+    preload: CompiledPackage | None
     warnings: tuple
-    trait_name: str | None = None
+    trait_name: str
+    span: Span
     sleep: SleepContract | None = None
 
 
@@ -151,7 +160,7 @@ def read_machine(path, tier="builtins", *, trait_path=None, behavior_source=None
         raise Diagnostic("--behavior-source requires :preload NAME", vm.span)
     if sealed and preload is None:
         raise Diagnostic("sealed VM requires a preload", vm.span)
-    inferred = _requirements(preload) if preload is not None else {}
+    inferred = machine_requirements(preload) if preload is not None else {}
     limits = {}
     for key, (maximum, minimum) in LIMITS.items():
         if key in fields:
@@ -163,7 +172,7 @@ def read_machine(path, tier="builtins", *, trait_path=None, behavior_source=None
         if limits[key] < inferred.get(key, 0):
             raise Diagnostic(f"{key} does not fit preload requirement {inferred[key]}", vm.span)
     return Machine(name, manifest, limits, sealed, preload, warnings,
-                   trait.name if trait else None, trait.sleep)
+                   trait.name, vm.span, trait.sleep)
 
 
 def machine_resources(machine):
@@ -180,7 +189,7 @@ def machine_resources(machine):
              "effects": row.native.effects.name.lower()}
             for row in sorted(machine.manifest.natives, key=lambda row: row.native.id)],
         "capacities": machine.limits,
-        "preload_requirements": _requirements(machine.preload) if machine.preload else None,
+        "preload_requirements": machine_requirements(machine.preload) if machine.preload else None,
     }
     if machine.sleep is not None:
         data["msleep"] = {
@@ -204,11 +213,15 @@ def build_vm(source, output_dir, *, declarations=None, tier="builtins",
 
 
 def analyze_vm(source, *, declarations=None, tier="builtins", trait_path=None,
-               behavior_source=None) -> tuple[tuple[Output, ...], tuple]:
+               behavior_source=None, export_machine_contract=False) -> tuple[tuple[Output, ...], tuple]:
     """Run every check of build_vm() and return its files without writing them."""
     machine = read_machine(source, tier, trait_path=trait_path,
                            behavior_source=behavior_source)
     declarations = _declaration_include(declarations)
+    contract = ()
+    if export_machine_contract:
+        from .machine_contract import export_contract
+        contract = (export_contract(machine),)
     prefix = f"bvm_machine_{machine.name}"
     users = ({machine.sleep.sleep_native_id: f"(void *)&{prefix}_msleep"}
              if machine.sleep else {})
@@ -322,4 +335,5 @@ struct bvm_vm {object_symbol} = {{.private_provision = &{prefix}_provision}};
         (f"{prefix}.c", "\n".join(lines), "ascii"),
         ("vm_resources.json",
          json.dumps(machine_resources(machine), indent=2, sort_keys=True) + "\n", "ascii"),
+        *contract,
     ), machine.warnings)

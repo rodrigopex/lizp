@@ -7,7 +7,7 @@ from . import facts as _facts
 from .lower import split_behavior_constants
 from .macros import head
 from .native_build import (
-    Manifest, ManifestError, _report_json, _symbol, _uint, _unqualified,
+    Manifest, ManifestError, NativeDescriptor, NativeGrant, _report_json, _symbol, _uint, _unqualified,
     Output, parse_binding_forms, read_source, _source_signatures, write_outputs,
 )
 from .native_libraries import LIBRARIES
@@ -16,7 +16,7 @@ from .options import (
     TRAIT_REQUIRED,
 )
 from .ir import Scalar
-from .package import emit_package
+from .package import CompiledPackage, emit_package
 from .reader import Diagnostic, ListNode, Literal, Span, Symbol, read
 from .vm_build import _form
 
@@ -24,8 +24,11 @@ from .vm_build import _form
 @dataclass(frozen=True)
 class Trait:
     name: str
-    manifest: Manifest
+    manifest: Manifest[NativeGrant]
     sleep: SleepContract | None = None
+
+
+MACHINE_ENTRY_ID = 1
 
 
 def _name(node, label):
@@ -57,6 +60,56 @@ def _options(items, allowed, required, owner):
     return fields, children
 
 
+def trait_binding_forms(span, interface_id, input_type, result_type):
+    """Shared fixed machine signature; synthesize only the lowering fixture."""
+    _uint(interface_id, 0xFFFFFFFF, "interface ID", 1)
+    for node in (input_type, result_type):
+        if _symbol(node, "u32") not in ("u32", "type.u32"):
+            raise Diagnostic("trait contract supports only u32 input and result", node.span)
+    return (
+        _form(span, "interface", interface_id),
+        _form(span, "entry-abi", Symbol("machine_run", span), Literal(MACHINE_ENTRY_ID, span),
+              ListNode((input_type,), span), result_type, Symbol("thread", span)),
+        _form(span, "behavior", Symbol("machine_body", span)),
+    )
+
+
+def add_trait_libraries(manifest, selection, *, public=False):
+    if not isinstance(selection, ListNode):
+        raise Diagnostic(":libraries requires a list of library names", selection.span)
+    selected = set()
+    combined = list(manifest.natives)
+    ids = {row.native.id for row in combined}
+    names = {row.native.name for row in combined}
+    roots = {name.partition(".")[0] for name in names}
+    for item in selection.items:
+        library = _name(item, "library name")
+        if library not in LIBRARIES or library in selected:
+            raise Diagnostic(f"unknown or duplicate library: {library}", item.span)
+        if public and library == "zephyr":
+            raise Diagnostic("machine contract v1 does not support the zephyr sleep library",
+                             item.span)
+        if library in roots:
+            raise Diagnostic(f"library namespace conflicts with native declarations: {library}",
+                             item.span)
+        if any(isinstance(row, NativeDescriptor) and row.symbol.startswith(f"bvm_{library}_")
+               for row in manifest.natives):
+            raise Diagnostic(f"native symbol conflicts with library C namespace: {library}",
+                             item.span)
+        selected.add(library)
+        for row in LIBRARIES[library]:
+            if row.native.id in ids or row.native.name in names:
+                raise Diagnostic(f"library native ID or name conflicts: {row.native.name}",
+                                 item.span)
+            ids.add(row.native.id)
+            names.add(row.native.name)
+            combined.append(NativeGrant(row.native, library=library) if public else row)
+    if len(combined) > 0xFFFF:
+        raise Diagnostic("package mode supports at most 65535 native declarations",
+                         selection.span)
+    return replace(manifest, natives=tuple(combined)), selected
+
+
 def read_trait(path):
     text = read_source(path)
     forms = read(text, str(path), allow_strings=False)
@@ -70,64 +123,24 @@ def read_trait(path):
     if (recorder := _facts.active()) is not None:
         recorder.traits[name] = form.items[1].span
     fields, natives = _options(form.items[2:], TRAIT_OPTIONS, TRAIT_REQUIRED, form)
-    _uint(fields[":id"], 0xFFFFFFFF, "interface ID", 1)
-    for key in (":input", ":result"):
-        if _symbol(fields[key], "u32") not in ("u32", "type.u32"):
-            raise Diagnostic("trait contract supports only u32 input and result", fields[key].span)
+    contract = trait_binding_forms(form.span, fields[":id"], fields[":input"], fields[":result"])
     for native in natives:
         if head(native) != "defnative":
             raise Diagnostic("vm-trait permits only keyword defnative declarations", native.span)
-    span = form.span
-    contract = (
-        _form(span, "interface", fields[":id"]),
-        _form(span, "entry-abi", Symbol("machine_run", span),
-              # This ID is the existing fixed-machine single run entry.
-              Literal(1, span), ListNode((fields[":input"],), span),
-              fields[":result"], Symbol("thread", span)),
-    )
-    behavior = _form(span, "behavior", Symbol("machine_body", span))
     # Attribute legacy declaration validation errors to the original native,
     # including C spelling and intrinsic validation, before collective checks.
     for native in natives:
         try:
-            parse_binding_forms(text, (*contract, native, behavior))
+            parse_binding_forms(text, (*contract, native))
         except ManifestError as exc:
             raise Diagnostic(str(exc), native.span) from exc
     try:
-        manifest, _ = parse_binding_forms(text, (*contract, *natives, behavior))
+        manifest, _ = parse_binding_forms(text, (*contract, *natives))
     except ManifestError as exc:
         raise Diagnostic(str(exc), form.span) from exc
     selected = set()
     if ":libraries" in fields:
-        selection = fields[":libraries"]
-        if not isinstance(selection, ListNode):
-            raise Diagnostic(":libraries requires a list of library names", selection.span)
-        combined = list(manifest.natives)
-        ids = {row.native.id for row in combined}
-        names = {row.native.name for row in combined}
-        roots = {name.partition(".")[0] for name in names}
-        for item in selection.items:
-            library = _name(item, "library name")
-            if library not in LIBRARIES or library in selected:
-                raise Diagnostic(f"unknown or duplicate library: {library}", item.span)
-            if library in roots:
-                raise Diagnostic(f"library namespace conflicts with native declarations: {library}",
-                                 item.span)
-            if any(row.symbol.startswith(f"bvm_{library}_") for row in manifest.natives):
-                raise Diagnostic(f"native symbol conflicts with library C namespace: {library}",
-                                 item.span)
-            selected.add(library)
-            for row in LIBRARIES[library]:
-                if row.native.id in ids or row.native.name in names:
-                    raise Diagnostic(f"library native ID or name conflicts: {row.native.name}",
-                                     item.span)
-                ids.add(row.native.id)
-                names.add(row.native.name)
-                combined.append(row)
-        if len(combined) > 0xFFFF:
-            raise Diagnostic("package mode supports at most 65535 native declarations",
-                             selection.span)
-        manifest = replace(manifest, natives=tuple(combined))
+        manifest, selected = add_trait_libraries(manifest, fields[":libraries"])
     if ("zephyr" in selected) != (":msleep" in fields):
         raise Diagnostic(":libraries (zephyr) and :msleep must occur together", form.span)
     sleep = None
@@ -152,7 +165,8 @@ def read_trait(path):
     return Trait(name, manifest, sleep)
 
 
-def compile_trait_behavior(source, trait, *, behavior_name=None, tier="builtins"):
+def compile_trait_behavior(source, trait, *, behavior_name=None, tier="builtins",
+                           required_package_version=None):
     """Compile selected source once, shared by standalone and VM preload builds."""
     text = read_source(source)
     source_forms = read(text, str(source), allow_strings=False)
@@ -191,6 +205,9 @@ def compile_trait_behavior(source, trait, *, behavior_name=None, tier="builtins"
         raise Diagnostic(f"unknown behavior: {behavior_name}", location)
     form, fields, body = behaviors[behavior_name]
     version = fields[":package-version"].value if ":package-version" in fields else 1
+    if required_package_version is not None and version != required_package_version:
+        raise Diagnostic(f"machine contract requires package v{required_package_version}",
+                         fields.get(":package-version", form).span)
     if version == 2 and trait.sleep is None:
         raise Diagnostic("package v2 requires an msleep-enabled trait", form.span)
     # Namespace directives are file-wide, but the normal expander registers
@@ -246,7 +263,13 @@ def compile_trait_behavior(source, trait, *, behavior_name=None, tier="builtins"
     if (len(lowered.entries) != 1 or lowered.entries[0].args != (Scalar.U32,)
             or lowered.entries[0].result is not Scalar.U32):
         raise ManifestError("behavior requires one u32-to-u32 body")
-    return emit_package(lowered, package_version=version, sleep=trait.sleep), tuple(warnings)
+    try:
+        compiled = emit_package(lowered, package_version=version, sleep=trait.sleep)
+    except ValueError as exc:
+        if required_package_version is None or isinstance(exc, Diagnostic):
+            raise
+        raise Diagnostic(str(exc), form.span) from exc
+    return compiled, tuple(warnings)
 
 
 def build_trait(source, output_dir, *, trait_path, behavior_name=None, tier="builtins"):
@@ -261,8 +284,12 @@ def analyze_trait(source, *, trait_path, behavior_name=None,
     """Run every check of build_trait() and return its files without writing them."""
     compiled, warnings = compile_trait_behavior(
         source, read_trait(trait_path), behavior_name=behavior_name, tier=tier)
-    return ((
+    return package_outputs(compiled), warnings
+
+
+def package_outputs(compiled: CompiledPackage) -> tuple[Output, ...]:
+    return (
         ("package.bvmp", compiled.data, None),
         ("package.inc", ", ".join(f"0x{byte:02x}" for byte in compiled.data) + "\n", "ascii"),
         ("resources.json", _report_json(compiled), None),
-    ), warnings)
+    )

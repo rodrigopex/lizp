@@ -46,6 +46,7 @@ cmake --build build/core
 |---|---|
 | Run default or named entries in firmware | [Generated instances](frontends/lizp/README.md#compile-a-verified-package-or-embedded-instance) |
 | Run a single `u32` → `u32` policy against a fixed contract | [Trait-backed machines](samples/host/std/README.md) |
+| Compile a replacement without sharing the original trait or firmware inputs | [Public machine contracts](samples/host/machine_contract/README.md) |
 | Generate standalone static configuration macros for C | [Static provisioning sample](samples/host/static/README.md) |
 | Connect typed C functions or handwritten wrappers | [Native declarations](spec/native-manifest-v1.md) |
 | Understand admission, memory and lifetime rules | [v0.1.0 architecture](PROJECT.md) |

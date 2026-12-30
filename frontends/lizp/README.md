@@ -8,7 +8,7 @@ separate output directory for each instance, package or machine.
 |---|---|
 | `instance` (default) | Firmware-linked behavior, C manifest and package artifacts |
 | `package` | `package.bvmp`, `package.inc`, `resources.json`; non-trait builds also emit a C manifest |
-| `vm` | Fixed machine definitions in C and `vm_resources.json` |
+| `vm` | Fixed machine definitions in C and `vm_resources.json`; optionally `machine-contract.lizp` |
 | `vm-access` | `lz_vms.h` for the listed machines |
 | `raw` | Trusted host fixtures only: `.bvm`, byte initializer and layout header |
 | `static` | Standalone `lizp_generated.h` with exported top-level constants |
@@ -99,6 +99,41 @@ replacement. See [machine lifetimes](../../PROJECT.md#trait-backed-machine).
 selects the library; `(import std)` makes it available in the source.
 The [Zephyr sleep binding](../../samples/zephyr/msleep/README.md) requires
 an explicit sleep contract, package v2 and dedicated init/run functions.
+
+## Compile a replacement against a public machine contract
+
+The trait path already compiles without C headers, but it does not constrain
+the package to a particular machine's limits and it uses the original trait
+with its C bindings. To distribute only the public grants and the resolved
+limits of one replaceable machine, add `--export-machine-contract` to its
+normal `--emit vm` command:
+
+```sh
+sample=samples/host/machine_contract
+python3 -B tools/lizpc "$sample/machine.lizp" --emit vm \
+  --trait "$sample/trait.lizp" --behavior-source "$sample/initial.lizp" \
+  --declarations board_api.h --export-machine-contract --out-dir build/monitor
+```
+
+Copy only `build/monitor/machine-contract.lizp` to the replacement author,
+not the other machine outputs. Given a compatible compiler and behavior
+source, the author runs:
+
+```sh
+python3 -B /path/to/compiler/tools/lizpc replacement.lizp --emit package \
+  --machine-contract machine-contract.lizp --out-dir replacement
+```
+
+`--machine-contract` replaces `--trait`. The behavior still names the public
+trait in `:requires`. The compiler checks the machine's stack, data,
+per-bank bindings, scratch, package size and fuel limits. It writes the
+same package and requirements as the trait path when all limits fit.
+The generated file is data only; it does not contain C binding names,
+declaration headers, paths, or the preload. Version 1 applies to replaceable
+thread-mode `u32` to `u32` machines using package v1, not sealed or
+sleep-enabled machines. Firmware still independently verifies replacements.
+See the [specification](../../spec/lizp-machine-contract-v1.md) and
+[runnable host sample](../../samples/host/machine_contract/README.md).
 
 ## Static configuration header
 

@@ -3,12 +3,12 @@
 import os
 import re
 import tempfile
-import unicodedata
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
 from .native_build import Output, read_source
+from .native_build import planned_path_alias as _planned_alias
 from .reader import Diagnostic, Limits, Span, Symbol, invalid_utf8, read
 from .scalar import Scalar
 from .static_eval import ConstantExport, StaticFileResult, evaluate_file
@@ -96,18 +96,6 @@ def _same_file(first: Path, second: Path) -> bool:
         return False
     except OSError as exc:
         raise Diagnostic(f"cannot determine static source/output identity: {exc}") from exc
-
-
-def _planned_alias(first: Path, second: Path) -> bool:
-    if first == second:
-        return True
-    try:
-        return first.samefile(second)
-    except FileNotFoundError:
-        # Neither name needs to exist yet. Conservatively reject case and
-        # Unicode normalization variants of a planned path.
-        return (unicodedata.normalize("NFD", str(first).casefold())
-                == unicodedata.normalize("NFD", str(second).casefold()))
 
 
 def check_static_paths(sources: Sequence[str | Path], output_dir: str | Path,

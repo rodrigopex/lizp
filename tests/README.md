@@ -23,6 +23,17 @@ compiler cases outside the CMake targets. Generated packages and C files
 belong in the build tree; `fixtures/` contains source inputs and negative
 cases, not programs to deploy.
 
+The [machine contract sample](../samples/host/machine_contract/README.md)
+links the host machine first. The CTest driver then invokes the isolated
+compiler, compares package bytes and resource requirements to the trait
+path, and checks replacement and rejection on that binary. To run only
+the machine contract checks after configuring `build/host`:
+
+```sh
+cmake --build build/host --target bvm_machine_contract_sample
+ctest --test-dir build/host --output-on-failure -R 'machine_contract'
+```
+
 For `lizp_lsp` and `lizp_lsp_composition`, configure with
 `-DBVM_LSP_PYTHON=/path/to/venv/bin/python3`, using an environment with the
 [server dependencies](../frontends/lizp/lsp/requirements.txt). Without

@@ -1,0 +1,202 @@
+"""Public machine contract v1: data only, with no firmware binding information."""
+
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from . import facts as _facts
+from .macros import head
+from .native_build import (
+    ManifestError, NativeGrant, Output, _symbol, _uint, native_namespace_conflict,
+    parse_binding_forms, parse_native_grant, planned_path_alias, read_source,
+)
+from .options import VM_LIMITS
+from .reader import Diagnostic, ListNode, Span, invalid_utf8, read
+from .trait_build import (
+    MACHINE_ENTRY_ID, Trait, _name, _options, add_trait_libraries, compile_trait_behavior,
+    package_outputs, trait_binding_forms,
+)
+from .vm_build import Machine, machine_name, machine_requirements
+
+
+CONTRACT_FILE = "machine-contract.lizp"
+_VERSION = 1
+_PACKAGE_VERSION = 1
+_FIELDS = frozenset((":version", ":package-version", ":trait", ":interface-id",
+                     ":entry-id", ":profile", ":input", ":result", *VM_LIMITS))
+_NATIVE_FIELDS = frozenset((":id", ":args", ":returns", ":effects"))
+
+
+@dataclass(frozen=True)
+class MachineContract:
+    trait: Trait
+    limits: dict[str, tuple[int, Span]]
+
+
+def check_contract_paths(output_dir: Path, outputs: tuple[Output, ...], *inputs: Path | None):
+    """Preflight contract-related artifacts before any of them are written."""
+    try:
+        sources = [(path, path.resolve()) for path in inputs if path is not None]
+        destinations = []
+        for name, _, _ in outputs:
+            output = output_dir / name
+            resolved = output.resolve()
+            for source, identity in sources:
+                if planned_path_alias(resolved, identity):
+                    raise Diagnostic(f"output {output} would replace its input",
+                                     Span(str(source), 0, 0, 1, 1))
+            for previous, identity in destinations:
+                if planned_path_alias(resolved, identity):
+                    raise Diagnostic(f"outputs alias one another: {previous} and {output}")
+            destinations.append((output, resolved))
+    except (OSError, RuntimeError) as exc:
+        raise Diagnostic(f"cannot check machine contract paths: {exc}") from exc
+
+
+def _native_line(row: NativeGrant):
+    native = row.native
+    args = " ".join(arg.value for arg in native.args)
+    result = native.result.value if native.result else "void"
+    effects = native.effects.name.lower().replace("_", "-")
+    return (f"(native {native.name} :id {native.id} :args ({args})"
+            f" :returns {result} :effects {effects})")
+
+
+def export_contract(machine: Machine) -> Output:
+    """Project the public contract from the exact machine used to generate C."""
+    if machine.sealed or machine.sleep is not None:
+        raise Diagnostic("machine contract v1 requires a replaceable machine without sleep",
+                         machine.span)
+    entry, = machine.manifest.entries
+    lines = [f"(machine-contract {machine.name} :version {_VERSION}"
+             f" :package-version {_PACKAGE_VERSION}",
+             f"  :trait {machine.trait_name} :interface-id {machine.manifest.interface_id}"
+             f" :entry-id {entry.id}",
+             f"  :profile {entry.profile.name.lower()} :input {entry.args[0].value}"
+             f" :result {entry.results[0].value}"]
+    lines.extend(f"  {key} {machine.limits[key]}" for key in VM_LIMITS)
+    libraries: dict[str, list[NativeGrant]] = {}
+    for row in sorted(machine.manifest.natives, key=lambda row: row.native.id):
+        if row.library is None:
+            lines.append(f"  {_native_line(row)}")
+        else:
+            libraries.setdefault(row.library, []).append(row)
+    for library, rows in sorted(libraries.items()):
+        lines.append(f"  (library {library}")
+        lines.extend(f"    {_native_line(row)}" for row in rows)
+        lines.append("  )")
+    data = "\n".join([*lines, ")", ""])
+    # Do not distribute an export that exceeds the bounded consumer reader.
+    try:
+        read(data, allow_strings=False)
+    except Diagnostic as exc:
+        raise Diagnostic(f"machine contract export: {exc.message}", machine.span) from exc
+    return CONTRACT_FILE, data.encode("ascii"), None
+
+
+def _read_grants(forms):
+    """Return the grants and their declaration/name locations in input order."""
+    grants = {}
+    ids = set()
+    for form in forms:
+        if head(form) != "native" or len(form.items) < 2:
+            raise Diagnostic("expected (native NAME :id ID :args (...) :returns TYPE :effects EFFECT)",
+                             form.span)
+        name = form.items[1]
+        fields, children = _options(form.items[2:], _NATIVE_FIELDS, _NATIVE_FIELDS, form)
+        if children:
+            raise Diagnostic("native grant permits only its four options", children[0].span)
+        ident = _uint(fields[":id"], 0xFFFFFFFF, "native ID", 1)
+        if ident in ids:
+            raise Diagnostic("duplicate native ID", fields[":id"].span)
+        try:
+            native = parse_native_grant(name, fields[":args"], fields[":returns"], fields[":effects"],
+                                        ident)
+        except ManifestError as exc:
+            raise Diagnostic(str(exc), name.span) from exc
+        if native.name in grants:
+            raise Diagnostic("duplicate native name", name.span)
+        ids.add(ident)
+        grants[native.name] = (NativeGrant(native), form.span, name.span)
+    return grants
+
+
+def read_contract(path) -> MachineContract:
+    source = str(path)
+    start = Span(source, 0, 0, 1, 1)
+    try:
+        text = read_source(path)
+    except UnicodeDecodeError as exc:
+        raise invalid_utf8(source, exc, "machine contract is not valid UTF-8") from exc
+    except ManifestError as exc:
+        raise Diagnostic(str(exc), start) from exc
+    forms = read(text, source, allow_strings=False)
+    if not forms or head(forms[0]) != "machine-contract" or len(forms[0].items) < 2:
+        raise Diagnostic("expected one (machine-contract NAME ...) form",
+                         forms[0].span if forms else start)
+    if len(forms) != 1:
+        raise Diagnostic("expected only one machine-contract form", forms[1].span)
+    form = forms[0]
+    machine_name(form.items[1])
+    fields, children = _options(form.items[2:], _FIELDS, _FIELDS, form)
+    for key, expected in ((":version", _VERSION), (":package-version", _PACKAGE_VERSION),
+                          (":entry-id", MACHINE_ENTRY_ID)):
+        _uint(fields[key], expected, key, expected)
+    if _symbol(fields[":profile"], "thread profile") != "thread":
+        raise Diagnostic("machine contract requires the thread profile", fields[":profile"].span)
+    name = _name(fields[":trait"], "trait name")
+    limits = {key: (_uint(fields[key], maximum, key, minimum), fields[key].span)
+              for key, (maximum, minimum) in VM_LIMITS.items()}
+    binding_forms = trait_binding_forms(form.span, fields[":interface-id"],
+                                        fields[":input"], fields[":result"])
+    manifest, _ = parse_binding_forms("", binding_forms)
+
+    libraries, custom = [], []
+    for child in children:
+        if head(child) == "library" and len(child.items) >= 2:
+            libraries.append(child)
+        else:
+            custom.append(child)
+    grants = _read_grants(custom)
+    if conflict := native_namespace_conflict(grants):
+        raise Diagnostic(f"native export conflicts with namespace: {conflict}", grants[conflict][2])
+    manifest = replace(manifest, natives=tuple(row for row, _, _ in grants.values()))
+    selection = ListNode(tuple(child.items[1] for child in libraries), form.span)
+    manifest, _ = add_trait_libraries(manifest, selection, public=True)
+
+    # Library selection is explicit and the supplied descriptors must match
+    # the maintained library exactly; do not infer any additional grants.
+    expected = {}
+    for row in manifest.natives:
+        if row.library is not None:
+            expected.setdefault(row.library, {})[row.native.name] = row
+    for library_form in libraries:
+        library = library_form.items[1].name  # Validated by add_trait_libraries.
+        catalog = expected[library]
+        supplied = _read_grants(library_form.items[2:])
+        for native_name, (row, span, _) in supplied.items():
+            expected_row = catalog.get(native_name)
+            if expected_row is None or row.native != expected_row.native:
+                raise Diagnostic(f"incompatible {library} library grant: {native_name}", span)
+        if missing := catalog.keys() - supplied.keys():
+            raise Diagnostic(f"incomplete {library} library grants; missing {min(missing)}",
+                             library_form.span)
+        grants.update(supplied)
+
+    if (recorder := _facts.active()) is not None:
+        recorder.traits[name] = fields[":trait"].span
+        for row in manifest.natives:
+            _, span, name_span = grants[row.native.name]
+            recorder.native(row, span, name_span)
+    return MachineContract(Trait(name, manifest), limits)
+
+
+def analyze_contract(source, *, contract_path, behavior_name=None, tier="builtins"):
+    contract = read_contract(contract_path)
+    compiled, warnings = compile_trait_behavior(
+        source, contract.trait, behavior_name=behavior_name, tier=tier,
+        required_package_version=_PACKAGE_VERSION)
+    for key, required in machine_requirements(compiled).items():
+        limit, span = contract.limits[key]
+        if required > limit:
+            raise Diagnostic(f"{key}: behavior requires {required}, machine limit is {limit}", span)
+    return package_outputs(compiled), warnings

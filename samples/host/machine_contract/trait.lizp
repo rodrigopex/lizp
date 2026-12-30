@@ -1,0 +1,3 @@
+(vm-trait monitoring :id 9300 :input u32 :result u32 :libraries (std)
+  (defnative sensor.adjust :id 17 :args (u32) :returns u32
+    :effects nonblocking :binding adapter :c-function board_adjust_reading))

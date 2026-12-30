@@ -6,11 +6,13 @@ import json
 import os
 import re
 import stat
+import unicodedata
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Generic, TypeVar
 
 from tools import bvm_package
 
@@ -140,19 +142,26 @@ class EntryDescriptor:
 
 
 @dataclass(frozen=True)
-class NativeDescriptor:
+class NativeGrant:
     native: Native
-    binding_kind: str
-    symbol: str
-    library: str | None = None
+    library: str | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
-class Manifest:
+class NativeDescriptor(NativeGrant):
+    binding_kind: str
+    symbol: str
+
+
+_Grant = TypeVar("_Grant", bound=NativeGrant, covariant=True)
+
+
+@dataclass(frozen=True)
+class Manifest(Generic[_Grant]):
     interface_id: int
     behavior: str
     entries: tuple[EntryDescriptor, ...]
-    natives: tuple[NativeDescriptor, ...]
+    natives: tuple[_Grant, ...]
 
 
 # Unsaved editor text, keyed by real path. Set only through source_overrides().
@@ -181,6 +190,19 @@ def write_outputs(output_dir: str | Path, outputs: tuple[Output, ...]) -> None:
             (output / name).write_bytes(content)
         else:
             (output / name).write_text(content, encoding=encoding)
+
+
+def planned_path_alias(first: Path, second: Path) -> bool:
+    """Compare resolved paths, including hard links and not-yet-written outputs."""
+    if first == second:
+        return True
+    try:
+        return first.samefile(second)
+    except FileNotFoundError:
+        # Conservatively reject case and Unicode normalization variants of
+        # a planned path even if one of its names does not yet exist.
+        return (unicodedata.normalize("NFD", str(first).casefold())
+                == unicodedata.normalize("NFD", str(second).casefold()))
 
 
 def read_source(path: str | Path, *, limit: int = Limits().source_bytes) -> str:
@@ -268,6 +290,44 @@ def _choice(node, choices, label):
     return choices[name]
 
 
+def parse_native_grant(name, args, result, effects, ident: int) -> Native:
+    """Validate the public part of a native declaration, independently of its C ABI."""
+    spelling = _symbol(name, "a qualified native name")
+    intrinsic = spelling.startswith("lizp.scalar.")
+    parts = _segments(spelling, "native name", qualified=True)
+    if not intrinsic and (parts[0] in RESERVED_NAMES or parts[0] in {"lizp", "t", "nil"}):
+        raise ManifestError("native export has a reserved root")
+    args, result = native_signature(args, result)
+    effect = _choice(effects, _EFFECTS, "native effects")
+    if intrinsic and _INTRINSIC_SIGNATURES.get(spelling) != (args, result):
+        raise ManifestError(f"intrinsic signature mismatch: {spelling}")
+    return Native(spelling, ident, args, result, effect)
+
+
+def _intrinsic_signatures():
+    signatures = {}
+    for typ in (Scalar.I32, Scalar.U32):
+        tname = typ.value[5:]
+        for op in ("add", "sub", "mul", "div", "eq", "ne", "lt", "le", "gt", "ge"):
+            result = typ if op in ("add", "sub", "mul", "div") else Scalar.BOOL
+            signatures[f"lizp.scalar.{tname}.{op}"] = ((typ, typ), result)
+        other = Scalar.U32 if typ is Scalar.I32 else Scalar.I32
+        signatures[f"lizp.scalar.{tname}.to-{other.value[5:]}"] = ((typ,), other)
+    return signatures
+
+
+_INTRINSIC_SIGNATURES = _intrinsic_signatures()
+
+
+def native_namespace_conflict(names) -> str | None:
+    exports = {name for name in names if not name.startswith("lizp.scalar.")}
+    namespaces = set()
+    for name in exports:
+        parts = name.split(".")
+        namespaces.update(".".join(parts[:end]) for end in range(1, len(parts)))
+    return min(exports & namespaces, default=None)
+
+
 def _entry_descriptor(form):
     if len(form.items) not in (6, 7):
         raise Diagnostic("expected (entry-abi name id (types ...) result profile [fuel-ceiling])",
@@ -329,7 +389,7 @@ def _native_fields(form, infer_native_ids):
 
 
 def parse_bindings(text: str, source: str, *, infer_default: bool = False,
-                   infer_native_ids: bool = False) -> tuple[Manifest, str]:
+                   infer_native_ids: bool = False) -> tuple[Manifest[NativeDescriptor], str]:
     """Read literal build declarations, leaving only behavior source to lower."""
     manifest, declarations = parse_binding_forms(
         text, read(text, source, allow_strings=False), infer_default=infer_default,
@@ -366,7 +426,6 @@ def parse_binding_forms(text, forms, *, infer_default=False, infer_native_ids=Fa
     natives = []
     native_ids, native_names = set(), set()
     symbols: dict[str, tuple] = {}
-    export_names, namespaces = set(), set()
     for form in declarations:
         if head(form) not in native_forms:
             continue
@@ -379,20 +438,10 @@ def parse_binding_forms(text, forms, *, infer_default=False, infer_native_ids=Fa
             if ident in native_ids:
                 raise Diagnostic("duplicate native ID", form.span)
             native_ids.add(ident)
-        name = _symbol(name, "a qualified native name")
-        intrinsic = name.startswith("lizp.scalar.")
-        parts = _segments(name, "native name", qualified=True)
-        if name in native_names:
+        native = parse_native_grant(name, args, result, fields[":effects"], ident)
+        if native.name in native_names:
             raise Diagnostic("duplicate native name", form.span)
-        if not intrinsic:
-            if parts[0] in RESERVED_NAMES or parts[0] in {"lizp", "t", "nil"}:
-                raise ManifestError("native export has a reserved root")
-            export_names.add(name)
-            for end in range(1, len(parts)):
-                namespaces.add(".".join(parts[:end]))
-        native_names.add(name)
-        args, result = native_signature(args, result)
-        effects = _choice(fields[":effects"], _EFFECTS, "native effects")
+        native_names.add(native.name)
         kind = _choice(fields[":binding"], BINDING_KINDS, "binding kind")
         _symbol(symbol, "a C function name")
         symbol = text[symbol.span.start:symbol.span.end]
@@ -404,7 +453,7 @@ def parse_binding_forms(text, forms, *, infer_default=False, infer_native_ids=Fa
                        and symbol[len(prefix)].islower()
                        for prefix in _C_RESERVED_PREFIXES + _C11_RESERVED_FAMILIES)):
             raise ManifestError("binding symbol must be a non-reserved external C identifier")
-        c_signature = ("frame",) if kind == "frame" else ("adapter", args, result)
+        c_signature = ("frame",) if kind == "frame" else ("adapter", native.args, native.result)
         previous_signature = symbols.get(symbol)
         # Frame symbols share one callback prototype. Adapter symbols can be
         # reused only for identical ordered scalar arguments and result type.
@@ -412,9 +461,8 @@ def parse_binding_forms(text, forms, *, infer_default=False, infer_native_ids=Fa
             raise ManifestError(
                 f"binding symbol {symbol} is reused with an incompatible C prototype")
         symbols[symbol] = c_signature
-        if intrinsic and kind != "frame":
+        if native.name.startswith("lizp.scalar.") and kind != "frame":
             raise ManifestError("Lizp scalar intrinsics require frame bindings")
-        native = Native(name, ident, args, result, effects)
         natives.append(NativeDescriptor(native, kind, symbol))
         if (recorder := _facts.active()) is not None:
             recorder.native(natives[-1], form.span, name_node.span)
@@ -429,34 +477,12 @@ def parse_binding_forms(text, forms, *, infer_default=False, infer_native_ids=Fa
             next_id += 1
         natives[index] = replace(row, native=replace(row.native, id=next_id))
         next_id += 1
-    conflict = export_names & namespaces
-    if conflict:
-        raise ManifestError(f"native export conflicts with namespace: {min(conflict)}")
-
-    # Validate compiler-resolved intrinsic names, exact signatures, and effects.
-    intrinsic_signatures = {}
-    for typ in (Scalar.I32, Scalar.U32):
-        tname = typ.value[5:]
-        for op, args, result in (
-            ("add", (typ, typ), typ), ("sub", (typ, typ), typ),
-            ("mul", (typ, typ), typ), ("div", (typ, typ), typ),
-            ("eq", (typ, typ), Scalar.BOOL), ("ne", (typ, typ), Scalar.BOOL),
-            ("lt", (typ, typ), Scalar.BOOL), ("le", (typ, typ), Scalar.BOOL),
-            ("gt", (typ, typ), Scalar.BOOL), ("ge", (typ, typ), Scalar.BOOL),
-        ):
-            intrinsic_signatures[f"lizp.scalar.{tname}.{op}"] = (args, result)
-        other = Scalar.U32 if typ is Scalar.I32 else Scalar.I32
-        intrinsic_signatures[f"lizp.scalar.{tname}.to-{other.value[5:]}"] = ((typ,), other)
-    for descriptor in natives:
-        native = descriptor.native
-        if native.name.startswith("lizp.scalar."):
-            expected = intrinsic_signatures.get(native.name)
-            if expected is None or expected != (native.args, native.result):
-                raise ManifestError(f"intrinsic signature mismatch: {native.name}")
+    if conflict := native_namespace_conflict(native_names):
+        raise ManifestError(f"native export conflicts with namespace: {conflict}")
     return Manifest(interface_id, behavior, tuple(entries), tuple(natives)), declarations
 
 
-def _source_signatures(manifest: Manifest, source: str, tier: str,
+def _source_signatures(manifest: Manifest[NativeGrant], source: str, tier: str,
                        source_name: str = "source.lizp", *, forms=None, sleep_native=None):
     if (recorder := _facts.active()) is not None:
         for descriptor in manifest.natives:
@@ -517,7 +543,7 @@ def _c_literal_types(types: tuple[Scalar, ...]) -> str:
     return ", ".join(ids[t] for t in types) or "0"
 
 
-def generate_c(manifest: Manifest, declarations: str, *, embedded=None,
+def generate_c(manifest: Manifest[NativeDescriptor], declarations: str, *, embedded=None,
                linked=None, machine=False, machine_users=None) -> tuple[str, str]:
     """Return generated header/source with compile-time exact pointer checks."""
     external_declarations = "" if embedded is not None else """\
