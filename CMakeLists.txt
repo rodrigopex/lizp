@@ -488,6 +488,7 @@ if(BUILD_TESTING)
     set_tests_properties(lizp_native_lifetimes PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
 
     add_subdirectory(samples/host/indexed_locations)
+    add_subdirectory(samples/host/ascii_text)
     add_subdirectory(samples/host/memory)
 
     # The planned v5 machine and its update use the same public contract

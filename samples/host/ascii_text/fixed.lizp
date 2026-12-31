@@ -1,0 +1,4 @@
+(vm ascii_sample :implements ascii-display :preload initial
+  :package-bytes 2048 :stack-cells 8 :data-cells 8 :binding-slots 12
+  :scratch-bytes 4096 :fuel 128 :location-slots 8
+  :owned-registers ((calibration 1 0)))

@@ -58,10 +58,10 @@ def require_registers(compiled, registers, schema, span):
                              f"{local} local and {persistent} persistent registers", span)
 
 
-def scope_capacity(registers, selections=0, span=None):
-    count = selections + sum(local for local, _ in registers.values())
+def scope_capacity(registers, selections=0, span=None, *, text_scopes=0):
+    count = selections + text_scopes + sum(local for local, _ in registers.values())
     if count > 65535:
-        raise Diagnostic("local registers plus selection slots must fit 65535 scopes", span)
+        raise Diagnostic("local registers plus selection slots and text scopes must fit 65535 scopes", span)
     return count
 
 

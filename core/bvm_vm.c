@@ -8,7 +8,7 @@ struct span {
     size_t size;
 };
 
-enum { WRITABLE_SPANS = 12 };
+enum { WRITABLE_SPANS = 13 };
 
 #if defined(BVM_FLAT_ADDRESS_SPACE) && BVM_FLAT_ADDRESS_SPACE
 /* The port guarantees byte-linear uintptr_t values. Subtract the smaller
@@ -49,6 +49,12 @@ static struct span selection_span(const struct bvm_location_config *locations)
            (struct span){indexed->indices, (size_t)indexed->capacity * sizeof(*indexed->indices)};
 }
 
+static struct span text_span(const struct bvm_location_config *locations)
+{
+    const struct bvm_text_config *text = locations == NULL ? NULL : locations->text;
+    return text == NULL ? (struct span){0} : (struct span){text->bytes, text->capacity};
+}
+
 static void writable_spans(const struct bvm_vm *vm, const struct bvm_vm_config *config,
                            const struct bvm_vm_workspace *workspace,
                            struct span spans[WRITABLE_SPANS])
@@ -75,6 +81,7 @@ static void writable_spans(const struct bvm_vm *vm, const struct bvm_vm_config *
     spans[10] = (struct span){workspace == NULL ? NULL : workspace->lock,
                               workspace == NULL ? 0u : workspace->lock_size};
     spans[11] = selection_span(locations);
+    spans[12] = text_span(locations);
 }
 
 static struct bvm_package_authority vm_authority(const struct bvm_vm_config *config)
@@ -149,6 +156,11 @@ static bool overlaps_authority(struct span span, const struct bvm_vm_config *con
         if (l->indexed != NULL && overlaps(span, (struct span){l->indexed, sizeof(*l->indexed)})) {
             return true;
         }
+        const struct bvm_text_config *text = l->text;
+        if (text != NULL && (overlaps(span, (struct span){text, sizeof(*text)}) ||
+            overlaps(span, (struct span){text->natives, (size_t)text->native_count * sizeof(*text->natives)}))) {
+            return true;
+        }
         for (size_t i = 0; i < l->type_count; ++i) {
             const struct bvm_location_type *t = &l->types[i];
             if (overlaps(span, (struct span){t->members, (size_t)t->member_count * sizeof(*t->members)})) {
@@ -177,11 +189,11 @@ static bool overlaps_authority(struct span span, const struct bvm_vm_config *con
 
 static bool valid_locations(const struct bvm_location_config *l, uint8_t scalar_count)
 {
-    if (l->type_count == 0u || l->types == NULL ||
+    if ((l->type_count == 0u ? l->text == NULL : l->types == NULL) ||
         (l->object_count != 0u && l->objects == NULL) ||
         (l->lifetimes == NULL && l->object_count == 0u) ||
         l->object_count > UINT8_MAX - scalar_count ||
-        SIZE_MAX / (size_t)l->type_count < sizeof(*l->types) ||
+        (l->type_count != 0u && SIZE_MAX / (size_t)l->type_count < sizeof(*l->types)) ||
         (l->object_count != 0u && SIZE_MAX / (size_t)l->object_count < sizeof(*l->objects)) ||
         l->capacity > UINT16_MAX || l->capacity > SIZE_MAX / sizeof(*l->banks[0])) {
         return false;
@@ -296,6 +308,41 @@ static bool valid_lifetimes(const struct bvm_vm_config *config)
     return true;
 }
 
+static bool valid_text_config(const struct bvm_vm_config *config)
+{
+    const struct bvm_location_config *l = config->locations;
+    const struct bvm_text_config *text = l->text;
+    if (text == NULL) {
+        return true;
+    }
+    if (l->indexed == NULL || l->lifetimes == NULL ||
+        text->scope_capacity > l->lifetimes->scope_capacity ||
+        !count_fits(text->capacity, sizeof(*text->bytes), text->bytes) ||
+        !count_fits(text->native_count, sizeof(*text->natives), text->natives)) {
+        return false;
+    }
+    size_t next = 0u, object = 0u;
+    for (size_t i = 0; i < text->native_count; ++i) {
+        const uint32_t id = text->natives[i];
+        if (i != 0u && id <= text->natives[i - 1u]) {
+            return false;
+        }
+        while (next < config->native_count && config->natives[next].id < id) {
+            ++next;
+        }
+        while (object < l->lifetimes->native_count && l->lifetimes->natives[object].native_id < id) {
+            ++object;
+        }
+        if (next == config->native_count || config->natives[next].id != id ||
+            config->natives[next].signature.argc != 0u ||
+            config->natives[next].signature.resultc > 1u ||
+            (object < l->lifetimes->native_count && l->lifetimes->natives[object].native_id == id)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool valid_config(const struct bvm_vm *vm, const struct bvm_vm_config *config,
                          bool typed, uint8_t profile, const struct bvm_vm_workspace *workspace)
 {
@@ -339,7 +386,7 @@ static bool valid_config(const struct bvm_vm *vm, const struct bvm_vm_config *co
          (profile == BVM_PACKAGE_INDEXED_VERSION) != (l->indexed != NULL) ||
          (l->indexed != NULL &&
           !count_fits(l->indexed->capacity, sizeof(*l->indexed->indices), l->indexed->indices)) ||
-         (l->lifetimes != NULL && !valid_lifetimes(config))))) {
+         (l->lifetimes != NULL && !valid_lifetimes(config)) || !valid_text_config(config)))) {
         return false;
     }
     const struct bvm_package_authority authority = vm_authority(config);

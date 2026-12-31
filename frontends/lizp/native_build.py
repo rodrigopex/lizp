@@ -298,6 +298,12 @@ def parse_native_grant(name, args, result, effects, ident: int, *, locations=Non
     if not intrinsic and (parts[0] in RESERVED_NAMES or parts[0] in {"lizp", "t", "nil"}):
         raise ManifestError("native export has a reserved root")
     objects = ()
+    text_arg = bool(locations and locations.text and isinstance(args, ListNode) and
+                    len(args.items) == 1 and isinstance(args.items[0], Symbol) and args.items[0].name == "text")
+    if text_arg:
+        if intrinsic:
+            raise Diagnostic("scalar intrinsics cannot take text", args.span)
+        args = ListNode((), args.span)
     if locations is not None and locations.lifetime:
         from .native_lifetimes import native_args
 
@@ -306,7 +312,7 @@ def parse_native_grant(name, args, result, effects, ident: int, *, locations=Non
     effect = _choice(effects, _EFFECTS, "native effects")
     if intrinsic and _INTRINSIC_SIGNATURES.get(spelling) != (args, result):
         raise ManifestError(f"intrinsic signature mismatch: {spelling}")
-    return Native(spelling, ident, args, result, effect, objects)
+    return Native(spelling, ident, args, result, effect, objects, text_arg)
 
 
 def _intrinsic_signatures():
@@ -459,7 +465,7 @@ def parse_binding_forms(text, forms, *, infer_default=False, infer_native_ids=Fa
                        for prefix in _C_RESERVED_PREFIXES + _C11_RESERVED_FAMILIES)):
             raise ManifestError("binding symbol must be a non-reserved external C identifier")
         c_signature = ("frame",) if kind == "frame" else (
-            "adapter", native.args, native.object_args, native.result)
+            "adapter", native.args, native.object_args, native.result, native.text_arg)
         previous_signature = symbols.get(symbol)
         # Frame symbols share one callback prototype. Adapter symbols can be
         # reused only for identical ordered arguments and result type.
@@ -613,6 +619,8 @@ bool bvm_manifest_bind_natives(struct bvm_native_authority *bvm_manifest_out,
         else:
             fn_type = _signature_type(native.args, native.result)
             object_types = []
+            if native.text_arg:
+                fn_type = f"{_c_type(native.result) if native.result else 'void'} (*)(void *, const char *)"
             if native.object_args:
                 c_params = [_c_type(s) for s in native.args]
                 for obj in native.object_args:
@@ -670,6 +678,12 @@ bool bvm_manifest_bind_natives(struct bvm_native_authority *bvm_manifest_out,
                     f"{stack_name}, {i}u, UINT32_C({obj.type_id}));\n"
                     f"    if ({local} == NULL) {{ return -1; }}")
                 args.insert(obj.position, local)
+            if native.text_arg:
+                local = f"bvm_manifest_text_{native.id}"
+                native_prelude.append(
+                    f"    const char *{local} = bvm_native_read_text({stack_name});\n"
+                    f"    if ({local} == NULL) {{ return -1; }}")
+                args.append(local)
             call_args = ", ".join((user_name, *args))
             if native.result is None:
                 native_prelude.append(f"    ({desc.symbol})({call_args});\n    return 0;\n}}")
@@ -883,6 +897,9 @@ def _report_json(compiled) -> bytes:
         data["object_arguments"] = report.object_arguments
     if report.selection_slots is not None:
         data["selection_slots"] = report.selection_slots
+    if report.text_bytes is not None:
+        data["text_bytes"] = report.text_bytes
+        data["text_scopes"] = report.text_scopes
     if report.scope_depth is not None:
         data["native_lifetimes"] = {
             "registers": [{"type_id": typ, "local": local, "persistent": persistent}

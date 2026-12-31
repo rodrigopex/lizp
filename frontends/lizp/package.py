@@ -6,7 +6,8 @@ from dataclasses import dataclass, replace
 from tools import bvm_asm, bvm_package
 
 from .ir import (
-    Behavior, Cell, Effects, Enter, Entry, Instruction, Native, ObjectCall, Op, Profile, Scalar, Slot,
+    Behavior, Cell, Effects, Enter, Entry, FormatCall, Instruction, Native, ObjectCall,
+    Op, Profile, Scalar, Slot, TextCall, TextEnter,
 )
 from .reader import Diagnostic
 from .reloads import drop_discarded_reloads
@@ -43,6 +44,8 @@ class ResourceReport:
     object_call_sites: int = 0
     persistent_defaults: int = 0
     selection_slots: int | None = None
+    text_bytes: int | None = None
+    text_scopes: int = 0
 
 
 @dataclass(frozen=True)
@@ -84,6 +87,8 @@ def _native_descriptor(native: object, owner: str) -> bvm_package.NativeContract
         raise ValueError(f"{owner} name must be a string")
     if type(native.effects) is not Effects:
         raise ValueError(f"{owner} has an invalid effects value")
+    if type(native.text_arg) is not bool or (native.text_arg and (native.args or native.object_args)):
+        raise ValueError(f"{owner} has an invalid text projection")
     signature = _signature(native.args, native.result, owner)
     return bvm_package.NativeContract(
         ident, bvm_package.Effect[native.effects.name], signature)
@@ -106,7 +111,7 @@ def _opcode(op, lifetime):
 def _entry_code(instructions: tuple[Instruction, ...], imports: dict[int, int],
                 native_descriptors: dict[int, Native], slot_count: int,
                 place_ordinals: dict[bvm_package.Place, int], *, lifetime=False,
-                enters=None, calls=None) -> bytes:
+                enters=None, calls=None, buffers=None, sites=None) -> bytes:
     labels: dict[int, int] = {}
     offsets: list[int] = []
     at = 0
@@ -164,26 +169,54 @@ def _entry_code(instructions: tuple[Instruction, ...], imports: dict[int, int],
                 raise ValueError(f"{op.name} target must be a forward instruction start")
             result.extend(target.to_bytes(2, "little"))
         elif op is Op.NATIVE:
-            call = operand if isinstance(operand, ObjectCall) else None
-            if call is not None and lifetime:
+            if isinstance(operand, FormatCall):
+                if sites is None:
+                    raise ValueError("format requires the ASCII extension")
+                types = bytes(_typ(t, "format argument") for t in operand.types)
+                if len(types) > 255 or len(operand.chunks) != len(types) + 1:
+                    raise ValueError("invalid format signature")
+                data = bytes((len(types),)) + types + b"".join(
+                    _uint(len(chunk), 16, "format chunk length").to_bytes(2, "little") + chunk
+                    for chunk in operand.chunks)
+                sites[pc] = bvm_package.TextSite(bvm_package.TEXT_FORMAT, operand.buffer, data)
+                result.extend(b"\xff\xff")
+                continue
+            call = operand if isinstance(operand, (ObjectCall, TextCall)) else None
+            if call is not None:
                 operand = call.native
             if type(operand) is not Native:
                 raise ValueError("NATIVE operand must be a Native descriptor")
             _native_descriptor(operand, "NATIVE operand")
             if operand.id not in imports or operand != native_descriptors[operand.id]:
                 raise ValueError("NATIVE operand is not a declared import")
+            if isinstance(call, TextCall) and not operand.text_arg:
+                raise ValueError("text NATIVE operand has no text grant")
+            if isinstance(call, ObjectCall) and not operand.object_args:
+                raise ValueError("object NATIVE operands have no object grant")
             if operand.object_args:
-                if call is None or len(call.places) != len(operand.object_args):
+                if not lifetime or not isinstance(call, ObjectCall) or len(call.places) != len(operand.object_args):
                     raise ValueError("object NATIVE requires its mapped operands")
                 calls[pc] = tuple((place_ordinals[p] - slot_count, grant.position, grant.rights)
                                   for p, grant in zip(call.places, operand.object_args))
+            if operand.text_arg:
+                if sites is None or not isinstance(call, TextCall):
+                    raise ValueError("text NATIVE requires a mapped text operand")
+                value = call.operand
+                sites[pc] = (bvm_package.TextSite(bvm_package.TEXT_LITERAL, data=value + b"\x00")
+                             if type(value) is bytes else bvm_package.TextSite(bvm_package.TEXT_VIEW, value))
             result.extend(imports[operand.id].to_bytes(2, "little"))
         elif op is Op.ENTER:
-            if type(operand) is not Enter or len(enters) >= 65535:
+            if len(enters) >= 65535:
                 raise ValueError("invalid ENTER plan or plan capacity exceeded")
             result.extend(len(enters).to_bytes(2, "little"))
-            enters.append((place_ordinals[operand.destination] - slot_count,
-                           place_ordinals[operand.source] - slot_count if operand.source else 65535))
+            if isinstance(operand, TextEnter) and buffers is not None:
+                enters.append((bvm_package.TEXT_SENTINEL, len(buffers)))
+                buffers.append((operand.offset, operand.capacity))
+            elif type(operand) is Enter:
+                enters.append((place_ordinals[operand.destination] - slot_count,
+                               place_ordinals[operand.source] - slot_count if operand.source else 65535))
+            else:
+                raise ValueError("invalid ENTER plan")
         elif op in (Op.DROP, Op.HALT, Op.LEAVE):
             if operand is not None:
                 raise ValueError(f"{op.name} takes no operand")
@@ -195,11 +228,13 @@ def _entry_code(instructions: tuple[Instruction, ...], imports: dict[int, int],
 def emit_package(behavior: Behavior, *, package_version: int = 1,
                  sleep: bvm_package.SleepContract | None = None,
                  trim_discarded_reloads: bool = False,
-                 objects: tuple[bvm_package.ObjectParameter, ...] = ()) -> CompiledPackage:
+                 objects: tuple[bvm_package.ObjectParameter, ...] = (), text: bool = False) -> CompiledPackage:
     """Emit deterministic bytes and resources; v1 remains the unchanged default."""
     if type(behavior) is not Behavior:
         raise TypeError("behavior must be an ir.Behavior")
     indexed = package_version == bvm_package.INDEXED_PACKAGE_VERSION
+    if text and not indexed:
+        raise ValueError("ASCII extension requires package v6")
     lifetime = package_version == bvm_package.LIFETIME_PACKAGE_VERSION or indexed
     mapped = package_version == bvm_package.LOCATION_PACKAGE_VERSION or lifetime
     typed = package_version == bvm_package.TYPED_PACKAGE_VERSION or mapped
@@ -258,6 +293,8 @@ def emit_package(behavior: Behavior, *, package_version: int = 1,
     if not lifetime and (behavior.native_defaults or behavior.persistent_registers or
                          any(n.object_args for n in imports)):
         raise ValueError("native lifetimes require package v5")
+    if not text and any(n.text_arg for n in imports):
+        raise ValueError("text natives require the ASCII extension")
     import_ids = [native.id for native in imports]
     if len(set(import_ids)) != len(import_ids):
         raise ValueError("duplicate native ID")
@@ -311,20 +348,22 @@ def emit_package(behavior: Behavior, *, package_version: int = 1,
     contracts = []
     codes = []
     enter_rows, call_rows = [], {}
+    buffers, text_sites = ([], {}) if text else (None, None)
     for entry in entries:
         if entry.id == 0 and entry.args:
             raise ValueError("default entry must not have arguments")
         signature = _signature(entry.args, entry.result, f"entry {entry.id}")
         profile = bvm_package.Profile[entry.profile.name]
         code = _entry_code(entry.code, import_ordinals, native_descriptors, len(slots), ordinals,
-                           lifetime=lifetime, enters=enter_rows, calls=call_rows)
+                           lifetime=lifetime, enters=enter_rows, calls=call_rows, buffers=buffers, sites=text_sites)
         contracts.append((entry, signature, profile))
         codes.append(code)
     plans = None
     if lifetime:
         defaults = tuple(sorted((ordinals[place] - len(slots), cell.bits)
                                 for place, cell in behavior.native_defaults))
-        plans = bvm_package.LifetimePlans(tuple(enter_rows), defaults, call_rows)
+        extension = bvm_package.TextPlans(tuple(buffers), text_sites) if buffers or text_sites else None
+        plans = bvm_package.LifetimePlans(tuple(enter_rows), defaults, call_rows, extension)
     section = bvm_package.location_section(objects, places, lifetime=plans, indexed=indexed) if mapped else b""
     if mapped:
         framed_objects, _, _ = bvm_package.location_records(section, len(slots), argument_cells,
@@ -407,5 +446,7 @@ def emit_package(behavior: Behavior, *, package_version: int = 1,
         argument_cells if typed else None, len(places) if mapped else None, len(objects),
         register_counts, behavior.scope_depth if lifetime else None,
         len(enter_rows), len(call_rows), len(behavior.native_defaults),
-        behavior.selection_slots if indexed else None)
+        behavior.selection_slots if indexed else None,
+        max((offset + size for offset, size in buffers), default=0) if text else None,
+        behavior.text_scopes)
     return CompiledPackage(data, report)

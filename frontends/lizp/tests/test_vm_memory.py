@@ -106,6 +106,27 @@ class MemoryPlanningTest(unittest.TestCase):
         with self.assertRaisesRegex(Diagnostic, ":arena-cells: behavior requires 52"):
             analyze_contract(updates, contract_path=contract, behavior_name="dense")
 
+    def test_compact_scopes_use_live_depth_not_sum_of_sibling_kinds(self):
+        self.vm.write_text("(vm test :implements ascii-display :compact t :preload siblings)")
+        owned = "(copy-structure (field input calibration))"
+        text = "(make-string-buffer 12)"
+        declaration = "(behavior siblings :requires ascii-display :args ((input (const reading)) (fail bool))"
+        self.known.write_text(f"{declaration} (let ((c {owned})) (sample.adjust c)) "
+                              f"(let ((b {text})) (display.text b)) (u32 0))")
+        outputs, _ = analyze_vm(self.vm, declarations="board_api.h",
+                                trait_path=SAMPLE.parent / "ascii_text/trait.lizp",
+                                behavior_source=self.known, export_machine_contract=True)
+        files = {name: data for name, data, _ in outputs}
+        self.assertIn(".scope_capacity = 1,", files["bvm_machine_test.c"])
+        self.assertEqual(json.loads(files["vm_resources.json"])["native_lifetimes"]["scope_slots"], 1)
+        contract = self.directory / "machine-contract.lizp"
+        contract.write_bytes(files["machine-contract.lizp"])
+        analyze_contract(self.known, contract_path=contract)
+        self.known.write_text(f"{declaration} (let ((c {owned}) (b {text})) "
+                              "(sample.adjust c) (display.text b)) (u32 0))")
+        with self.assertRaisesRegex(Diagnostic, ":scope-slots: behavior requires 2"):
+            analyze_contract(self.known, contract_path=contract)
+
     @unittest.skipUnless(shutil.which("cc"), "requires a C11 compiler")
     def test_target_rejects_cap_that_cannot_fit_metadata(self):
         for cap in (1, 568):

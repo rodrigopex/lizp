@@ -19,7 +19,7 @@ DEFNATIVE_OPTIONS = NATIVE_OPTIONS | {":kind", ":args", ":returns", ":c-function
 DEFNATIVE_REQUIRED = frozenset((":args", ":returns", ":c-function", ":effects", ":binding"))
 
 TRAIT_OPTIONS = frozenset((":id", ":input", ":args", ":result", ":libraries", ":msleep",
-                           ":package-version"))
+                           ":package-version", ":text"))
 TRAIT_REQUIRED = frozenset((":id", ":result"))
 MSLEEP_OPTIONS = frozenset((":id", ":max-call-ms", ":max-invocation-ms"))
 
@@ -32,6 +32,9 @@ SELECTION_LIMIT = ":selection-slots"
 MEMORY_LIMIT = ":memory"
 ARENA_LIMIT = ":arena-cells"
 SCOPE_LIMIT = ":scope-slots"
+TEXT_BYTES = ":text-bytes"
+TEXT_SCOPES = ":text-scopes"
+TEXT_LIMITS = {TEXT_BYTES: (65535, 0), TEXT_SCOPES: (65535, 0)}
 
 # Units match bvm_vm_config, including scratch bytes and per-bank binding slots.
 # A minimal u32 echo package is a 50-byte header, 15-byte entry and HALT;
@@ -43,7 +46,7 @@ VM_LIMITS = {
 }
 
 
-def vm_limits(typed, argc=0, object_count=0, lifetime=False, indexed=False):
+def vm_limits(typed, argc=0, object_count=0, lifetime=False, indexed=False, text=False):
     if not typed:
         return VM_LIMITS
     # A zero-argument void body can be HALT alone with no operand/data cells.
@@ -57,8 +60,11 @@ def vm_limits(typed, argc=0, object_count=0, lifetime=False, indexed=False):
     if indexed:
         limits[SELECTION_LIMIT] = (65535, 0)
         limits[":package-bytes"] = (0xFFFFFFFF, 83 + 10 * object_count)
+    if text:
+        limits.update(TEXT_LIMITS)
     return limits
 
 
 VM_FLAGS = frozenset((":sealed", ":implements", ":preload", ":allow-msleep", ":compact"))
-VM_OPTIONS = frozenset(VM_LIMITS) | VM_FLAGS | {LOCATION_LIMIT, OWNED_LIMIT, SELECTION_LIMIT, MEMORY_LIMIT}
+VM_OPTIONS = (frozenset(VM_LIMITS) | VM_FLAGS | {LOCATION_LIMIT, OWNED_LIMIT, SELECTION_LIMIT, MEMORY_LIMIT} |
+              TEXT_LIMITS.keys())

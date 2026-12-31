@@ -1,5 +1,6 @@
 #include "bvm_package_internal.h"
 #include "bvm_lifetimes_internal.h"
+#include "bvm_text_internal.h"
 
 #include <string.h>
 
@@ -94,6 +95,9 @@ static enum bvm_package_admission decode_all(const struct bvm_verified_package *
         const uint8_t *wire = view->private_lifetime_wire;
         const uint8_t *call = wire == NULL ? NULL : bvm_call_records(wire);
         size_t calls_left = wire == NULL ? 0u : bvm_read_u16(wire + 4);
+        const uint8_t *text = bvm_text_wire(view->private_lifetime_config, wire);
+        const uint8_t *site = text == NULL ? NULL : bvm_text_sites(text);
+        size_t sites_left = text == NULL ? 0u : bvm_read_u16(text + 3);
         bool call_mismatch = false;
         uint16_t count = 0u;
         for (size_t pc = 0; pc < entry.length; ++count) {
@@ -103,20 +107,28 @@ static enum bvm_package_admission decode_all(const struct bvm_verified_package *
                 return BVM_PACKAGE_CODE;
             }
             const uint8_t *operand = entry.code + pc + 1u;
+            const bool has_site = sites_left != 0u && bvm_read_u16(site) == pc;
+            const bool format = op == BVM_OP_NATIVE && has_site && site[2] == BVM_TEXT_FORMAT &&
+                                bvm_read_u16(operand) == UINT16_MAX;
             if ((op == BVM_OP_PUSH && !bvm_cell_valid(operand[0], bvm_read_u32(operand + 1))) ||
                 ((op == BVM_OP_LOAD || op == BVM_OP_STORE) &&
                  !slot_permitted(view, bvm_read_u16(operand), read_only, op == BVM_OP_STORE)) ||
-                (op == BVM_OP_NATIVE && bvm_read_u16(operand) >= view->private_import_count) ||
+                (op == BVM_OP_NATIVE && !format && bvm_read_u16(operand) >= view->private_import_count) ||
                 (op == BVM_OP_ENTER && bvm_read_u16(operand) >= bvm_read_u16(wire))) {
                 return BVM_PACKAGE_CODE;
             }
             if (wire != NULL) {
                 const bool has_call = calls_left != 0u && bvm_read_u16(call) == pc;
                 if (!call_mismatch) {
-                    call_mismatch = has_call && op != BVM_OP_NATIVE;
-                    if (op == BVM_OP_NATIVE) {
-                        call_mismatch = !valid_object_call(view, has_call ? call : NULL,
-                                                           bvm_read_u16(operand));
+                    call_mismatch = (has_call && (op != BVM_OP_NATIVE || format)) ||
+                                    (has_site && op != BVM_OP_NATIVE);
+                    if (op == BVM_OP_NATIVE && !format) {
+                        const uint16_t ordinal = bvm_read_u16(operand);
+                        const bool grant = bvm_text_granted(view->private_lifetime_config->text,
+                                                            view->private_bindings[ordinal]->id);
+                        call_mismatch = (has_site && site[2] == BVM_TEXT_FORMAT) ||
+                                        has_site != grant ||
+                                        !valid_object_call(view, has_call ? call : NULL, ordinal);
                     }
                 }
                 if (has_call) {
@@ -128,9 +140,16 @@ static enum bvm_package_admission decode_all(const struct bvm_verified_package *
                     return BVM_PACKAGE_CODE;
                 }
             }
+            if (has_site) {
+                --sites_left;
+                site += BVM_TEXT_SITE;
+            }
+            if (sites_left != 0u && bvm_read_u16(site) < pc + width) {
+                return BVM_PACKAGE_CODE;
+            }
             pc += width;
         }
-        if (calls_left != 0u) {
+        if (calls_left != 0u || sites_left != 0u) {
             return BVM_PACKAGE_CODE;
         }
         if (call_mismatch) {
@@ -304,7 +323,7 @@ static bool propagate(const struct flow_workspace *work, size_t target, size_t d
 
 static enum bvm_package_admission transfer(const struct bvm_verified_package *view,
                                              const uint8_t *insn, const struct flow_workspace *work,
-                                             size_t *depth)
+                                             size_t *depth, const uint8_t *text, size_t pc)
 {
     uint8_t pushed_type;
     switch (insn[0]) {
@@ -331,7 +350,12 @@ static enum bvm_package_admission transfer(const struct bvm_verified_package *vi
     }
     case BVM_OP_NATIVE: {
         const size_t ordinal = bvm_read_u16(insn + 1);
-        const struct bvm_signature sig = view->private_bindings[ordinal]->signature;
+        static const uint8_t bool_type = BVM_LITERAL_BOOL;
+        const uint8_t *plan = ordinal == UINT16_MAX ?
+                              bvm_text_data(text, bvm_find_text_site(text, pc)) : NULL;
+        const struct bvm_signature sig = plan != NULL ?
+            (struct bvm_signature){plan[0], 1u, plan + 1u} :
+            view->private_bindings[ordinal]->signature;
         if (*depth < sig.argc) {
             return BVM_PACKAGE_STACK_SHAPE;
         }
@@ -343,7 +367,7 @@ static enum bvm_package_admission transfer(const struct bvm_verified_package *vi
             return BVM_PACKAGE_STACK_CLAIM;
         }
         if (sig.resultc != 0u) {
-            memcpy(work->top + base, sig.types + sig.argc, sig.resultc);
+            memcpy(work->top + base, plan != NULL ? &bool_type : sig.types + sig.argc, sig.resultc);
         }
         *depth = base + sig.resultc;
         break;
@@ -353,7 +377,7 @@ static enum bvm_package_admission transfer(const struct bvm_verified_package *vi
         break;
     case BVM_OP_ENTER: {
         const uint8_t *plan = bvm_enter_record(view->private_lifetime_wire, bvm_read_u16(insn + 1));
-        if (selection_for(view, bvm_read_u16(plan)) != 0u) {
+        if (bvm_read_u16(plan) != UINT16_MAX && selection_for(view, bvm_read_u16(plan)) != 0u) {
             if (*depth == 0u || work->top[*depth - 1u] != BVM_LITERAL_U32) {
                 return BVM_PACKAGE_STACK_SHAPE;
             }
@@ -379,6 +403,7 @@ static enum bvm_package_admission verify_shapes(const struct bvm_verified_packag
     }
 
     const size_t count = map_instructions(view, entry, scratch);
+    const uint8_t *text = bvm_text_wire(view->private_lifetime_config, view->private_lifetime_wire);
     /* These products and the summed offsets fit by the portable quota check. */
     unsigned char *state = scratch + 2u * (size_t)entry->length;
     unsigned char *types = state + 4u * count;
@@ -419,7 +444,7 @@ static enum bvm_package_admission verify_shapes(const struct bvm_verified_packag
                 longest = path;
             }
         } else {
-            const enum bvm_package_admission status = transfer(view, insn, &work, &depth);
+            const enum bvm_package_admission status = transfer(view, insn, &work, &depth, text, pc);
             if (status != BVM_PACKAGE_ACCEPT) {
                 return status;
             }
@@ -468,6 +493,9 @@ static const struct bvm_location_plan *active_place(
     for (; top != 0u; top = read_scratch_u16(origins + 2u * top)) {
         const uint8_t *enter = bvm_enter_record(wire, bvm_read_u16(code + top));
         const size_t dest = bvm_read_u16(enter);
+        if (dest == UINT16_MAX) {
+            continue;
+        }
         const struct bvm_location_plan *active = &view->private_locations[dest];
         if (selection_for(view, dest) == selection &&
             (selection != 0u || active->private_object == place->private_object)) {
@@ -497,10 +525,37 @@ static bool live_place(const struct bvm_verified_package *view, const uint8_t *c
     return active != NULL && bvm_same_array(active, place);
 }
 
+static bool check_text_scope(const uint8_t *wire, const uint8_t *text, const uint8_t *code,
+                             const unsigned char *origins, uint16_t top, size_t ref,
+                             bool entering, size_t ceiling)
+{
+    const uint8_t *buffer = bvm_text_buffer(text, ref);
+    const size_t start = bvm_read_u16(buffer), end = start + bvm_read_u16(buffer + 2);
+    size_t depth = 0u;
+    for (; top != 0u; top = read_scratch_u16(origins + 2u * top)) {
+        const uint8_t *plan = bvm_enter_record(wire, bvm_read_u16(code + top));
+        if (bvm_read_u16(plan) != UINT16_MAX) {
+            continue;
+        }
+        const size_t active = bvm_read_u16(plan + 2);
+        if (!entering && active == ref) {
+            return true;
+        }
+        const uint8_t *other = bvm_text_buffer(text, active);
+        const size_t offset = bvm_read_u16(other);
+        if (entering && start < offset + bvm_read_u16(other + 2) && offset < end) {
+            return false;
+        }
+        ++depth;
+    }
+    return entering && depth < ceiling;
+}
+
 static bool verify_lifetimes(const struct bvm_verified_package *view,
                              const struct bvm_package_entry *entry, unsigned char *origins)
 {
     const uint8_t *wire = view->private_lifetime_wire;
+    const uint8_t *text = bvm_text_wire(view->private_lifetime_config, wire);
     const uint8_t *code = entry->code;
     const size_t capacity = view->private_lifetime_config->lifetimes->scope_capacity;
     memset(origins, 0xff, 2u * (size_t)entry->length);
@@ -513,15 +568,22 @@ static bool verify_lifetimes(const struct bvm_verified_package *view,
             const uint8_t *plan = bvm_enter_record(wire, bvm_read_u16(code + pc + 1u));
             const size_t source = bvm_read_u16(plan + 2u);
             const size_t destination = bvm_read_u16(plan);
-            const struct bvm_location_plan *dest = &view->private_locations[destination];
-            const uint16_t selection = selection_for(view, destination);
-            const bool bad_dest = selection == 0u ?
-                live_root(view, code, origins, top, dest) :
-                !live_root(view, code, origins, top, dest) ||
-                active_place(view, code, origins, top, dest, selection) != NULL;
-            if (bad_dest ||
-                (source != UINT16_MAX && !live_place(view, code, origins, top, source))) {
-                return false;
+            if (destination == UINT16_MAX) {
+                if (!check_text_scope(wire, text, code, origins, top, source, true,
+                                      view->private_lifetime_config->text->scope_capacity)) {
+                    return false;
+                }
+            } else {
+                const struct bvm_location_plan *dest = &view->private_locations[destination];
+                const uint16_t selection = selection_for(view, destination);
+                const bool bad_dest = selection == 0u ?
+                    live_root(view, code, origins, top, dest) :
+                    !live_root(view, code, origins, top, dest) ||
+                    active_place(view, code, origins, top, dest, selection) != NULL;
+                if (bad_dest ||
+                    (source != UINT16_MAX && !live_place(view, code, origins, top, source))) {
+                    return false;
+                }
             }
             size_t depth = 0u;
             for (uint16_t origin = top; origin != 0u; origin = read_scratch_u16(origins + 2u * origin)) {
@@ -548,6 +610,11 @@ static bool verify_lifetimes(const struct bvm_verified_package *view,
                 return false;
             }
         } else if (op == BVM_OP_NATIVE) {
+            const uint8_t *site = bvm_find_text_site(text, pc);
+            if (site != NULL && site[2] != BVM_TEXT_LITERAL &&
+                !check_text_scope(wire, text, code, origins, top, bvm_read_u16(site + 3), false, 0u)) {
+                return false;
+            }
             const uint8_t *call = bvm_find_object_call(wire, pc);
             if (call != NULL) {
                 const uint8_t *args = bvm_call_places(wire, call);

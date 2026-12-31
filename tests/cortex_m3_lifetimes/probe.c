@@ -95,6 +95,63 @@ static bool execute(void)
     }
     return result == 38 && defaults == 2 && src.calibration.limit == 7;
 }
+#elif PROFILE == 6 && defined(ASCII_TEXT)
+#include "bvm_machine_ascii_sample.h"
+#include "package.inc.h"
+#include <string.h>
+#define MACHINE LZ_VM_GET(ascii_sample)
+#if defined(PLANNED)
+#include "bvm_vm_atomic.h"
+static unsigned char scratch[BVM_MACHINE_ASCII_SAMPLE_SHARED_SCRATCH_BYTES];
+static atomic_flag workspace_lock = ATOMIC_FLAG_INIT;
+static const struct bvm_vm_workspace workspace = BVM_VM_ATOMIC_WORKSPACE_INITIALIZER(scratch, workspace_lock);
+#endif
+
+static unsigned int displays;
+static bool bad_text;
+
+void sample_adjust(void *user, struct calibration *calibration)
+{
+    (void)user;
+    calibration->gain = 42;
+}
+
+int sample_check(struct bvm_native_stack *frame, void *user)
+{
+    (void)user;
+    uint32_t fail;
+    return bvm_native_pop(frame, &fail) && fail == 0u ? 0 : -1;
+}
+
+void sample_display(void *user, const char *text)
+{
+    (void)user;
+    static const char *const expected[] = {"4294967295:-2147483648~", "", "", "Done"};
+    if (displays >= sizeof(expected) / sizeof(expected[0]) || strcmp(text, expected[displays]) != 0) {
+        bad_text = true;
+    }
+    ++displays;
+}
+
+int sample_display_frame(struct bvm_native_stack *frame, void *user)
+{
+    const char *text = bvm_native_read_text(frame);
+    if (text == NULL) {
+        return -1;
+    }
+    sample_display(user, text);
+    return 0;
+}
+
+static bool execute(void)
+{
+    const struct reading input = {.calibration = {37}, .value = INT32_MIN};
+    uint32_t result = 0;
+    return bvm_machine_ascii_sample_invoke(BVM_CALL_THREAD, &input, false, &result) == BVM_OK &&
+           result == 1 && displays == 4 && !bad_text && input.calibration.gain == 37 &&
+           bvm_machine_ascii_sample_invoke(BVM_CALL_THREAD, &input, true, &result) == BVM_ERR_NATIVE_FAULT &&
+           result == 1 && displays == 4;
+}
 #elif PROFILE == 6
 #include "bvm_machine_indexed_sample.h"
 #define MACHINE LZ_VM_GET(indexed_sample)
@@ -211,7 +268,9 @@ void reset(void)
     hex(run);
 #if defined(PLANNED)
     semihost(4, " private=");
-#if PROFILE == 6
+#if defined(ASCII_TEXT)
+    hex(bvm_machine_ascii_sample_private_bytes());
+#elif PROFILE == 6
     hex(bvm_machine_indexed_sample_private_bytes());
 #else
     hex(bvm_machine_owned_sample_private_bytes());

@@ -268,6 +268,26 @@ capacity from their known workload. The [public v5 contract](../../spec/lizp-mac
 and [runnable sample](../../samples/host/indexed_locations/README.md)
 show fixed and inferred storage and separate replacement compilation.
 
+### Bounded ASCII text
+
+With `:text ascii` on a package v6 trait, a behavior can pass a literal to
+a native declared with `:args (text)`, or own a buffer in a `let`:
+
+```lisp
+(let ((message (make-string-buffer 32)))
+  (when (format message "Read ~a C" temperature)
+    (display.text message)))
+```
+
+The capacity includes NUL. `format` compiles its literal template on the
+host; `~a` emits a decimal `u32` or `i32`, and `~~` emits a tilde. It returns
+true on completion and leaves an empty string on overflow, including when
+the caller ignores the result. Literal and formatted text may not escape the
+behavior as a value; the native consumes it synchronously. The sink is an
+application grant, not a built-in output function. Binary array places do
+not become text. See the [contract](../../spec/lizp-machine-contract-v5.md#optional-bounded-ascii)
+and [runnable sample](../../samples/host/ascii_text/README.md).
+
 ## Compile a replacement against a public machine contract
 
 The trait path already compiles without C headers, but it does not constrain
@@ -541,8 +561,9 @@ Scalar values are C integer constant expressions, with `LL` for signed
 `i32` and `UL` for `u32`. The static-only `string` type is available in
 bindings and properties. `=` and `/=` compare exact UTF-8 contents without
 normalization. Direct C accessors emit a single ordinary string literal
-whose octal escapes preserve every byte. Strings are not available in
-behaviors or their shared constants. See the [string syntax and
+whose octal escapes preserve every byte. This static string type is not
+available in behaviors or their shared constants; behaviors can opt into
+[bounded ASCII text](#bounded-ascii-text) separately. See the [string syntax and
 limits](../../spec/lizp-static.md#static-strings-cp2) and the
 [static C API](../../spec/lizp-static-c-api.md#string-values-cp2).
 

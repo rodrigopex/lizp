@@ -27,6 +27,7 @@ class Native:
     result: Scalar | None
     effects: Effects
     object_args: tuple[ObjectOperand, ...] = ()
+    text_arg: bool = False
 
 
 @dataclass(frozen=True)
@@ -63,9 +64,28 @@ class ObjectCall:
 
 
 @dataclass(frozen=True)
+class TextEnter:
+    offset: int
+    capacity: int
+
+
+@dataclass(frozen=True)
+class TextCall:
+    native: Native
+    operand: bytes | int  # Literal bytes or a text-buffer ordinal.
+
+
+@dataclass(frozen=True)
+class FormatCall:
+    buffer: int
+    types: tuple[Scalar, ...]
+    chunks: tuple[bytes, ...]
+
+
+@dataclass(frozen=True)
 class Instruction:
     op: Op
-    operand: Cell | Native | Place | Enter | ObjectCall | int | None
+    operand: Cell | Native | Place | Enter | ObjectCall | TextEnter | TextCall | FormatCall | int | None
     span: Span
     inlined_from: tuple[Span, ...] = ()
 
@@ -91,6 +111,7 @@ class Behavior:
     persistent_registers: tuple[tuple[int, int], ...] = ()
     scope_depth: int = 0
     selection_slots: int = 0
+    text_scopes: int = 0
 
     @property
     def persistent_cells(self) -> int:

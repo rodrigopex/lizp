@@ -1,7 +1,7 @@
 import unittest
 from dataclasses import replace
 
-from frontends.lizp.ir import Cell, Effects, Instruction, Native, Op, Profile, Scalar
+from frontends.lizp.ir import Cell, Effects, Instruction, Native, ObjectCall, Op, Profile, Scalar, TextCall
 from frontends.lizp.lower import lower_sources
 from frontends.lizp.package import emit_package
 from frontends.lizp.reloads import drop_discarded_reloads
@@ -141,6 +141,18 @@ class PackageEmitterTests(unittest.TestCase):
                 behavior.entries[0], code=(bad_operation,) + behavior.entries[0].code[1:]),)))
         with self.assertRaisesRegex(ValueError, "entry ID"):
             emit_package(replace(behavior, entries=(replace(behavior.entries[0], id=True),)))
+
+    def test_rejects_ungranted_native_operand_projections(self):
+        behavior = compile_one("(behavior demo 1)")
+        entry = behavior.entries[0]
+        native = Native("native.sink", 21, (), None, Effects.NONBLOCKING)
+        for version, text in ((1, False), (5, False), (6, True)):
+            for call in (TextCall(native, b"not an ordinary argument"), ObjectCall(native, ())):
+                with self.subTest(version=version, call=call), self.assertRaisesRegex(ValueError, "no .* grant"):
+                    body = replace(entry, id=0 if version == 1 else 1,
+                                   code=(Instruction(Op.NATIVE, call, entry.code[0].span), *entry.code))
+                    emit_package(replace(behavior, entries=(body,), imports=(native,)),
+                                 package_version=version, text=text)
 
     def test_public_analysis_helpers_validate_canonical_inputs_and_lengths(self):
         entry0 = EntryContract(0, ContractProfile.THREAD, Signature(), 10)

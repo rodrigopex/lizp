@@ -36,17 +36,14 @@ for planned storage, eligible explicit known workload sources. Without
 either, the default is zero. Sibling scopes reuse cells, while nested
 selections use separate cells. By default the sum of local register capacities and
 selection slots must fit 65535; it provisions the private scope stack.
-Compact exports use the joint `:scope-slots` limit instead.
 Selection cells are private typed backing, not part of the shared
 scalar arena or verifier workspace. A behavior built against the export
 must fit its exact selection limit as well as all earlier limits.
 
 The v6 package-size floor is `83 + 10 * object_count`, before scalar type
 and slot records, native imports, places and additional code. The export
-does not disclose offsets, strides or firmware header paths. It accepts
-no extension-specific declarations in this checkpoint. See the
-[versioned package trailer](package-v6.md#wire-format) for the reserved
-future extension boundary.
+does not disclose C offsets, strides or firmware header paths. Without
+the explicit ASCII grant below it does not allow text forms or text natives.
 
 ## Behavior forms
 
@@ -92,3 +89,57 @@ No result, scalar binding or persistent declaration can retain an object
 alias or index cell. There is no array slice, second indexed edge in one
 path or whole-array assignment. Runtime replacement uses the same
 `lizpc --emit package --machine-contract FILE` command as before.
+
+## Optional bounded ASCII
+
+Select `:text ascii` in a package v6 `vm-trait`. The exported contract
+includes the same flag and both `:text-bytes` and `:text-scopes`, each
+in `0..65535`. Do not supply these bounds without the flag. The machine
+may declare either bound or infer it from the preload and, for planned
+machines, eligible explicit known workload sources. Unused bounds default
+to zero. `:text-bytes` counts simultaneous buffer storage including all
+terminators. `:text-scopes` counts simultaneously live text buffers.
+Both are independent of place and selection slots; by default add the text scope
+ceiling to local register counts and selection slots when sizing the shared
+lexical scope stack (sum at most 65535). Planned private memory includes
+the actual char array and scope indices, not shared scratch or scalar arena
+cells. A text-enabled machine need not declare an unrelated native struct.
+For [compact exports](lizp-machine-contract-v1.md#capacity-check-and-package-output)
+the explicit joint `:scope-slots` ceiling replaces the sum in both cases.
+
+An authorized synchronous sink declares exactly `:args (text)`.
+A generated adapter accepts `void *user, const char *message`; a frame
+binding calls `bvm_native_read_text(frame)` during the call. A text grant
+may return an ordinary scalar or `void`, not text. No scalar or object
+argument is mixed into this text grant. Native code may copy the view to
+its own storage but must not retain the address, mutate the bytes or use
+them asynchronously. The public contract exports the text argument grant
+without its C binding or address. A text site is not authorized merely
+because an ordinary zero-argument native with the same ID exists.
+
+```lisp
+(let ((message (make-string-buffer 64)))
+  (when (format message "Reading ~a: ~a C" sequence temperature)
+    (display.text message)))
+(display.text "Ready")
+```
+
+- A runtime text literal is immutable ASCII without NUL; use it directly
+  as a text native operand or bind it with `let`. This neither changes
+  the static `string` type nor adds a scalar text type.
+- `make-string-buffer` requires an owning `let` initializer and a literal
+  capacity in `1..65535`, including NUL. The buffer begins empty and
+  expires at scope exit. It cannot be assigned, passed as a scalar, used
+  as a behavior parameter or result, or saved in `defvar`.
+- `format` requires a bound writable buffer and a literal ASCII template.
+  `~a` consumes one `u32` or `i32` operand and emits its decimal value;
+  `~~` emits one tilde. Other directives, mismatched arities, and more
+  than 255 conversions are errors. Arguments evaluate once, left to right.
+  `format` returns `bool`, true only if all text and the terminator fit.
+  Failure does not fault: it leaves a valid empty string, even if the
+  caller discards the boolean. Ordinary reader token and literal limits
+  still apply. There is no runtime template interpretation or implicit
+  binary-array-to-text conversion.
+
+See the [wire and lifetime rules](package-v6.md#bounded-ascii-extension)
+and the [runnable sample](../samples/host/ascii_text/README.md).

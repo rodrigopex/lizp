@@ -27,6 +27,12 @@ static inline const uint8_t *bvm_call_places(const uint8_t *wire, const uint8_t 
            BVM_OBJECT_OPERAND * (size_t)bvm_read_u16(row + 2);
 }
 
+static inline const uint8_t *bvm_lifetime_end(const uint8_t *wire)
+{
+    return bvm_call_records(wire) + (size_t)bvm_read_u16(wire + 4) * BVM_OBJECT_CALL_RECORD +
+           (size_t)bvm_read_u16(wire + 6) * BVM_OBJECT_OPERAND;
+}
+
 static inline const uint8_t *bvm_find_object_call(const uint8_t *wire, size_t pc)
 {
     const uint8_t *rows = bvm_call_records(wire);

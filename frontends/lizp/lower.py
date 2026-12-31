@@ -11,7 +11,8 @@ from tools.bvm_package import (
 from . import facts as _facts
 from . import static_eval
 from .ir import (
-    Behavior, Effects, Enter, Entry, Instruction, Lowered, Native, ObjectCall, Op, Profile, Slot,
+    Behavior, Effects, Enter, Entry, FormatCall, Instruction, Lowered, Native, ObjectCall,
+    Op, Profile, Slot, TextCall, TextEnter,
 )
 from .macros import Expander, head, sym
 from .reader import Diagnostic, Fresh, FreshIdentity, Limits, ListNode, Literal, Span, Symbol, read
@@ -132,6 +133,43 @@ class _Selection:
 class _Borrow:
     selection: _Selection
     span: Span
+
+
+@dataclass(eq=False)
+class _Text:
+    value: bytes | int  # Literal bytes or a private buffer size including NUL.
+    span: Span
+
+
+_TEXT_FORMS = {"make-string-buffer", "format"}
+
+
+def _ascii_literal(node, span):
+    if not isinstance(node, Literal) or type(node.value) is not str:
+        raise Diagnostic("expected an ASCII string literal", span)
+    if not node.value.isascii() or "\0" in node.value:
+        raise Diagnostic("runtime text must be ASCII without NUL", node.span)
+    return node.value.encode("ascii")
+
+
+def _format_chunks(node, span):
+    template = _ascii_literal(node, span)
+    chunks = [bytearray()]
+    at = 0
+    while at < len(template):
+        byte = template[at]
+        at += 1
+        if byte != ord("~"):
+            chunks[-1].append(byte)
+        elif template[at:at + 1] == b"~":
+            chunks[-1].append(byte)
+            at += 1
+        elif template[at:at + 1] == b"a":
+            chunks.append(bytearray())
+            at += 1
+        else:
+            raise Diagnostic("format directives must be ~a or ~~", node.span)
+    return tuple(map(bytes, chunks))
 
 
 @dataclass(frozen=True)
@@ -292,6 +330,7 @@ class _Compiler:
         self.interface = interface
         self.lifetimes = interface.locations if interface.locations and interface.locations.lifetime else None
         self.indexed = self.lifetimes is not None and self.lifetimes.indexed
+        self.text = self.indexed and self.lifetimes.text
         self.package_label = (f"package v{interface.locations.package_version}" if interface.locations else
                               "package v3" if interface.argument_slots else "package v1")
         self.warnings = warnings
@@ -311,6 +350,7 @@ class _Compiler:
         self.scope_depth = 0
         self.selection_slots = 0
         self.selection_id = 0
+        self.text_scopes = 0
 
     def behavior(self, form):
         defaults, named, implicit, variables = None, {}, [], []
@@ -328,6 +368,8 @@ class _Compiler:
                     raise Diagnostic("field is a reserved native location form", decl.items[1].span)
                 if self.indexed and op == "defun" and name in ("aref", "with-slots"):
                     raise Diagnostic(f"{name} is a reserved indexed location form", decl.items[1].span)
+                if self.text and op == "defun" and name in _TEXT_FORMS:
+                    raise Diagnostic(f"{name} is a reserved ASCII text form", decl.items[1].span)
                 if op == "defun" and self._own_form(name):
                     raise Diagnostic(f"{name} is a reserved native lifetime form", decl.items[1].span)
                 if name in names:
@@ -393,7 +435,7 @@ class _Compiler:
         return Behavior(self.interface.behavior, self.interface.id, tuple(entries),
                         tuple(self.slots), tuple(imports[key] for key in sorted(imports)),
                         tuple(self.native_defaults), tuple(sorted(self.persistent_registers.items())),
-                        self.scope_depth, self.selection_slots)
+                        self.scope_depth, self.selection_slots, self.text_scopes)
 
     def _state_slot(self, name, decl):
         args = decl.items
@@ -638,8 +680,20 @@ class _Compiler:
             "store-place", _fixed(None if self.indexed and discard else typ), span,
             (value,), (selection.place, target)))
 
+    def _text_operand(self, node, env, span):
+        if isinstance(node, Literal) and type(node.value) is str:
+            return _Text(_ascii_literal(node, span), node.span)
+        name = node.name if isinstance(node, Symbol) else node.identity if isinstance(node, Fresh) else None
+        binding = env.get(name)
+        if not isinstance(binding, _Text):
+            raise Diagnostic("expected an ASCII literal or lexical text binding", _span(node, span))
+        _record_local(node, binding)
+        return binding
+
     def _expression(self, node, env, discard, initializer, span):
         if isinstance(node, Literal):
+            if type(node.value) is str:
+                raise Diagnostic("text is not a scalar value", span)
             choices = literal_types(node.value)
             representable = representable_integer_types(node.value) if choices == INTEGER_TYPES else None
             return _Expr("literal", _Type(choices, representable=representable), span, data=node.value)
@@ -655,6 +709,8 @@ class _Compiler:
                 _record_local(node, binding)
                 if isinstance(binding, _Borrow):
                     return self._read_place(binding.selection, span)
+                if isinstance(binding, _Text):
+                    raise Diagnostic("text is not a scalar value", span)
                 return _Expr("load", binding.type, span, data=binding)
             if isinstance(name, FreshIdentity):
                 raise Diagnostic("unbound fresh identifier", span)
@@ -683,6 +739,21 @@ class _Compiler:
 
         if op is None:
             raise Diagnostic("expected scalar expression or named call", span)
+        if self.text and op == "make-string-buffer":
+            raise Diagnostic("make-string-buffer requires an owning let binding", span)
+        if self.text and op == "format":
+            if initializer or len(args) < 2:
+                raise Diagnostic("expected (format buffer \"template\" arguments ...)", span)
+            target = self._text_operand(args[0], env, span)
+            if type(target.value) is not int:
+                raise Diagnostic("format requires a mutable string buffer", _span(args[0], span))
+            chunks = _format_chunks(args[1], _span(args[1], span))
+            if len(chunks) - 1 != len(args) - 2 or len(args) - 2 > 255:
+                raise Diagnostic("format requires a matching operand for each ~a, at most 255", span)
+            values = tuple(child(arg) for arg in args[2:])
+            for value in values:
+                value.type.require(INTEGER_TYPES, value.span)
+            return _Expr("format", _fixed(Scalar.BOOL), span, values, (target, chunks))
         if self._own_form(op):
             raise Diagnostic("native constructors and copies require an owning let, defvar or native operand",
                              span)
@@ -708,6 +779,19 @@ class _Compiler:
                 name_span = _span(row.items[0], row_span)
                 if name in bindings:
                     raise Diagnostic("duplicate let binding", name_span)
+                rhs = row.items[1]
+                if self.text and not initializer and head(rhs) == "make-string-buffer":
+                    if (len(rhs.items) != 2 or not isinstance(rhs.items[1], Literal) or
+                            type(rhs.items[1].value) is not int or not 1 <= rhs.items[1].value <= 65535):
+                        raise Diagnostic("make-string-buffer requires a literal capacity in 1..65535", rhs.span)
+                    binding = _Text(rhs.items[1].value, name_span)
+                    bindings[name] = binding
+                    stored.append(None)
+                    values.append(_Expr("text-enter", _fixed(None), rhs.span, data=binding))
+                    continue
+                if self.text and not initializer and isinstance(rhs, Literal) and type(rhs.value) is str:
+                    bindings[name] = _Text(_ascii_literal(rhs, rhs.span), name_span)
+                    continue
                 if not initializer and self._own_form(head(row.items[1])):
                     selection, value = self._owned(row.items[1], env, row_span)
                     bindings[name] = _Borrow(selection, name_span)
@@ -748,6 +832,8 @@ class _Compiler:
                 raise Diagnostic("unknown assignment target", target_span)
             binding = env[name]
             _record_local(args[0], binding)
+            if isinstance(binding, _Text):
+                raise Diagnostic("cannot rebind text; use format on a mutable string buffer", target_span)
             if isinstance(binding, _Borrow):
                 if self.indexed and binding.selection.child is None and not binding.selection.extent:
                     return self._write_place(binding.selection, target_span, args[1], child, span, discard)
@@ -819,6 +905,10 @@ class _Compiler:
         _record_export(node.items[0].span, export)
         if not isinstance(export, Native):
             raise Diagnostic(f"fixture constant is not callable: {export.name}", span)
+        if export.text_arg:
+            arity(1)
+            return _Expr("text-call", _fixed(export.result), span,
+                         data=(export, self._text_operand(args[0], env, span)))
         if export.object_args:
             arity(len(export.args) + len(export.object_args))
             values, places, shape = [], [], []
@@ -866,7 +956,7 @@ class _Compiler:
         expr.concrete = typ = expr.type.concrete(expr.span)
         op, args = expr.op, expr.args
         expr.pure = op not in ("load", "setf", "load-place", "store-place", "native", "inline",
-                              "own", "select", "object-call") and all(
+                              "own", "select", "object-call", "text-enter", "text-call", "format") and all(
             a.pure for a in args)
         if op == "literal":
             expr.known = literal(expr.data, expr.span, expected=typ).value
@@ -925,6 +1015,8 @@ class _Emitter:
         self.live: dict[int, int] = {}
         self.local_counts: dict[int, int] = {}
         self.selections: dict[int, int] = {}
+        self.text_live: dict[_Text, int] = {}
+        self.text_count = self.text_top = 0
         self.assignment_temp: dict[Scalar, int] = {}
 
     def entry(self, routine):
@@ -976,6 +1068,18 @@ class _Emitter:
         return place
 
     def _enter(self, expr, locals_):
+        if expr.op == "text-enter":
+            binding = expr.data
+            cap = binding.value
+            if cap > 65535 - self.text_top:
+                raise Diagnostic("simultaneous string buffer storage exceeds 65535 bytes", expr.span)
+            self.text_live[binding] = self.text_count
+            self.text_count += 1
+            self._emit(Op.ENTER, expr.span, TextEnter(self.text_top, cap))
+            self.text_top += cap
+            self.compiler.text_scopes = max(self.compiler.text_scopes, len(self.text_live))
+            self._scope_peak()
+            return binding
         if expr.op == "select":
             root = expr.data
             self._expr(expr.args[0], locals_)
@@ -998,11 +1102,15 @@ class _Emitter:
         return plan.root
 
     def _scope_peak(self):
-        self.compiler.scope_depth = max(self.compiler.scope_depth, len(self.live) + len(self.selections))
+        self.compiler.scope_depth = max(self.compiler.scope_depth,
+                                        len(self.live) + len(self.selections) + len(self.text_live))
 
     def _leave(self, root, span):
         self._emit(Op.LEAVE, span)
-        if root.selection:
+        if isinstance(root, _Text):
+            del self.text_live[root]
+            self.text_top -= root.value
+        elif root.selection:
             del self.selections[root.selection]
         else:
             del self.live[root.index]
@@ -1124,6 +1232,16 @@ class _Emitter:
             self._native(call.native, span, replace(call, places=tuple(self._place(p) for p in call.places)))
             for root in reversed(entered):
                 self._leave(root, span)
+        elif op == "text-call":
+            native, binding = expr.data
+            value = self.text_live[binding] if type(binding.value) is int else binding.value
+            self._native(native, span, TextCall(native, value))
+        elif op == "format":
+            binding, chunks = expr.data
+            for arg in args:
+                self._expr(arg, locals_)
+            self._emit(Op.NATIVE, span,
+                       FormatCall(self.text_live[binding], tuple(a.concrete for a in args), chunks))
         elif op in ("numeric", "cast"):
             for arg in args:
                 self._expr(arg, locals_)
@@ -1189,7 +1307,8 @@ def lower_sources(sources: Mapping[str, str], *, fixtures: FixtureExports,
                   interfaces: tuple[FixtureInterface, ...], tier: str = "builtins",
                   limits: Limits = Limits()) -> Lowered:
     """Compile named source texts; no files, manifests, bytes or C are produced."""
-    files = ((name, read(sources[name], name, limits, allow_strings=False)) for name in sorted(sources))
+    text = any(row.locations and row.locations.text for row in interfaces)
+    files = ((name, read(sources[name], name, limits, allow_strings=text)) for name in sorted(sources))
     return _lower_files(files, fixtures, interfaces, tier, limits)
 
 
@@ -1225,8 +1344,11 @@ def _lower_files(files, fixtures, interfaces, tier, limits):
     reserved = RESERVED_NAMES | {"field"} if any(row.locations for row in interfaces) else RESERVED_NAMES
     if any(row.locations and row.locations.indexed for row in interfaces):
         reserved |= {"aref", "with-slots"}
+    text = any(row.locations and row.locations.text for row in interfaces)
+    if text:
+        reserved |= _TEXT_FORMS
     for filename, source_forms in files:
-        expander = Expander(tier, limits, reserved=reserved, allow_qualified_macros=False)
+        expander = Expander(tier, limits, reserved=reserved, allow_qualified_macros=False, allow_strings=text)
         # Keep the original syntax and placement: expansion can neither turn
         # an initializer into a valid scalar nor produce a shared declaration.
         declarations, forms = split_behavior_constants(
