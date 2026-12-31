@@ -1,0 +1,7 @@
+(import std)
+
+(behavior factory :requires native-values
+  :args ((src (const sample)) (delta u32) (enabled bool))
+  (defvar config (make-calibration :limit 10))
+  (setf (field config limit) (+ (field config limit) delta))
+  (+ (field config limit) (board.inspect (field src calibration))))

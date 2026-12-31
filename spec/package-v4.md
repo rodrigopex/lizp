@@ -7,6 +7,10 @@ return, index, or pass objects to native functions. The operand stack,
 scalar data slots, and behavior-to-native calls still carry only scalars.
 No package offset is interpreted as a C offset, pointer, or handle.
 
+For owned values and native object operands, explicitly opt into the
+successor [package v5](package-v5.md). Its metadata and instructions are not
+part of v4.
+
 ## Wire format
 
 Use the v3 format, with header byte 4 set to `4` and ISA byte 5 still `0`.

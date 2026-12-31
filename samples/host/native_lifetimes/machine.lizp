@@ -1,0 +1,4 @@
+(vm owned_sample :implements native-values :preload factory
+  :stack-cells 8 :data-cells 8 :binding-slots 8 :location-slots 32
+  :scratch-bytes 4096 :package-bytes 4096 :fuel 180
+  :owned-registers ((calibration 3 2) (alarm 1 0)))

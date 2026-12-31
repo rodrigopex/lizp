@@ -66,6 +66,34 @@ static struct bvm_package_authority vm_authority(const struct bvm_vm_config *con
     };
 }
 
+static struct span scope_span(const struct bvm_lifetime_config *life)
+{
+    return (struct span){life->scopes, (size_t)life->scope_capacity * sizeof(*life->scopes)};
+}
+
+static struct span register_span(const struct bvm_location_config *config, size_t i)
+{
+    const struct bvm_owned_register *reg = &config->lifetimes->registers[i];
+    return (struct span){reg->object, bvm_location_find_type(config, reg->type_id)->size};
+}
+
+static bool overlaps_lifetime_backing(struct span span, const struct bvm_location_config *config)
+{
+    if (config == NULL || config->lifetimes == NULL) {
+        return false;
+    }
+    const struct bvm_lifetime_config *life = config->lifetimes;
+    if (overlaps(span, scope_span(life))) {
+        return true;
+    }
+    for (size_t i = 0; i < life->register_count; ++i) {
+        if (overlaps(span, register_span(config, i))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool overlaps_authority(struct span span, const struct bvm_vm_config *config)
 {
     const struct span native_table = {
@@ -102,16 +130,34 @@ static bool overlaps_authority(struct span span, const struct bvm_vm_config *con
                 return true;
             }
         }
+        const struct bvm_lifetime_config *life = l->lifetimes;
+        if (life != NULL) {
+            if (overlaps(span, (struct span){life, sizeof(*life)}) ||
+                overlaps(span, (struct span){life->registers,
+                    (size_t)life->register_count * sizeof(*life->registers)}) ||
+                overlaps(span, (struct span){life->natives,
+                    (size_t)life->native_count * sizeof(*life->natives)})) {
+                return true;
+            }
+            for (size_t i = 0; i < life->native_count; ++i) {
+                const struct bvm_object_native *n = &life->natives[i];
+                if (overlaps(span, (struct span){n->args, (size_t)n->count * sizeof(*n->args)})) {
+                    return true;
+                }
+            }
+        }
     }
     return false;
 }
 
 static bool valid_locations(const struct bvm_location_config *l, uint8_t scalar_count)
 {
-    if (l->type_count == 0u || l->types == NULL || l->objects == NULL ||
-        l->object_count == 0u || l->object_count > UINT8_MAX - scalar_count ||
+    if (l->type_count == 0u || l->types == NULL ||
+        (l->object_count != 0u && l->objects == NULL) ||
+        (l->lifetimes == NULL && l->object_count == 0u) ||
+        l->object_count > UINT8_MAX - scalar_count ||
         SIZE_MAX / (size_t)l->type_count < sizeof(*l->types) ||
-        SIZE_MAX / (size_t)l->object_count < sizeof(*l->objects) ||
+        (l->object_count != 0u && SIZE_MAX / (size_t)l->object_count < sizeof(*l->objects)) ||
         l->capacity > UINT16_MAX || l->capacity > SIZE_MAX / sizeof(*l->banks[0])) {
         return false;
     }
@@ -154,8 +200,64 @@ static bool valid_locations(const struct bvm_location_config *l, uint8_t scalar_
     return true;
 }
 
+static bool count_fits(size_t count, size_t width, const void *p)
+{
+    return count == 0u || (p != NULL && count <= SIZE_MAX / width);
+}
+
+static bool valid_lifetimes(const struct bvm_vm_config *config)
+{
+    const struct bvm_location_config *l = config->locations;
+    const struct bvm_lifetime_config *life = l->lifetimes;
+    if (life->register_count > UINT16_MAX - l->object_count ||
+        !count_fits(life->register_count, sizeof(*life->registers), life->registers) ||
+        !count_fits(life->native_count, sizeof(*life->natives), life->natives) ||
+        !count_fits(life->scope_capacity, sizeof(*life->scopes), life->scopes)) {
+        return false;
+    }
+    for (size_t i = 0; i < life->register_count; ++i) {
+        const struct bvm_owned_register *reg = &life->registers[i];
+        if (reg->object == NULL || reg->zero == NULL ||
+            bvm_location_find_type(l, reg->type_id) == NULL) {
+            return false;
+        }
+        for (size_t j = 0; j < i; ++j) {
+            const struct bvm_owned_register *prior = &life->registers[j];
+            if ((reg->type_id == prior->type_id && reg->index == prior->index &&
+                 reg->persistent == prior->persistent) ||
+                overlaps(register_span(l, i), register_span(l, j))) {
+                return false;
+            }
+        }
+    }
+    size_t next = 0u;
+    for (size_t i = 0; i < life->native_count; ++i) {
+        const struct bvm_object_native *n = &life->natives[i];
+        if (n->count == 0u || !count_fits(n->count, sizeof(*n->args), n->args) ||
+            (i != 0u && n->native_id <= life->natives[i - 1u].native_id)) {
+            return false;
+        }
+        while (next < config->native_count && config->natives[next].id < n->native_id) {
+            ++next;
+        }
+        if (next == config->native_count || config->natives[next].id != n->native_id ||
+            n->count > UINT8_MAX - config->natives[next].signature.argc) {
+            return false;
+        }
+        for (size_t j = 0; j < n->count; ++j) {
+            if ((n->args[j].rights != BVM_LOCATION_READ && n->args[j].rights != BVM_LOCATION_RW) ||
+                n->args[j].position >= (size_t)n->count + config->natives[next].signature.argc ||
+                (j != 0u && n->args[j].position <= n->args[j - 1u].position) ||
+                bvm_location_find_type(l, n->args[j].type_id) == NULL) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static bool valid_config(const struct bvm_vm *vm, const struct bvm_vm_config *config,
-                         bool typed, bool locations)
+                         bool typed, uint8_t profile)
 {
     if (config == NULL || config->interface_id == 0u || config->fuel_ceiling == 0u ||
         config->package_limit < BVM_PACKAGE_HEADER_SIZE ||
@@ -176,8 +278,11 @@ static bool valid_config(const struct bvm_vm *vm, const struct bvm_vm_config *co
                  sig.types[0] != BVM_LITERAL_U32 || sig.types[1] != BVM_LITERAL_U32)) {
         return false;
     }
-    if (locations != (config->locations != NULL) ||
-        (locations && (!typed || !valid_locations(config->locations, sig.argc)))) {
+    const struct bvm_location_config *l = config->locations;
+    if ((profile != 0u) != (l != NULL) ||
+        (l != NULL && (!typed || !valid_locations(l, sig.argc) ||
+         (profile == BVM_PACKAGE_LIFETIME_VERSION) != (l->lifetimes != NULL) ||
+         (l->lifetimes != NULL && !valid_lifetimes(config))))) {
         return false;
     }
     const struct bvm_package_authority authority = vm_authority(config);
@@ -185,11 +290,23 @@ static bool valid_config(const struct bvm_vm *vm, const struct bvm_vm_config *co
     writable_spans(vm, config, spans);
     for (size_t i = 0; i < WRITABLE_SPANS; ++i) {
         if ((spans[i].size != 0u && spans[i].ptr == NULL) ||
-            overlaps_authority(spans[i], config)) {
+            overlaps_authority(spans[i], config) || overlaps_lifetime_backing(spans[i], l)) {
             return false;
         }
         for (size_t j = 0; j < i; ++j) {
             if (overlaps(spans[i], spans[j])) {
+                return false;
+            }
+        }
+    }
+    if (l != NULL && l->lifetimes != NULL) {
+        const struct span scopes = scope_span(l->lifetimes);
+        if (overlaps_authority(scopes, config)) {
+            return false;
+        }
+        for (size_t i = 0; i < l->lifetimes->register_count; ++i) {
+            const struct span reg = register_span(l, i);
+            if (overlaps(reg, scopes) || overlaps_authority(reg, config)) {
                 return false;
             }
         }
@@ -227,7 +344,7 @@ static bool overlaps_machine(struct span bytes, const struct bvm_vm *vm,
         return true;
     }
     return overlaps(bytes, (struct span){current.bytes, current.size}) ||
-           overlaps_authority(bytes, config);
+           overlaps_authority(bytes, config) || overlaps_lifetime_backing(bytes, config->locations);
 }
 
 static struct bvm_vm_load_result check_image(const struct bvm_vm *vm,
@@ -296,7 +413,7 @@ static struct bvm_vm_load_result admit(struct bvm_vm *vm, struct bvm_behavior_im
 
 static struct bvm_vm_load_result init(struct bvm_vm *vm, const struct bvm_vm_config *config,
                                       const struct bvm_behavior_image *initial, bool typed,
-                                      bool locations)
+                                      uint8_t profile)
 {
     if (vm != NULL && vm->private_self == vm && vm->private_instance.private_busy) {
         return (struct bvm_vm_load_result){BVM_ERR_BUSY, BVM_PACKAGE_ACCEPT};
@@ -305,7 +422,7 @@ static struct bvm_vm_load_result init(struct bvm_vm *vm, const struct bvm_vm_con
         (vm->private_provision != NULL &&
          (vm->private_provision->object != vm || vm->private_provision->config != config ||
           vm->private_provision->initial != initial || vm->private_typed != typed)) ||
-        !valid_config(vm, config, typed, locations) ||
+        !valid_config(vm, config, typed, profile) ||
         (config->sealed && initial == NULL)) {
         return (struct bvm_vm_load_result){BVM_ERR_ARGUMENT, BVM_PACKAGE_ACCEPT};
     }
@@ -326,19 +443,25 @@ static struct bvm_vm_load_result init(struct bvm_vm *vm, const struct bvm_vm_con
 struct bvm_vm_load_result bvm_vm_init(struct bvm_vm *vm, const struct bvm_vm_config *config,
                                       const struct bvm_behavior_image *initial)
 {
-    return init(vm, config, initial, false, false);
+    return init(vm, config, initial, false, 0u);
 }
 
 struct bvm_vm_load_result bvm_vm_init_typed(struct bvm_vm *vm, const struct bvm_vm_config *config,
                                             const struct bvm_behavior_image *initial)
 {
-    return init(vm, config, initial, true, false);
+    return init(vm, config, initial, true, 0u);
 }
 
 struct bvm_vm_load_result bvm_vm_init_locations(
     struct bvm_vm *vm, const struct bvm_vm_config *config, const struct bvm_behavior_image *initial)
 {
-    return init(vm, config, initial, true, true);
+    return init(vm, config, initial, true, BVM_PACKAGE_LOCATIONS_VERSION);
+}
+
+struct bvm_vm_load_result bvm_vm_init_lifetimes(
+    struct bvm_vm *vm, const struct bvm_vm_config *config, const struct bvm_behavior_image *initial)
+{
+    return init(vm, config, initial, true, BVM_PACKAGE_LIFETIME_VERSION);
 }
 
 struct bvm_vm_load_result bvm_init(struct bvm_vm *vm)
@@ -348,14 +471,20 @@ struct bvm_vm_load_result bvm_init(struct bvm_vm *vm)
         return (struct bvm_vm_load_result){BVM_ERR_ARGUMENT, BVM_PACKAGE_ACCEPT};
     }
     const struct bvm_vm_config *config = vm->private_provision->config;
-    return init(vm, config, vm->private_provision->initial, vm->private_typed,
-                config != NULL && config->locations != NULL);
+    const struct bvm_location_config *l = config == NULL ? NULL : config->locations;
+    const uint8_t profile = l == NULL ? 0u : (l->lifetimes == NULL ? BVM_PACKAGE_LOCATIONS_VERSION :
+                                             BVM_PACKAGE_LIFETIME_VERSION);
+    return init(vm, config, vm->private_provision->initial, vm->private_typed, profile);
 }
 
 enum bvm_status bvm_vm_deinit(struct bvm_vm *vm)
 {
     const enum bvm_status status = ready(vm);
     if (status == BVM_OK) {
+        if (vm->private_instance.private_view != NULL &&
+            vm->private_instance.private_view->private_lifetime_config != NULL) {
+            bvm_owned_clear(vm->private_config->locations);
+        }
         *vm = (struct bvm_vm){.private_provision = vm->private_provision,
                               .private_typed = vm->private_provision != NULL && vm->private_typed};
     }
@@ -566,7 +695,7 @@ static enum bvm_status invoke_locations(
     if (object_count != config->object_count) {
         return BVM_ERR_INPUT_COUNT;
     }
-    if (objects == NULL) {
+    if (object_count != 0u && objects == NULL) {
         return BVM_ERR_ARGUMENT;
     }
     for (size_t i = 0; i < object_count; ++i) {

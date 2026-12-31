@@ -5,7 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from tools import bvm_asm, bvm_package
 
-from .ir import Behavior, Cell, Effects, Entry, Instruction, Native, Op, Profile, Scalar, Slot
+from .ir import (
+    Behavior, Cell, Effects, Enter, Entry, Instruction, Native, ObjectCall, Op, Profile, Scalar, Slot,
+)
 from .reader import Diagnostic
 from .reloads import drop_discarded_reloads
 
@@ -35,6 +37,11 @@ class ResourceReport:
     argument_cells: int | None = None
     location_slots: int | None = None
     object_arguments: int = 0
+    owned_registers: tuple[tuple[int, int, int], ...] = ()
+    scope_depth: int | None = None
+    enter_plans: int = 0
+    object_call_sites: int = 0
+    persistent_defaults: int = 0
 
 
 @dataclass(frozen=True)
@@ -81,9 +88,24 @@ def _native_descriptor(native: object, owner: str) -> bvm_package.NativeContract
         ident, bvm_package.Effect[native.effects.name], signature)
 
 
+@dataclass(frozen=True)
+class _Opcode:
+    code: int
+    width: int
+
+
+def _opcode(op, lifetime):
+    if lifetime and op is Op.ENTER:
+        return _Opcode(bvm_package.ENTER, 3)
+    if lifetime and op is Op.LEAVE:
+        return _Opcode(bvm_package.LEAVE, 1)
+    return bvm_asm.BY_NAME.get(op.name)
+
+
 def _entry_code(instructions: tuple[Instruction, ...], imports: dict[int, int],
                 native_descriptors: dict[int, Native], slot_count: int,
-                place_ordinals: dict[bvm_package.Place, int]) -> bytes:
+                place_ordinals: dict[bvm_package.Place, int], *, lifetime=False,
+                enters=None, calls=None) -> bytes:
     labels: dict[int, int] = {}
     offsets: list[int] = []
     at = 0
@@ -97,7 +119,7 @@ def _entry_code(instructions: tuple[Instruction, ...], imports: dict[int, int],
             labels[label] = at
             continue
         offsets.append(at)
-        opcode = bvm_asm.BY_NAME.get(ins.op.name)
+        opcode = _opcode(ins.op, lifetime)
         if opcode is None:
             raise ValueError(f"unsupported IR operation {ins.op!r}")
         at += opcode.width
@@ -112,7 +134,7 @@ def _entry_code(instructions: tuple[Instruction, ...], imports: dict[int, int],
         if op is Op.LABEL:
             continue
         pc = next(offset_iter)
-        opcode = bvm_asm.BY_NAME.get(op.name)
+        opcode = _opcode(op, lifetime)
         if opcode is None:
             raise ValueError(f"unsupported IR operation {op!r}")
         result.append(opcode.code)
@@ -141,13 +163,27 @@ def _entry_code(instructions: tuple[Instruction, ...], imports: dict[int, int],
                 raise ValueError(f"{op.name} target must be a forward instruction start")
             result.extend(target.to_bytes(2, "little"))
         elif op is Op.NATIVE:
+            call = operand if isinstance(operand, ObjectCall) else None
+            if call is not None and lifetime:
+                operand = call.native
             if type(operand) is not Native:
                 raise ValueError("NATIVE operand must be a Native descriptor")
             _native_descriptor(operand, "NATIVE operand")
             if operand.id not in imports or operand != native_descriptors[operand.id]:
                 raise ValueError("NATIVE operand is not a declared import")
+            if operand.object_args:
+                if call is None or len(call.places) != len(operand.object_args):
+                    raise ValueError("object NATIVE requires its mapped operands")
+                calls[pc] = tuple((place_ordinals[p] - slot_count, grant.position, grant.rights)
+                                  for p, grant in zip(call.places, operand.object_args))
             result.extend(imports[operand.id].to_bytes(2, "little"))
-        elif op in (Op.DROP, Op.HALT):
+        elif op is Op.ENTER:
+            if type(operand) is not Enter or len(enters) >= 65535:
+                raise ValueError("invalid ENTER plan or plan capacity exceeded")
+            result.extend(len(enters).to_bytes(2, "little"))
+            enters.append((place_ordinals[operand.destination] - slot_count,
+                           place_ordinals[operand.source] - slot_count if operand.source else 65535))
+        elif op in (Op.DROP, Op.HALT, Op.LEAVE):
             if operand is not None:
                 raise ValueError(f"{op.name} takes no operand")
         else:
@@ -162,12 +198,14 @@ def emit_package(behavior: Behavior, *, package_version: int = 1,
     """Emit deterministic bytes and resources; v1 remains the unchanged default."""
     if type(behavior) is not Behavior:
         raise TypeError("behavior must be an ir.Behavior")
-    mapped = package_version == bvm_package.LOCATION_PACKAGE_VERSION
+    lifetime = package_version == bvm_package.LIFETIME_PACKAGE_VERSION
+    mapped = package_version == bvm_package.LOCATION_PACKAGE_VERSION or lifetime
     typed = package_version == bvm_package.TYPED_PACKAGE_VERSION or mapped
     if type(package_version) is not int or package_version not in (
-            1, 2, bvm_package.TYPED_PACKAGE_VERSION, bvm_package.LOCATION_PACKAGE_VERSION):
+            1, 2, bvm_package.TYPED_PACKAGE_VERSION, bvm_package.LOCATION_PACKAGE_VERSION,
+            bvm_package.LIFETIME_PACKAGE_VERSION):
         raise ValueError("unsupported package version")
-    if mapped != bool(objects):
+    if not lifetime and mapped != bool(objects):
         raise ValueError("object signature is required for v4 and forbidden in older packages")
     if trim_discarded_reloads:
         if package_version != 1 or sleep is not None:
@@ -215,6 +253,9 @@ def emit_package(behavior: Behavior, *, package_version: int = 1,
         for native in behavior.imports
     }
     imports = tuple(sorted(behavior.imports, key=lambda n: n.id))
+    if not lifetime and (behavior.native_defaults or behavior.persistent_registers or
+                         any(n.object_args for n in imports)):
+        raise ValueError("native lifetimes require package v5")
     import_ids = [native.id for native in imports]
     if len(set(import_ids)) != len(import_ids):
         raise ValueError("duplicate native ID")
@@ -237,43 +278,67 @@ def emit_package(behavior: Behavior, *, package_version: int = 1,
         raise ValueError("missing or invalid argument slot prefix")
 
     places = {}
+    local_counts: dict[int, int] = {}
+
+    def add(place, rights):
+        places[place] = places.get(place, 0) | rights
+
     if mapped:
         for instruction in entries[0].code:
             place = instruction.operand
             if instruction.op in (Op.LOAD, Op.STORE) and isinstance(place, bvm_package.Place):
                 right = bvm_package.READ if instruction.op is Op.LOAD else bvm_package.WRITE
-                places[place] = places.get(place, 0) | right
+                add(place, right)
+            if lifetime and isinstance(place, Enter):
+                add(place.destination, bvm_package.WRITE)
+                if place.source is not None:
+                    add(place.source, bvm_package.READ)
+                root = place.destination
+                local_counts[root.authority_id] = max(local_counts.get(root.authority_id, 0),
+                                                       root.index + 1)
+            if lifetime and isinstance(place, ObjectCall):
+                for obj, arg in zip(place.places, place.native.object_args):
+                    add(obj, arg.rights)
+        for place, _ in behavior.native_defaults:
+            add(place, bvm_package.WRITE)
         if len(slots) + len(places) > 0xFFFF:
             raise ValueError("scalar and location slot ordinals exceed combined count")
-    ordered_places = sorted(places)
+    ordered_places = sorted(places, key=bvm_package.Place.wire_key)
     ordinals = {place: len(slots) + i for i, place in enumerate(ordered_places)}
-    section = bvm_package.location_section(objects, places) if mapped else b""
-    if mapped:
-        # Validate the encoded object/descriptor framing even for callers
-        # supplying IR without the source analyzer.
-        framed_objects, _ = bvm_package._location_records(section, len(slots), argument_cells)
-        root_ids = {p.authority_id for p in framed_objects}
-        if (any(p.position >= argument_cells + len(objects) for p in framed_objects) or
-                len(root_ids) != len(objects) or
-                any(p.authority_id not in root_ids for p in places)):
-            raise ValueError("invalid object signature or location root")
-
     contracts = []
     codes = []
+    enter_rows, call_rows = [], {}
     for entry in entries:
         if entry.id == 0 and entry.args:
             raise ValueError("default entry must not have arguments")
         signature = _signature(entry.args, entry.result, f"entry {entry.id}")
         profile = bvm_package.Profile[entry.profile.name]
-        code = _entry_code(entry.code, import_ordinals, native_descriptors, len(slots), ordinals)
+        code = _entry_code(entry.code, import_ordinals, native_descriptors, len(slots), ordinals,
+                           lifetime=lifetime, enters=enter_rows, calls=call_rows)
         contracts.append((entry, signature, profile))
         codes.append(code)
+    plans = None
+    if lifetime:
+        defaults = tuple(sorted((ordinals[place] - len(slots), cell.bits)
+                                for place, cell in behavior.native_defaults))
+        plans = bvm_package.LifetimePlans(tuple(enter_rows), defaults, call_rows)
+    section = bvm_package.location_section(objects, places, lifetime=plans) if mapped else b""
+    if mapped:
+        framed_objects, _, _ = bvm_package.location_records(section, len(slots), argument_cells,
+                                                             lifetime=lifetime)
+        root_ids = {p.authority_id for p in framed_objects}
+        if (any(p.position >= argument_cells + len(objects) for p in framed_objects) or
+                len(root_ids) != len(objects) or
+                any(p.authority_id not in root_ids for p in places if p.origin == bvm_package.BORROWED)):
+            raise ValueError("invalid object signature or location root")
     fingerprint_entries = tuple(
         bvm_package.EntryContract(e.id, p, s, 0xFFFF) for e, s, p in contracts)
     fingerprint = bvm_package.interface_fingerprint(
         interface_id, fingerprint_entries, tuple(native_contracts),
         package_version=package_version, sleep=sleep, locations=section)
-    slot_types = (*(t for t, _ in slots), *(p.representation.scalar_type for p in ordered_places))
+    slot_types = (*(t for t, _ in slots),
+                  *(p.representation.scalar_type if p.representation else bvm_package.Type.BOOL
+                    for p in ordered_places))
     reports = []
     scratch_requirements = []
     sleep_calls = 0
@@ -282,7 +347,8 @@ def emit_package(behavior: Behavior, *, package_version: int = 1,
             resources = bvm_package.analyze_code_resources(
                 code, slot_types, tuple(native_contracts), entry.id, profile, signature,
                 sleep=sleep if package_version == 2 else None, typed=typed,
-                location_rights=tuple(places[p] for p in ordered_places))
+                location_rights=tuple(places[p] if p.representation else 0 for p in ordered_places),
+                lifetime=plans)
         except bvm_package.AnalysisError as exc:
             if package_version != 1 and exc.offset is not None:
                 pc = 0
@@ -291,7 +357,7 @@ def emit_package(behavior: Behavior, *, package_version: int = 1,
                         continue
                     if pc == exc.offset:
                         raise Diagnostic(f"entry {entry.id}: {exc}", instruction.span) from exc
-                    pc += bvm_asm.BY_NAME[instruction.op.name].width
+                    pc += _opcode(instruction.op, lifetime).width
             raise ValueError(f"entry {entry.id}: {exc}") from exc
         if resources.stack_cells > 0xFFFE or resources.fuel > 0xFFFF:
             raise ValueError(f"entry {entry.id} resource claim exceeds package wire width")
@@ -326,10 +392,15 @@ def emit_package(behavior: Behavior, *, package_version: int = 1,
               fingerprint)
     data = header + bytes(metadata) + section + b"".join(codes)
     scratch = max(scratch_requirements)
+    persistent = dict(behavior.persistent_registers)
+    register_counts = tuple((typ, local_counts.get(typ, 0), persistent.get(typ, 0))
+                            for typ in sorted(local_counts.keys() | persistent.keys()))
     report = ResourceReport(
         len(data), max(r.stack_cells for r in reports), len(slots), len(imports),
         scratch, behavior.persistent_cells, behavior.private_cells - argument_cells, tuple(reports),
         sleep if package_version == 2 else None, sleep_calls,
         sleep_calls * sleep.max_call_ms if package_version == 2 else 0,
-        argument_cells if typed else None, len(places) if mapped else None, len(objects))
+        argument_cells if typed else None, len(places) if mapped else None, len(objects),
+        register_counts, behavior.scope_depth if lifetime else None,
+        len(enter_rows), len(call_rows), len(behavior.native_defaults))
     return CompiledPackage(data, report)

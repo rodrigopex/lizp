@@ -290,18 +290,23 @@ def _choice(node, choices, label):
     return choices[name]
 
 
-def parse_native_grant(name, args, result, effects, ident: int) -> Native:
+def parse_native_grant(name, args, result, effects, ident: int, *, locations=None) -> Native:
     """Validate the public part of a native declaration, independently of its C ABI."""
     spelling = _symbol(name, "a qualified native name")
     intrinsic = spelling.startswith("lizp.scalar.")
     parts = _segments(spelling, "native name", qualified=True)
     if not intrinsic and (parts[0] in RESERVED_NAMES or parts[0] in {"lizp", "t", "nil"}):
         raise ManifestError("native export has a reserved root")
+    objects = ()
+    if locations is not None and locations.lifetime:
+        from .native_lifetimes import native_args
+
+        args, objects = native_args(spelling, args, locations)
     args, result = native_signature(args, result)
     effect = _choice(effects, _EFFECTS, "native effects")
     if intrinsic and _INTRINSIC_SIGNATURES.get(spelling) != (args, result):
         raise ManifestError(f"intrinsic signature mismatch: {spelling}")
-    return Native(spelling, ident, args, result, effect)
+    return Native(spelling, ident, args, result, effect, objects)
 
 
 def _intrinsic_signatures():
@@ -397,7 +402,7 @@ def parse_bindings(text: str, source: str, *, infer_default: bool = False,
     return manifest, without_declarations(text, declarations)
 
 
-def parse_binding_forms(text, forms, *, infer_default=False, infer_native_ids=False):
+def parse_binding_forms(text, forms, *, infer_default=False, infer_native_ids=False, locations=None):
     """Validate build declarations from existing syntax without reparsing their spans."""
     behaviors = [form for form in forms if head(form) == "behavior"]
     if len(behaviors) != 1 or len(behaviors[0].items) < 2:
@@ -438,7 +443,7 @@ def parse_binding_forms(text, forms, *, infer_default=False, infer_native_ids=Fa
             if ident in native_ids:
                 raise Diagnostic("duplicate native ID", form.span)
             native_ids.add(ident)
-        native = parse_native_grant(name, args, result, fields[":effects"], ident)
+        native = parse_native_grant(name, args, result, fields[":effects"], ident, locations=locations)
         if native.name in native_names:
             raise Diagnostic("duplicate native name", form.span)
         native_names.add(native.name)
@@ -453,10 +458,11 @@ def parse_binding_forms(text, forms, *, infer_default=False, infer_native_ids=Fa
                        and symbol[len(prefix)].islower()
                        for prefix in _C_RESERVED_PREFIXES + _C11_RESERVED_FAMILIES)):
             raise ManifestError("binding symbol must be a non-reserved external C identifier")
-        c_signature = ("frame",) if kind == "frame" else ("adapter", native.args, native.result)
+        c_signature = ("frame",) if kind == "frame" else (
+            "adapter", native.args, native.object_args, native.result)
         previous_signature = symbols.get(symbol)
         # Frame symbols share one callback prototype. Adapter symbols can be
-        # reused only for identical ordered scalar arguments and result type.
+        # reused only for identical ordered arguments and result type.
         if previous_signature is not None and previous_signature != c_signature:
             raise ManifestError(
                 f"binding symbol {symbol} is reused with an incompatible C prototype")
@@ -548,7 +554,7 @@ def _c_literal_types(types: tuple[Scalar, ...]) -> str:
 
 
 def generate_c(manifest: Manifest[NativeDescriptor], declarations: str, *, embedded=None,
-               linked=None, machine=False, machine_users=None) -> tuple[str, str]:
+               linked=None, machine=False, machine_users=None, locations=None) -> tuple[str, str]:
     """Return generated header/source with compile-time exact pointer checks."""
     external_declarations = "" if embedded is not None else """\
 extern const struct bvm_entry_authority bvm_manifest_entries[BVM_MANIFEST_ENTRY_COUNT];
@@ -595,6 +601,7 @@ bool bvm_manifest_bind_natives(struct bvm_native_authority *bvm_manifest_out,
     native_prelude = []
     native_rows_code = []
     linked_rows = []
+    object_structs = {t.id: t.c_struct for t in locations.types.values()} if locations else {}
     for ordinal, desc in enumerate(native_rows):
         native = desc.native
         if desc.binding_kind == "frame":
@@ -605,6 +612,16 @@ bool bvm_manifest_bind_natives(struct bvm_native_authority *bvm_manifest_out,
             call = desc.symbol
         else:
             fn_type = _signature_type(native.args, native.result)
+            object_types = []
+            if native.object_args:
+                c_params = [_c_type(s) for s in native.args]
+                for obj in native.object_args:
+                    tag = object_structs[obj.type_id]
+                    c_type = f"{'const ' if obj.rights == bvm_package.READ else ''}struct {tag} *"
+                    object_types.append(c_type)
+                    c_params.insert(obj.position, c_type)
+                params = ", ".join(("void *", *c_params))
+                fn_type = f"{_c_type(native.result) if native.result else 'void'} (*)({params})"
             native_prelude.append(
                 f'_Static_assert(_Generic(&{desc.symbol}, {fn_type}: 1, default: 0), '
                 f'"{desc.symbol} must have exact adapter prototype");')
@@ -645,6 +662,14 @@ bool bvm_manifest_bind_natives(struct bvm_native_authority *bvm_manifest_out,
                 else:
                     native_prelude.append(f"    uint32_t {local} = {cells_name}[{i}u];")
                 args.append(local)
+            for i, (obj, c_type) in enumerate(zip(native.object_args, object_types)):
+                local = f"bvm_manifest_object_{native.id}_{i}"
+                mode = "read" if obj.rights == bvm_package.READ else "write"
+                native_prelude.append(
+                    f"    {c_type}{local} = bvm_native_{mode}_object("
+                    f"{stack_name}, {i}u, UINT32_C({obj.type_id}));\n"
+                    f"    if ({local} == NULL) {{ return -1; }}")
+                args.insert(obj.position, local)
             call_args = ", ".join((user_name, *args))
             if native.result is None:
                 native_prelude.append(f"    ({desc.symbol})({call_args});\n    return 0;\n}}")
@@ -856,6 +881,14 @@ def _report_json(compiled) -> bytes:
     if report.location_slots is not None:
         data["location_slots"] = report.location_slots
         data["object_arguments"] = report.object_arguments
+    if report.scope_depth is not None:
+        data["native_lifetimes"] = {
+            "registers": [{"type_id": typ, "local": local, "persistent": persistent}
+                          for typ, local, persistent in report.owned_registers],
+            "scope_depth": report.scope_depth, "enter_plans": report.enter_plans,
+            "object_call_sites": report.object_call_sites,
+            "persistent_defaults": report.persistent_defaults,
+        }
     if report.sleep is not None:
         data["msleep"] = {
             "sleep_native_id": report.sleep.sleep_native_id,

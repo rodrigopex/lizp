@@ -454,6 +454,39 @@ if(BUILD_TESTING)
                  "${PROJECT_BINARY_DIR}/native-locations-sample")
     endif()
 
+    set(lifetime_source "${PROJECT_SOURCE_DIR}/samples/host/native_lifetimes")
+    set(lifetime_generated "${PROJECT_BINARY_DIR}/generated/native_lifetimes")
+    set(lifetime_c "${lifetime_generated}/bvm_machine_owned_sample.c")
+    set(lifetime_h "${lifetime_generated}/bvm_machine_owned_sample.h")
+    set(lifetime_contract "${lifetime_generated}/machine-contract.lizp")
+    set(lifetime_access "${lifetime_generated}/lz_vms.h")
+    add_custom_command(
+        OUTPUT "${lifetime_c}" "${lifetime_h}" "${lifetime_contract}" "${lifetime_access}"
+               "${lifetime_generated}/vm_resources.json"
+        COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tools/lizpc"
+                "${lifetime_source}/machine.lizp" --emit vm --declarations board_api.h
+                --trait "${lifetime_source}/trait.lizp" --behavior-source "${lifetime_source}/initial.lizp"
+                --export-machine-contract --out-dir "${lifetime_generated}"
+        COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tools/lizpc"
+                "${lifetime_source}/machine.lizp" --emit vm-access --out-dir "${lifetime_generated}"
+        DEPENDS "${lifetime_source}/machine.lizp" "${lifetime_source}/trait.lizp"
+                "${lifetime_source}/initial.lizp" ${BVM_LIZPC_DEPENDS}
+        VERBATIM)
+    add_executable(bvm_native_lifetimes_sample "${lifetime_source}/main.c"
+                   tests/native_lifetime_witnesses.c "${lifetime_c}" "${lifetime_h}" "${lifetime_access}")
+    target_include_directories(bvm_native_lifetimes_sample PRIVATE libraries/std
+                               "${lifetime_source}" "${lifetime_generated}")
+    target_link_libraries(bvm_native_lifetimes_sample PRIVATE bvm)
+    target_compile_options(bvm_native_lifetimes_sample PRIVATE ${bvm_strict_prototype_flags} ${bvm_sanitizer_flags})
+    target_compile_definitions(bvm_native_lifetimes_sample PRIVATE BVM_TEST_LIFETIME_WITNESSES=1)
+    add_test(NAME native_lifetimes_replacement COMMAND "${Python3_EXECUTABLE}" -B -m
+             samples.host.native_lifetimes.run "$<TARGET_FILE:bvm_native_lifetimes_sample>"
+             "${lifetime_contract}" "${PROJECT_BINARY_DIR}/native-lifetimes-sample")
+    set_tests_properties(native_lifetimes_replacement PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+    add_test(NAME lizp_native_lifetimes COMMAND "${Python3_EXECUTABLE}" -B -m unittest
+             frontends.lizp.tests.test_native_lifetimes)
+    set_tests_properties(lizp_native_lifetimes PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+
     set(tick_source "${PROJECT_SOURCE_DIR}/tests/fixtures/typed_machine")
     set(tick_generated "${typed_generated}/tick")
     set(tick_c "${tick_generated}/bvm_machine_tick.c")

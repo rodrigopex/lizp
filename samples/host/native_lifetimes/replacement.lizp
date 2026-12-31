@@ -1,0 +1,19 @@
+(import std)
+
+(behavior replacement :requires native-values
+  :args ((src (const sample)) (delta u32) (enabled bool))
+  (defvar config (make-calibration :limit 20) :type calibration)
+  (setf (field config limit) (+ (field config limit) 1))
+  (let ((alias (field src calibration)))
+    (if enabled
+        (progn
+          (let ((earlier (copy-structure alias)))
+            (setf (field earlier limit) 65000))
+          (let ((clean (make-calibration)))
+            (let ((notice (make-alarm :code (board.default delta))))
+              (let ((extra (make-calibration :limit delta)))
+                (+ (board.inspect clean)
+                   (+ (field extra limit)
+                      (+ (field config limit)
+                         (board.adjust (copy-structure alias) (field notice code) alias))))))))
+        (field config limit))))

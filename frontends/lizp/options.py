@@ -18,14 +18,16 @@ NATIVE_OPTIONS = frozenset((":id", ":effects", ":binding"))
 DEFNATIVE_OPTIONS = NATIVE_OPTIONS | {":kind", ":args", ":returns", ":c-function"}
 DEFNATIVE_REQUIRED = frozenset((":args", ":returns", ":c-function", ":effects", ":binding"))
 
-TRAIT_OPTIONS = frozenset((":id", ":input", ":args", ":result", ":libraries", ":msleep"))
+TRAIT_OPTIONS = frozenset((":id", ":input", ":args", ":result", ":libraries", ":msleep",
+                           ":package-version"))
 TRAIT_REQUIRED = frozenset((":id", ":result"))
 MSLEEP_OPTIONS = frozenset((":id", ":max-call-ms", ":max-invocation-ms"))
 
 BEHAVIOR_OPTIONS = frozenset((":requires", ":input", ":args", ":package-version"))
 BEHAVIOR_REQUIRED = frozenset((":requires",))
-PACKAGE_VERSIONS = (1, 2, 3, 4)
+PACKAGE_VERSIONS = (1, 2, 3, 4, 5)
 LOCATION_LIMIT = ":location-slots"
+OWNED_LIMIT = ":owned-registers"
 
 # Units match bvm_vm_config, including scratch bytes and per-bank binding slots.
 # A minimal u32 echo package is a 50-byte header, 15-byte entry and HALT;
@@ -37,7 +39,7 @@ VM_LIMITS = {
 }
 
 
-def vm_limits(typed, argc=0, object_count=0):
+def vm_limits(typed, argc=0, object_count=0, lifetime=False):
     if not typed:
         return VM_LIMITS
     # A zero-argument void body can be HALT alone with no operand/data cells.
@@ -45,11 +47,11 @@ def vm_limits(typed, argc=0, object_count=0):
         **VM_LIMITS, ":stack-cells": (65534, 0), ":data-cells": (65535, argc),
         ":scratch-bytes": (0xFFFFFFFF, 6), ":package-bytes": (0xFFFFFFFF, 64),
     }
-    if object_count:
+    if object_count or lifetime:
         limits[LOCATION_LIMIT] = (65535, 0)
-        limits[":package-bytes"] = (0xFFFFFFFF, 67 + 10 * object_count)
+        limits[":package-bytes"] = (0xFFFFFFFF, 67 + 10 * object_count + (8 if lifetime else 0))
     return limits
 
 
 VM_FLAGS = frozenset((":sealed", ":implements", ":preload", ":allow-msleep"))
-VM_OPTIONS = frozenset(VM_LIMITS) | VM_FLAGS | {LOCATION_LIMIT}
+VM_OPTIONS = frozenset(VM_LIMITS) | VM_FLAGS | {LOCATION_LIMIT, OWNED_LIMIT}

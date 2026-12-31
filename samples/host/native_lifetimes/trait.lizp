@@ -1,0 +1,14 @@
+(vm-trait native-values :id 9501 :package-version 5
+  :args ((const sample :id 100) u32 bool) :result u32 :libraries (std)
+  (native-struct sample :id 10 :c-struct sample
+    (member calibration :id 1 :type calibration :rights read :c-member calibration))
+  (native-struct calibration :id 20 :c-struct calibration :value copy
+    (member limit :id 1 :type u16 :rights read-write :c-member limit))
+  (native-struct alarm :id 30 :c-struct alarm :value zero
+    (member code :id 1 :type u32 :rights read-write :c-member code))
+  (defnative board.adjust :id 17 :args ((mut calibration) u32 (const calibration))
+    :returns u32 :c-function board_adjust :binding adapter :effects nonblocking)
+  (defnative board.inspect :id 18 :args ((const calibration))
+    :returns u32 :c-function board_inspect :binding adapter :effects nonblocking)
+  (defnative board.default :id 19 :args (u32)
+    :returns u32 :c-function board_default :binding adapter :effects nonblocking))

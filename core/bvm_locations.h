@@ -60,9 +60,42 @@ struct bvm_object_loan {
  * firmware witnesses, never caller object addresses. Do not copy or edit. */
 struct bvm_location_plan {
     const struct bvm_location_member *private_path[BVM_LOCATION_MAX_DEPTH];
+    uint16_t private_object;
     uint8_t private_depth;
-    uint8_t private_object;
     uint8_t private_rights;
+};
+
+/* One independently declared, typed C object per register. The witnesses
+ * perform typed assignment, not byte clearing/copy. They must not fail, retain
+ * pointers, or call back into BVM. Register storage is private to the machine. */
+struct bvm_owned_register {
+    uint32_t type_id;
+    uint16_t index; /* Within (type, persistent) starting at zero. */
+    bool persistent;
+    void *object;
+    void (*zero)(void *object);
+    void (*copy)(void *destination, const void *source); /* NULL denies copy. */
+};
+
+struct bvm_native_object_arg {
+    uint32_t type_id;
+    uint8_t rights; /* READ or RW. */
+    uint8_t position; /* In the full native signature, strictly increasing. */
+};
+
+struct bvm_object_native {
+    uint32_t native_id; /* The matching native has the scalar projection. */
+    uint8_t count;
+    const struct bvm_native_object_arg *args; /* In object argument order. */
+};
+
+struct bvm_lifetime_config {
+    const struct bvm_owned_register *registers;
+    uint16_t register_count;
+    uint16_t *scopes; /* Private stack, one index per simultaneously live local. */
+    uint16_t scope_capacity;
+    const struct bvm_object_native *natives; /* Increasing native IDs. */
+    uint16_t native_count;
 };
 
 struct bvm_location_config {
@@ -71,7 +104,17 @@ struct bvm_location_config {
     struct bvm_location_plan *banks[2];
     size_t capacity; /* Plan slots per bank, not the sum. */
     uint16_t type_count;
-    uint8_t object_count; /* At least one. Total scalar + object <= 255. */
+    uint8_t object_count; /* v4: at least one. Total scalar + object <= 255. */
+    const struct bvm_lifetime_config *lifetimes; /* NULL for v4. */
 };
+
+/* v5 native frame only. Position is in the object projection (not scalar
+ * stack order); type and requested mode must exactly match the grant. An
+ * invalid access is sticky like a stack-frame error. The returned pointer is
+ * valid only within this synchronous call and must not be retained. */
+const void *bvm_native_read_object(struct bvm_native_stack *frame, uint8_t position,
+                                   uint32_t type_id);
+void *bvm_native_write_object(struct bvm_native_stack *frame, uint8_t position,
+                               uint32_t type_id);
 
 #endif

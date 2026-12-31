@@ -2,7 +2,8 @@
 
 from dataclasses import dataclass, replace
 from tools.bvm_package import (
-    LOCATION_PACKAGE_VERSION, SleepContract, TYPED_PACKAGE_VERSION, validate_sleep_contract,
+    LOCATION_PACKAGE_VERSION, LIFETIME_PACKAGE_VERSION, SleepContract, TYPED_PACKAGE_VERSION,
+    validate_sleep_contract,
 )
 
 from . import facts as _facts
@@ -34,7 +35,7 @@ class Trait:
 
     @property
     def package_version(self):
-        return LOCATION_PACKAGE_VERSION if self.locations else TYPED_PACKAGE_VERSION if self.typed else 1
+        return self.locations.package_version if self.locations else TYPED_PACKAGE_VERSION if self.typed else 1
 
 
 MACHINE_ENTRY_ID = 1
@@ -139,15 +140,21 @@ def read_trait(path):
     fields, natives = _options(form.items[2:], TRAIT_OPTIONS, TRAIT_REQUIRED, form)
     parameters = _parameter_option(form, fields)
     typed = parameters == ":args"
+    lifetime = ":package-version" in fields
+    if lifetime:
+        _uint(fields[":package-version"], LIFETIME_PACKAGE_VERSION, ":package-version",
+              LIFETIME_PACKAGE_VERSION)
+        if not typed:
+            raise Diagnostic("package v5 requires :args", fields[":package-version"].span)
     if typed and ":msleep" in fields:
         raise Diagnostic("typed machine traits do not support :msleep", fields[":msleep"].span)
     structures = [node for node in natives if head(node) == "native-struct"]
     natives = [node for node in natives if head(node) != "native-struct"]
     locations, scalar_args = None, fields[parameters]
-    if structures:
+    if structures or lifetime:
         if not typed:
             raise Diagnostic("native structures require :args", structures[0].span)
-        locations, scalar_args = parse_schema(structures, scalar_args, public=False)
+        locations, scalar_args = parse_schema(structures, scalar_args, public=False, lifetime=lifetime)
     contract = trait_binding_forms(form.span, fields[":id"], scalar_args, fields[":result"],
                                    typed=typed)
     for native in natives:
@@ -158,11 +165,11 @@ def read_trait(path):
     # including C spelling and intrinsic validation, before collective checks.
     for native in natives:
         try:
-            parse_binding_forms(text, (*contract, native))
+            parse_binding_forms(text, (*contract, native), locations=locations)
         except ManifestError as exc:
             raise Diagnostic(str(exc), native.span) from exc
     try:
-        manifest, _ = parse_binding_forms(text, (*contract, *natives))
+        manifest, _ = parse_binding_forms(text, (*contract, *natives), locations=locations)
     except ManifestError as exc:
         raise Diagnostic(str(exc), form.span) from exc
     selected = set()
@@ -278,7 +285,7 @@ def compile_trait_behavior(source, trait, *, behavior_name=None, tier="builtins"
             version = fields[":package-version"]
             if (not isinstance(version, Literal) or type(version.value) is not int or
                     version.value not in PACKAGE_VERSIONS):
-                raise Diagnostic(":package-version requires integer literal 1, 2, 3 or 4", version.span)
+                raise Diagnostic(":package-version requires integer literal 1, 2, 3, 4 or 5", version.span)
         _name(fields[":requires"], "required trait")
         if parameters == ":input":
             _name(fields[":input"], "input binding")
@@ -303,9 +310,10 @@ def compile_trait_behavior(source, trait, *, behavior_name=None, tier="builtins"
                          fields.get(":package-version", form).span)
     if version == 2 and trait.sleep is None:
         raise Diagnostic("package v2 requires an msleep-enabled trait", form.span)
-    if trait.locations is not None or version == LOCATION_PACKAGE_VERSION:
-        if trait.locations is None or version != LOCATION_PACKAGE_VERSION or parameters != ":args":
-            raise Diagnostic("package v4 requires a native-location trait and matching :args",
+    if trait.locations is not None or version in (LOCATION_PACKAGE_VERSION, LIFETIME_PACKAGE_VERSION):
+        if trait.locations is None or version != trait.package_version or parameters != ":args":
+            expected = trait.package_version if trait.locations else version
+            raise Diagnostic(f"package v{expected} requires a native-location trait and matching :args",
                              fields[parameters].span)
     elif trait.typed != (parameters == ":args") or trait.typed != (version == TYPED_PACKAGE_VERSION):
         raise Diagnostic("package v3 requires :args in both behavior and trait; "

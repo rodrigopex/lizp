@@ -1,4 +1,11 @@
 #include "bvm_internal.h"
+#include "bvm_lifetimes_internal.h"
+
+struct object_call {
+    const struct bvm_execution *vm;
+    const struct bvm_object_native *grant;
+    const uint8_t *args;
+};
 
 struct bvm_native_stack {
     uint32_t *cells;
@@ -6,6 +13,7 @@ struct bvm_native_stack {
     size_t results_written;
     size_t result_limit;
     bool failed;
+    const struct object_call *objects;
 };
 
 bool bvm_native_pop(struct bvm_native_stack *stack, uint32_t *cell)
@@ -33,7 +41,7 @@ bool bvm_native_push(struct bvm_native_stack *stack, uint32_t cell)
 
 static enum bvm_status invoke_native(uint32_t *stack, size_t capacity, size_t *depth,
                                      const struct bvm_native *native, const uint8_t *types,
-                                     enum bvm_status fault)
+                                     enum bvm_status fault, const struct object_call *objects)
 {
     const size_t args = native->args;
     const size_t results = native->results;
@@ -51,6 +59,7 @@ static enum bvm_status invoke_native(uint32_t *stack, size_t capacity, size_t *d
         .cells = args == 0u && results == 0u ? NULL : &stack[base],
         .args_left = args,
         .result_limit = results,
+        .objects = objects,
     };
     /* The wrapper can overwrite argument cells. On failure only the prefix
      * below the frame is still live. */
@@ -75,14 +84,15 @@ static enum bvm_status invoke_native(uint32_t *stack, size_t capacity, size_t *d
 }
 
 static enum bvm_status call_native(const struct bvm_execution *vm, size_t ordinal,
-                                   size_t *depth)
+                                   size_t pc, size_t *depth)
 {
 #ifdef BVM_TRUSTED_EMBEDDED
+    (void)pc;
     if (ordinal >= vm->native_count) {
         return BVM_ERR_NATIVE_FAULT;
     }
     return invoke_native(vm->stack, vm->stack_capacity, depth,
-                         &vm->raw_natives[ordinal], NULL, BVM_ERR_NATIVE_FAULT);
+                         &vm->raw_natives[ordinal], NULL, BVM_ERR_NATIVE_FAULT, NULL);
 #else
     /* Non-trusted builds only mark admitted packages as validated. */
     const enum bvm_status fault = vm->code_validated ? BVM_ERR_NATIVE_FAULT : BVM_ERR_NATIVE;
@@ -91,7 +101,7 @@ static enum bvm_status call_native(const struct bvm_execution *vm, size_t ordina
     }
     if (!vm->code_validated) {
         return invoke_native(vm->stack, vm->stack_capacity, depth,
-                             &vm->raw_natives[ordinal], NULL, fault);
+                             &vm->raw_natives[ordinal], NULL, fault, NULL);
     }
     const struct bvm_native_authority *binding = vm->bindings[ordinal];
     if (binding == NULL) {
@@ -103,8 +113,20 @@ static enum bvm_status call_native(const struct bvm_execution *vm, size_t ordina
         .args = binding->signature.argc,
         .results = binding->signature.resultc,
     };
+    struct object_call objects;
+    if (vm->lifetime_wire != NULL) {
+        const uint8_t *row = bvm_find_object_call(vm->lifetime_wire, pc);
+        if (row != NULL) {
+            objects = (struct object_call){
+                vm, bvm_find_object_native(vm->lifetime_config->lifetimes, binding->id),
+                bvm_call_places(vm->lifetime_wire, row),
+            };
+            return invoke_native(vm->stack, vm->stack_capacity, depth,
+                                 &native, binding->signature.types, fault, &objects);
+        }
+    }
     return invoke_native(vm->stack, vm->stack_capacity, depth,
-                         &native, binding->signature.types, fault);
+                         &native, binding->signature.types, fault, NULL);
 #endif
 }
 
@@ -130,17 +152,68 @@ static inline bool advance(const uint8_t **pc, const uint8_t *end, size_t width)
     return true;
 }
 
+static const void *location_read(const struct bvm_execution *vm,
+                                 const struct bvm_location_plan *place)
+{
+    const struct bvm_owned_register *reg = vm->lifetime_config == NULL ? NULL :
+                                           bvm_place_register(vm->lifetime_config, place);
+    const void *p;
+    if (reg != NULL) {
+        p = reg->object;
+    } else {
+        const struct bvm_object_loan *loan = &vm->objects[place->private_object];
+        p = loan->rights == BVM_LOCATION_RW ? loan->object.write : loan->object.read;
+    }
+    for (size_t i = 0; i < place->private_depth; ++i) {
+        p = place->private_path[i]->read(p);
+    }
+    return p;
+}
+
+static void *location_write(const struct bvm_execution *vm, const struct bvm_location_plan *place)
+{
+    const struct bvm_owned_register *reg = vm->lifetime_config == NULL ? NULL :
+                                           bvm_place_register(vm->lifetime_config, place);
+    void *p = reg == NULL ? vm->objects[place->private_object].object.write : reg->object;
+    for (size_t i = 0; i < place->private_depth; ++i) {
+        p = place->private_path[i]->write(p);
+    }
+    return p;
+}
+
+static const struct bvm_location_plan *native_object(struct bvm_native_stack *frame,
+                                                      uint8_t position, uint32_t type_id,
+                                                      uint8_t rights)
+{
+    const struct object_call *call = frame->objects;
+    if (frame->failed || call == NULL || position >= call->grant->count ||
+        call->grant->args[position].type_id != type_id || call->grant->args[position].rights != rights) {
+        frame->failed = true;
+        return NULL;
+    }
+    return &call->vm->locations[bvm_read_u16(call->args + BVM_OBJECT_OPERAND * position)];
+}
+
+const void *bvm_native_read_object(struct bvm_native_stack *frame, uint8_t position,
+                                   uint32_t type_id)
+{
+    const struct bvm_location_plan *place = native_object(frame, position, type_id, BVM_LOCATION_READ);
+    return place == NULL ? NULL : location_read(frame->objects->vm, place);
+}
+
+void *bvm_native_write_object(struct bvm_native_stack *frame, uint8_t position, uint32_t type_id)
+{
+    const struct bvm_location_plan *place = native_object(frame, position, type_id, BVM_LOCATION_RW);
+    return place == NULL ? NULL : location_write(frame->objects->vm, place);
+}
+
 /* Admission fixed the path, witness types and permissions; invocation
  * preflight fixed the root type and borrow mode. Narrow before mutation. */
 static uint32_t location_load(const struct bvm_execution *vm, size_t ordinal)
 {
     const struct bvm_location_plan *place = &vm->locations[ordinal];
-    const struct bvm_object_loan *loan = &vm->objects[place->private_object];
-    const void *p = loan->rights == BVM_LOCATION_RW ? loan->object.write : loan->object.read;
-    for (size_t i = 0; i < place->private_depth; ++i) {
-        p = place->private_path[i]->read(p);
-    }
-    switch (place->private_path[place->private_depth - 1u]->representation) {
+    const void *p = location_read(vm, place);
+    switch (bvm_place_repr(place)) {
     case BVM_LOCATION_BOOL: return *(const bool *)p ? 1u : 0u;
     case BVM_LOCATION_I32: return (uint32_t)*(const int32_t *)p;
     case BVM_LOCATION_U16: return *(const uint16_t *)p;
@@ -151,15 +224,11 @@ static uint32_t location_load(const struct bvm_execution *vm, size_t ordinal)
 static bool location_store(const struct bvm_execution *vm, size_t ordinal, uint32_t cell)
 {
     const struct bvm_location_plan *place = &vm->locations[ordinal];
-    const uint8_t repr = place->private_path[place->private_depth - 1u]->representation;
-    if ((repr == BVM_LOCATION_U16 && cell > UINT16_MAX) ||
-        (repr == BVM_LOCATION_BOOL && cell > 1u)) {
+    const uint8_t repr = bvm_place_repr(place);
+    if (!bvm_place_value_fits(repr, cell)) {
         return false;
     }
-    void *p = vm->objects[place->private_object].object.write;
-    for (size_t i = 0; i < place->private_depth; ++i) {
-        p = place->private_path[i]->write(p);
-    }
+    void *p = location_write(vm, place);
     switch (repr) {
     case BVM_LOCATION_BOOL: *(bool *)p = cell != 0u; break;
     case BVM_LOCATION_I32: *(int32_t *)p = bvm_cell_as_i32(cell); break;
@@ -169,8 +238,37 @@ static bool location_store(const struct bvm_execution *vm, size_t ordinal, uint3
     return true;
 }
 
-enum bvm_status bvm_run(const struct bvm_execution *vm, size_t depth,
-                         uint16_t fuel, size_t *result_count)
+void bvm_owned_clear(const struct bvm_location_config *config)
+{
+    const struct bvm_lifetime_config *life = config->lifetimes;
+    for (size_t i = 0; i < life->register_count; ++i) {
+        const struct bvm_owned_register *reg = &life->registers[i];
+        reg->zero(reg->object);
+    }
+}
+
+void bvm_owned_activate(const struct bvm_verified_package *view)
+{
+    const struct bvm_location_config *config = view->private_lifetime_config;
+    bvm_owned_clear(config);
+    const struct bvm_execution vm = {
+        .locations = view->private_locations, .lifetime_config = config,
+    };
+    const uint8_t *wire = view->private_lifetime_wire;
+    const uint8_t *row = bvm_default_records(wire);
+    for (size_t i = 0; i < bvm_read_u16(wire + 2); ++i, row += BVM_DEFAULT_RECORD) {
+        (void)location_store(&vm, bvm_read_u16(row), bvm_read_u32(row + 2));
+    }
+}
+
+static void leave_scope(const struct bvm_lifetime_config *life, size_t *depth)
+{
+    const struct bvm_owned_register *reg = &life->registers[life->scopes[--*depth]];
+    reg->zero(reg->object);
+}
+
+static enum bvm_status run(const struct bvm_execution *vm, size_t depth,
+                            uint16_t fuel, size_t *result_count, size_t *scope_depth)
 {
     if (vm->code_size == 0u) {
         return BVM_ERR_NO_HALT;
@@ -292,20 +390,61 @@ enum bvm_status bvm_run(const struct bvm_execution *vm, size_t depth,
             break;
         }
         case (uint8_t)BVM_OP_NATIVE: {
+            const size_t offset = (size_t)(pc - vm->code);
             if (!advance(&pc, end, bvm_instruction_width(BVM_OP_NATIVE))) {
                 return BVM_ERR_OPERAND;
             }
-            const enum bvm_status status = call_native(vm, bvm_read_u16(operand), &depth);
+            const enum bvm_status status = call_native(vm, bvm_read_u16(operand), offset, &depth);
             if (status != BVM_OK) {
                 return status;
             }
             break;
         }
+        case BVM_OP_ENTER: {
+            if (scope_depth == NULL) {
+                return BVM_ERR_OPCODE;
+            }
+            /* This path is reachable only for an immutable, verified v5 slice. */
+            const uint8_t *plan = bvm_enter_record(vm->lifetime_wire, bvm_read_u16(operand));
+            const struct bvm_location_plan *place = &vm->locations[bvm_read_u16(plan)];
+            const struct bvm_lifetime_config *life = vm->lifetime_config->lifetimes;
+            const size_t index = place->private_object - vm->lifetime_config->object_count;
+            const struct bvm_owned_register *reg = &life->registers[index];
+            life->scopes[(*scope_depth)++] = (uint16_t)index;
+            reg->zero(reg->object);
+            const uint16_t source = bvm_read_u16(plan + 2u);
+            if (source != UINT16_MAX) {
+                reg->copy(reg->object, location_read(vm, &vm->locations[source]));
+            }
+            pc += 3u;
+            break;
+        }
+        case BVM_OP_LEAVE:
+            if (scope_depth == NULL) {
+                return BVM_ERR_OPCODE;
+            }
+            leave_scope(vm->lifetime_config->lifetimes, scope_depth);
+            ++pc;
+            break;
         default:
             return BVM_ERR_OPCODE;
         }
     }
     return BVM_ERR_NO_HALT;
+}
+
+enum bvm_status bvm_run(const struct bvm_execution *vm, size_t depth,
+                         uint16_t fuel, size_t *result_count)
+{
+    if (vm->lifetime_config == NULL) {
+        return run(vm, depth, fuel, result_count, NULL);
+    }
+    size_t scope_depth = 0u;
+    const enum bvm_status status = run(vm, depth, fuel, result_count, &scope_depth);
+    while (scope_depth != 0u) {
+        leave_scope(vm->lifetime_config->lifetimes, &scope_depth);
+    }
+    return status;
 }
 
 enum bvm_status bvm_exec_raw(struct bvm *vm)
@@ -400,7 +539,7 @@ enum bvm_status bvm_call_native(struct bvm *vm, bvm_native_fn_t call,
     vm->busy = true;
     const enum bvm_status called = invoke_native(vm->stack, vm->stack_capacity,
                                                  &vm->result_count, &native, NULL,
-                                                 BVM_ERR_NATIVE);
+                                                 BVM_ERR_NATIVE, NULL);
     vm->busy = false;
     return called;
 }

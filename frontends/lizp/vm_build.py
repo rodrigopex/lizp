@@ -1,10 +1,10 @@
 """Generate fixed machine provisioning and C access declarations from Lizp."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import re
 from tools.bvm_package import (
-    LOCATION_PACKAGE_VERSION, MAX_LOCATION_DEPTH, READ, SleepContract, TYPED_PACKAGE_VERSION,
+    MAX_LOCATION_DEPTH, READ, SleepContract, TYPED_PACKAGE_VERSION,
 )
 
 from .macros import head
@@ -12,11 +12,12 @@ from .native_build import (
     Manifest, ManifestError, NativeDescriptor, Output, _c_literal_types, _c_type, _declaration_include, _symbol,
     _uint, generate_c, read_source, write_outputs,
 )
-from .options import LOCATION_LIMIT, VM_LIMITS as LIMITS, VM_OPTIONS, vm_limits
+from .options import LOCATION_LIMIT, OWNED_LIMIT, VM_LIMITS as LIMITS, VM_OPTIONS, vm_limits
 from .ir import Scalar
 from .package import CompiledPackage
 from .reader import Diagnostic, ListNode, Literal, Span, Symbol, read
 from .native_locations import LoanParameter, LocationSchema, location_c
+from .native_lifetimes import parse_registers, require_registers
 
 def machine_name(node):
     name = _symbol(node, "a machine name")
@@ -97,10 +98,11 @@ class Machine:
     sleep: SleepContract | None = None
     typed: bool = False
     locations: LocationSchema | None = None
+    registers: dict[int, tuple[int, int]] = field(default_factory=dict)
 
     @property
     def package_version(self):
-        return LOCATION_PACKAGE_VERSION if self.locations else TYPED_PACKAGE_VERSION if self.typed else 1
+        return self.locations.package_version if self.locations else TYPED_PACKAGE_VERSION if self.typed else 1
 
 
 def _form(span, name, *items):
@@ -171,12 +173,16 @@ def read_machine(path, tier="builtins", *, trait_path=None, behavior_source=None
     if sealed and preload is None:
         raise Diagnostic("sealed VM requires a preload", vm.span)
     inferred = machine_requirements(preload) if preload is not None else {}
+    registers = parse_registers(fields.get(OWNED_LIMIT), trait.locations)
+    lifetime = trait.locations is not None and trait.locations.lifetime
+    if lifetime and preload is not None:
+        require_registers(preload, registers, trait.locations, fields.get(OWNED_LIMIT, vm).span)
     limits = {}
     if LOCATION_LIMIT in fields and trait.locations is None:
         raise Diagnostic(f"{LOCATION_LIMIT} requires a native-location trait", fields[LOCATION_LIMIT].span)
     for key, (maximum, minimum) in vm_limits(
             trait.typed, len(manifest.entries[0].args),
-            len(trait.locations.objects) if trait.locations else 0).items():
+            len(trait.locations.objects) if trait.locations else 0, lifetime).items():
         if key in fields:
             limits[key] = _uint(fields[key], maximum, key, minimum)
         elif key in inferred:
@@ -186,7 +192,7 @@ def read_machine(path, tier="builtins", *, trait_path=None, behavior_source=None
         if limits[key] < inferred.get(key, 0):
             raise Diagnostic(f"{key} does not fit preload requirement {inferred[key]}", vm.span)
     return Machine(name, manifest, limits, sealed, preload, warnings,
-                   trait.name, vm.span, trait.sleep, trait.typed, trait.locations)
+                   trait.name, vm.span, trait.sleep, trait.typed, trait.locations, registers)
 
 
 def machine_resources(machine):
@@ -200,7 +206,11 @@ def machine_resources(machine):
             {"id": row.native.id,
              "args": [arg.value for arg in row.native.args],
              "result": row.native.result.value if row.native.result else None,
-             "effects": row.native.effects.name.lower()}
+             "effects": row.native.effects.name.lower(),
+             **({"object_arguments": [{"position": obj.position, "type_id": obj.type_id,
+                                       "rights": "read" if obj.rights == READ else "read-write"}
+                                      for obj in row.native.object_args]}
+                if row.native.object_args else {})}
             for row in sorted(machine.manifest.natives, key=lambda row: row.native.id)],
         "capacities": machine.limits,
         "preload_requirements": machine_requirements(machine.preload) if machine.preload else None,
@@ -221,6 +231,21 @@ def machine_resources(machine):
             "type_count": len(machine.locations.types),
             "member_count": sum(len(t.members) for t in machine.locations.types.values()),
         }
+        if machine.locations.lifetime:
+            data["native_lifetimes"] = {
+                "registers": [{"type_id": typ, "local": local, "persistent": persistent}
+                              for typ, (local, persistent) in sorted(machine.registers.items())],
+                "scope_slots": sum(local for local, _ in machine.registers.values()),
+                "scope_index_bytes": 2,
+                "typed_object_bytes": "target sizeof per provisioned object",
+                "object_native_count": sum(bool(row.native.object_args) for row in machine.manifest.natives),
+            }
+            if machine.preload is not None:
+                data["native_lifetimes"]["preload"] = {
+                    "registers": [{"type_id": typ, "local": local, "persistent": persistent}
+                                  for typ, local, persistent in machine.preload.report.owned_registers],
+                    "scope_depth": machine.preload.report.scope_depth,
+                }
     if machine.sleep is not None:
         data["msleep"] = {
             "sleep_native_id": machine.sleep.sleep_native_id,
@@ -265,9 +290,10 @@ def _typed_invoke(prefix, object_symbol, entry, locations=None):
         body.append(f"    const uint32_t args[] = {{{values}}};")
     call_args = "args" if entry.args else "NULL"
     if locations:
-        body.extend(("    const struct bvm_object_loan objects[] = {", *loan_values, "    };"))
+        if loan_values:
+            body.extend(("    const struct bvm_object_loan objects[] = {", *loan_values, "    };"))
         call = (f"bvm_vm_invoke_locations_typed(&{object_symbol}, context, {signature}, {call_args}, "
-                f"objects, {len(loan_values)},")
+                f"{'objects' if loan_values else 'NULL'}, {len(loan_values)},")
     else:
         call = f"bvm_vm_invoke(&{object_symbol}, context, {signature}, {call_args},"
     if result is None:
@@ -309,7 +335,7 @@ def analyze_vm(source, *, declarations=None, tier="builtins", trait_path=None,
     users = ({machine.sleep.sleep_native_id: f"(void *)&{prefix}_msleep"}
              if machine.sleep else {})
     _, native_source = generate_c(machine.manifest, declarations, machine=True,
-                                  machine_users=users)
+                                  machine_users=users, locations=machine.locations)
     object_symbol = machine_symbol(machine.name)
     # All helpers/arrays have internal linkage; each machine gets its own TU.
     header = f"""#ifndef {prefix.upper()}_H
@@ -357,7 +383,9 @@ enum bvm_status {prefix}_run(void);
     l = machine.limits
     sleep_field = f",\n    .msleep = &{prefix}_msleep" if machine.sleep else ""
     if machine.locations:
-        lines.extend(location_c(machine.locations, prefix, l[LOCATION_LIMIT]))
+        lines.extend(location_c(machine.locations, prefix, l[LOCATION_LIMIT],
+                                registers=machine.registers, natives=tuple(
+                                    row.native for row in machine.manifest.natives)))
         sleep_field = f",\n    .locations = &{prefix}_locations"
     lines.append(f"""static const struct bvm_vm_config {prefix}_config = {{
     .interface_id = UINT32_C({machine.manifest.interface_id}),

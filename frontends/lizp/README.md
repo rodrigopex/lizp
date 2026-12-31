@@ -151,6 +151,25 @@ resolved plan banks use `:location-slots` (a per-bank count separate from
 and [contract v3](../../spec/lizp-machine-contract-v3.md) for complete
 declarations, invocation and independent compilation.
 
+### Construct, copy and pass native values
+
+Select `:package-version 5` in a typed trait to use
+[verified lifetime plans](../../spec/package-v5.md). A reviewed
+`native-struct` opts into typed zero/constructor operations with
+`:value zero`, or into construction and explicit `copy-structure` with
+`:value copy`. A `vm` declares per-type static slots with
+`:owned-registers ((TYPE LOCAL PERSISTENT) ...)`.
+
+Use `(make-TYPE :member value ...)` or `(copy-structure object)` in an
+owning `let`. A constructor in `defvar` initializes persistent native state
+on successful load; the defaults must be constant scalars. A binding like
+`(let ((alias (field source calibration))) ... )` is a non-owning alias.
+Object native parameters are `(const TYPE)` or `(mut TYPE)`; an explicit
+copy passed as a native operand is a temporary for that call. These forms
+do not make objects stack values. See the
+[language rules](../../spec/lizp-machine-contract-v4.md#behavior-rules)
+and [replacement sample](../../samples/host/native_lifetimes/README.md).
+
 ## Compile a replacement against a public machine contract
 
 The trait path already compiles without C headers, but it does not constrain
@@ -188,6 +207,8 @@ See the [specification](../../spec/lizp-machine-contract-v1.md) and
 For a v3 typed machine the export is
 [machine contract v2](../../spec/lizp-machine-contract-v2.md); the same
 commands apply and the replacement specifies its `:args` bindings.
+The same commands export [v3 for native locations](../../spec/lizp-machine-contract-v3.md)
+or [v4 for native lifetimes](../../spec/lizp-machine-contract-v4.md).
 
 ## Static configuration header
 
