@@ -124,6 +124,8 @@ class _Selection:
     place: Place
     child: str | None
     rights: int
+    extent: int = 0  # Unselected array, not a scalar or object operand.
+    enter: "_Expr | None" = None  # Pending check for a direct aref expression.
 
 
 @dataclass(frozen=True)
@@ -289,6 +291,7 @@ class _Compiler:
         self.scope = scope
         self.interface = interface
         self.lifetimes = interface.locations if interface.locations and interface.locations.lifetime else None
+        self.indexed = self.lifetimes is not None and self.lifetimes.indexed
         self.package_label = (f"package v{interface.locations.package_version}" if interface.locations else
                               "package v3" if interface.argument_slots else "package v1")
         self.warnings = warnings
@@ -306,6 +309,8 @@ class _Compiler:
         self.persistent_registers: dict[int, int] = {}
         self.native_defaults: list[tuple[Place, Cell]] = []
         self.scope_depth = 0
+        self.selection_slots = 0
+        self.selection_id = 0
 
     def behavior(self, form):
         defaults, named, implicit, variables = None, {}, [], []
@@ -321,6 +326,8 @@ class _Compiler:
                 name = _decl_name(decl.items[1], decl.span)
                 if self.interface.locations and op == "defun" and name == "field":
                     raise Diagnostic("field is a reserved native location form", decl.items[1].span)
+                if self.indexed and op == "defun" and name in ("aref", "with-slots"):
+                    raise Diagnostic(f"{name} is a reserved indexed location form", decl.items[1].span)
                 if op == "defun" and self._own_form(name):
                     raise Diagnostic(f"{name} is a reserved native lifetime form", decl.items[1].span)
                 if name in names:
@@ -386,7 +393,7 @@ class _Compiler:
         return Behavior(self.interface.behavior, self.interface.id, tuple(entries),
                         tuple(self.slots), tuple(imports[key] for key in sorted(imports)),
                         tuple(self.native_defaults), tuple(sorted(self.persistent_registers.items())),
-                        self.scope_depth)
+                        self.scope_depth, self.selection_slots)
 
     def _state_slot(self, name, decl):
         args = decl.items
@@ -460,7 +467,7 @@ class _Compiler:
             return _Expr("discard", _fixed(None), expr.span, (expr,))
         return expr
 
-    def _select(self, node, env, span, *, required=False):
+    def _select(self, node, env, span, *, required=False, allow_index=True):
         if self.interface.locations is None:
             return None
         members, origin = [], node
@@ -471,34 +478,90 @@ class _Compiler:
             if len(members) > MAX_LOCATION_DEPTH:
                 raise Diagnostic(f"field path exceeds depth {MAX_LOCATION_DEPTH}", _span(node, span))
             origin = origin.items[1]
-        name = (origin.name if isinstance(origin, Symbol) else
-                origin.identity if isinstance(origin, Fresh) else None)
-        borrow = env.get(name)
-        if not isinstance(borrow, _Borrow):
-            if required or members:
-                label = "a native object binding or lexical alias" if self.lifetimes else \
-                        "a borrowed object or lexical alias"
-                raise Diagnostic(f"field origin must be {label}",
-                                 _span(origin, span))
-            return None
-        _record_local(origin, borrow)
-        selection = borrow.selection
+        if self.indexed and head(origin) == "aref":
+            if not allow_index:
+                raise Diagnostic("a native path can select only one array edge", _span(origin, span))
+            selection = self._aref(origin, env, _span(origin, span))
+        else:
+            name = (origin.name if isinstance(origin, Symbol) else
+                    origin.identity if isinstance(origin, Fresh) else None)
+            borrow = env.get(name)
+            if not isinstance(borrow, _Borrow):
+                if required or members:
+                    label = "a native object binding or lexical alias" if self.lifetimes else \
+                            "a borrowed object or lexical alias"
+                    raise Diagnostic(f"field origin must be {label}", _span(origin, span))
+                return None
+            _record_local(origin, borrow)
+            selection = borrow.selection
         for member_node in reversed(members):
-            where = _span(member_node, span)
-            if selection.child is None:
-                raise Diagnostic("scalar field cannot have a member", where)
-            typ = self.interface.locations.types[selection.child]
-            member = typ.members.get(member_node.name) if isinstance(member_node, Symbol) else None
-            if member is None:
-                raise Diagnostic(f"unknown member of {selection.child}", where)
-            path = selection.place.path
-            if len(path) == MAX_LOCATION_DEPTH:
-                raise Diagnostic(f"field path exceeds depth {MAX_LOCATION_DEPTH}", where)
-            child_id = self.interface.locations.types[member.child].id if member.child else 0
-            place = replace(selection.place, path=(*path, (member.id, child_id)),
-                            representation=member.representation)
-            selection = _Selection(place, member.child, selection.rights & member.rights)
+            selection = self._member(selection, member_node, span)
         return selection
+
+    def _member(self, selection, member_node, span):
+        where = _span(member_node, span)
+        if selection.extent:
+            raise Diagnostic("native array requires aref before member selection", where)
+        if selection.child is None:
+            raise Diagnostic("scalar field cannot have a member", where)
+        typ = self.interface.locations.types[selection.child]
+        member = typ.members.get(member_node.name) if isinstance(member_node, Symbol) else None
+        if member is None:
+            raise Diagnostic(f"unknown member of {selection.child}", where)
+        path = selection.place.path
+        if len(path) == MAX_LOCATION_DEPTH:
+            raise Diagnostic(f"field path exceeds depth {MAX_LOCATION_DEPTH}", where)
+        child_id = self.interface.locations.types[member.child].id if member.child else 0
+        place = replace(selection.place, path=(*path, (member.id, child_id)),
+                        representation=member.representation)
+        return _Selection(place, member.child, selection.rights & member.rights,
+                          member.extent, selection.enter)
+
+    def _aref(self, node, env, span):
+        if len(node.items) != 3:
+            raise Diagnostic("expected (aref native-array index)", span)
+        array = self._select(node.items[1], env, span, required=True, allow_index=False)
+        if not array.extent:
+            raise Diagnostic("aref requires a declared native array member", node.items[1].span)
+        if array.place.selection:
+            raise Diagnostic("a native path can select only one array edge", node.items[1].span)
+        if not array.rights:
+            raise Diagnostic("array path has no effective access rights", node.items[1].span)
+        index = self._expr(node.items[2], env, enclosing=span)
+        index.type.require(frozenset((Scalar.U32,)), index.span)
+        self.selection_id += 1
+        place = replace(array.place, selection=-self.selection_id,
+                        array_step=len(array.place.path), extent=array.extent)
+        return replace(array, place=place, extent=0,
+                       enter=_Expr("select", _fixed(None), span, (index,), place))
+
+    @staticmethod
+    def _using_selection(selection, body):
+        if selection.enter is None:
+            return body
+        return _Expr("selected", body.type, body.span, (selection.enter, body))
+
+    def _with_slots(self, args, env, span, discard):
+        if len(args) < 2 or not isinstance(args[0], ListNode):
+            raise Diagnostic("expected (with-slots (name (alias member) ...) object body ...)", span)
+        obj = self._select(args[1], env, span, required=True)
+        if obj.extent or obj.child is None:
+            raise Diagnostic("with-slots requires a native record", args[1].span)
+        bindings = {}
+        for row in args[0].items:
+            if isinstance(row, ListNode):
+                if len(row.items) != 2:
+                    raise Diagnostic("expected (alias member) in with-slots", _span(row, span))
+                alias, member = row.items
+            else:
+                alias = member = row
+            name = _local_name(alias, span)
+            if name in bindings:
+                raise Diagnostic("duplicate with-slots binding", _span(alias, span))
+            selected = self._member(replace(obj, enter=None), member, span)
+            bindings[name] = _Borrow(selected, _span(alias, span))
+        body = self._seq(args[2:], env.new_child(bindings), span, discard, False)
+        return self._using_selection(obj, body)
 
     def _own_form(self, op):
         return self.lifetimes is not None and op is not None and (
@@ -514,8 +577,12 @@ class _Compiler:
             if len(args) != 1:
                 raise Diagnostic("copy-structure requires one native object", where)
             selection = self._select(args[0], env, where, required=True)
-            if selection.child is None:
+            if selection.child is None or selection.extent:
                 raise Diagnostic("copy-structure requires a native structure, not a scalar field", where)
+            if selection.enter is not None:
+                raise Diagnostic("bind the indexed record before copying it", where)
+            if not selection.rights & READ:
+                raise Diagnostic("copy-structure requires a readable object path", where)
             name, source = selection.child, selection.place
         else:
             name = op[5:]
@@ -536,7 +603,7 @@ class _Compiler:
             for key, value in zip(args[::2], args[1::2]):
                 ident = key.name[1:] if isinstance(key, Symbol) and key.name.startswith(":") else ""
                 member = typ.members.get(ident)
-                if member is None or member.child or not member.rights & WRITE or ident in seen:
+                if member is None or member.child or member.extent or not member.rights & WRITE or ident in seen:
                     raise Diagnostic(f"expected a unique writable scalar member of {name}", _span(key, where))
                 seen.add(ident)
                 place = replace(root, path=((member.id, 0),), representation=member.representation)
@@ -549,11 +616,27 @@ class _Compiler:
 
     @staticmethod
     def _read_place(selection, span):
+        if selection.extent:
+            raise Diagnostic("native arrays require aref; they are not scalar values", span)
         if selection.child is not None:
             raise Diagnostic("borrowed objects are not scalar values; select a field", span)
-        assert selection.rights & READ
+        if not selection.rights & READ:
+            raise Diagnostic("cannot read through a write-only native field path", span)
         typ = Scalar[selection.place.representation.scalar_type.name]
-        return _Expr("load-place", _fixed(typ), span, data=selection.place)
+        return _Compiler._using_selection(
+            selection, _Expr("load-place", _fixed(typ), span, data=selection.place))
+
+    def _write_place(self, selection, target, node, lower_value, span, discard):
+        if selection.child is not None or selection.extent:
+            raise Diagnostic("cannot assign to a borrowed aggregate", target)
+        if not selection.rights & WRITE:
+            raise Diagnostic("cannot store through a read-only native field path", target)
+        typ = Scalar[selection.place.representation.scalar_type.name]
+        value = lower_value(node)
+        value.type.require(frozenset((typ,)), value.span)
+        return self._using_selection(selection, _Expr(
+            "store-place", _fixed(None if self.indexed and discard else typ), span,
+            (value,), (selection.place, target)))
 
     def _expression(self, node, env, discard, initializer, span):
         if isinstance(node, Literal):
@@ -571,7 +654,7 @@ class _Compiler:
                 binding = env[name]
                 _record_local(node, binding)
                 if isinstance(binding, _Borrow):
-                    raise Diagnostic("borrowed objects are not scalar values; select a field", span)
+                    return self._read_place(binding.selection, span)
                 return _Expr("load", binding.type, span, data=binding)
             if isinstance(name, FreshIdentity):
                 raise Diagnostic("unbound fresh identifier", span)
@@ -603,10 +686,14 @@ class _Compiler:
         if self._own_form(op):
             raise Diagnostic("native constructors and copies require an owning let, defvar or native operand",
                              span)
-        if op == "field" and self.interface.locations is not None:
+        if (op == "field" and self.interface.locations is not None) or (op == "aref" and self.indexed):
             if initializer:
                 raise Diagnostic("field access is not allowed in a persistent initializer", span)
             return self._read_place(self._select(node, env, span, required=True), span)
+        if self.indexed and op == "with-slots":
+            if initializer:
+                raise Diagnostic("with-slots is not allowed in a persistent initializer", span)
+            return self._with_slots(args, env, span, discard)
         if op == "progn":
             return self._seq(args, env, span, discard, initializer)
         if op == "let":
@@ -628,8 +715,11 @@ class _Compiler:
                     values.append(value)
                     continue
                 selection = (None if initializer else self._select(row.items[1], env, row_span))
-                if selection is not None and selection.child is not None:
-                    bindings[name] = _Borrow(selection, name_span)
+                if selection is not None and (selection.child is not None or selection.extent):
+                    bindings[name] = _Borrow(replace(selection, enter=None), name_span)
+                    if selection.enter is not None:
+                        stored.append(None)
+                        values.append(selection.enter)
                     continue
                 value = (self._read_place(selection, _span(row.items[1], row_span))
                          if selection is not None else child(row.items[1]))
@@ -645,17 +735,11 @@ class _Compiler:
             arity(2)
             if initializer:
                 raise Diagnostic("assignment is not allowed in a persistent initializer", span)
-            if self.interface.locations is not None and head(args[0]) == "field":
+            if ((self.interface.locations is not None and head(args[0]) == "field") or
+                    (self.indexed and head(args[0]) == "aref")):
                 target = _span(args[0], span)
                 selection = self._select(args[0], env, span, required=True)
-                if selection.child is not None:
-                    raise Diagnostic("cannot assign to a borrowed aggregate", target)
-                if not selection.rights & WRITE:
-                    raise Diagnostic("cannot store through a read-only native field path", target)
-                typ = Scalar[selection.place.representation.scalar_type.name]
-                value = child(args[1])
-                value.type.require(frozenset((typ,)), value.span)
-                return _Expr("store-place", _fixed(typ), span, (value,), (selection.place, target))
+                return self._write_place(selection, target, args[1], child, span, discard)
             name = _local_name(args[0], span)
             target_span = _span(args[0], span)
             if name not in env:
@@ -665,6 +749,8 @@ class _Compiler:
             binding = env[name]
             _record_local(args[0], binding)
             if isinstance(binding, _Borrow):
+                if self.indexed and binding.selection.child is None and not binding.selection.extent:
+                    return self._write_place(binding.selection, target_span, args[1], child, span, discard)
                 raise Diagnostic("cannot rebind a borrowed object", target_span)
             if binding.read_only:
                 raise Diagnostic(f"cannot assign to read-only machine argument: {name}", target_span)
@@ -752,7 +838,10 @@ class _Compiler:
                     shape.append(False)
                 else:
                     selection = self._select(arg, env, span, required=True)
-                if (selection.child is None or
+                    if selection.enter is not None:
+                        values.append(selection.enter)
+                        shape.append(False)
+                if (selection.child is None or selection.extent or
                     self.lifetimes.types[selection.child].id != expected.type_id or
                     selection.rights & expected.rights != expected.rights):
                     raise Diagnostic(f"native {export.name} object operand has wrong type or rights",
@@ -777,7 +866,7 @@ class _Compiler:
         expr.concrete = typ = expr.type.concrete(expr.span)
         op, args = expr.op, expr.args
         expr.pure = op not in ("load", "setf", "load-place", "store-place", "native", "inline",
-                              "own", "object-call") and all(
+                              "own", "select", "object-call") and all(
             a.pure for a in args)
         if op == "literal":
             expr.known = literal(expr.data, expr.span, expected=typ).value
@@ -835,6 +924,8 @@ class _Emitter:
         self.inline: tuple[Span, ...] = ()
         self.live: dict[int, int] = {}
         self.local_counts: dict[int, int] = {}
+        self.selections: dict[int, int] = {}
+        self.assignment_temp: dict[Scalar, int] = {}
 
     def entry(self, routine):
         if self.compiler.interface.argument_slots:
@@ -878,15 +969,27 @@ class _Emitter:
         return locals_[binding]
 
     def _place(self, place):
-        return replace(place, index=self.live[place.index]) if place.origin == LOCAL else place
+        if place.origin == LOCAL:
+            place = replace(place, index=self.live[place.index])
+        if place.selection:
+            place = replace(place, selection=self.selections[place.selection])
+        return place
 
     def _enter(self, expr, locals_):
+        if expr.op == "select":
+            root = expr.data
+            self._expr(expr.args[0], locals_)
+            self.selections[root.selection] = len(self.selections) + 1
+            self.compiler.selection_slots = max(self.compiler.selection_slots, len(self.selections))
+            self._scope_peak()
+            self._emit(Op.ENTER, expr.span, Enter(self._place(root)))
+            return root
         plan = expr.data
         key, typ = plan.root.index, plan.root.authority_id
         index = self.local_counts.get(typ, 0)
         self.local_counts[typ] = index + 1
         self.live[key] = index
-        self.compiler.scope_depth = max(self.compiler.scope_depth, len(self.live))
+        self._scope_peak()
         self._emit(Op.ENTER, expr.span, Enter(self._place(plan.root),
                                              self._place(plan.source) if plan.source else None))
         for value, field in zip(expr.args, plan.fields):
@@ -894,10 +997,16 @@ class _Emitter:
             self._emit(Op.STORE, value.span, self._place(field))
         return plan.root
 
+    def _scope_peak(self):
+        self.compiler.scope_depth = max(self.compiler.scope_depth, len(self.live) + len(self.selections))
+
     def _leave(self, root, span):
         self._emit(Op.LEAVE, span)
-        del self.live[root.index]
-        self.local_counts[root.authority_id] -= 1
+        if root.selection:
+            del self.selections[root.selection]
+        else:
+            del self.live[root.index]
+            self.local_counts[root.authority_id] -= 1
 
     def _expr(self, expr, locals_):
         self.compiler.lowering_work += 1
@@ -930,14 +1039,27 @@ class _Emitter:
             self._expr(args[0], locals_)
             place, target = expr.data
             place = self._place(place)
+            if self.compiler.indexed and typ is not None:
+                # Preserve the assigned scalar without requiring read authority
+                # on the destination. No nested work remains before its reuse.
+                if typ not in self.assignment_temp:
+                    self.assignment_temp[typ] = self.compiler.slot(Cell(typ, 0), None, target)
+                temp = self.assignment_temp[typ]
+                self._emit(Op.STORE, target, temp)
+                self._emit(Op.LOAD, target, temp)
             self._emit(Op.STORE, target, place)
-            self._emit(Op.LOAD, target, place)
+            if typ is not None:
+                self._emit(Op.LOAD, target, temp if self.compiler.indexed else place)
         elif op == "setf":
             self._expr(args[0], locals_)
             binding, target_span = expr.data
             slot = self._index(binding, locals_)
             self._emit(Op.STORE, target_span, slot)
             self._emit(Op.LOAD, target_span, slot)
+        elif op == "selected":
+            root = self._enter(args[0], locals_)
+            self._expr(args[1], locals_)
+            self._leave(root, span)
         elif op == "let":
             new = self._locals(b for b in expr.data if b is not None)
             entered = []
@@ -1101,6 +1223,8 @@ def _lower_files(files, fixtures, interfaces, tier, limits):
             names.add(entry.name)
     behaviors, warnings, defined = [], [], set()
     reserved = RESERVED_NAMES | {"field"} if any(row.locations for row in interfaces) else RESERVED_NAMES
+    if any(row.locations and row.locations.indexed for row in interfaces):
+        reserved |= {"aref", "with-slots"}
     for filename, source_forms in files:
         expander = Expander(tier, limits, reserved=reserved, allow_qualified_macros=False)
         # Keep the original syntax and placement: expansion can neither turn

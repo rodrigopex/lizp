@@ -1,0 +1,18 @@
+(vm-trait indexed-board :id 9606 :package-version 6
+  :args ((const sensor :id 100) (mut sensor :id 200) u32 u32 u32 bool)
+  :result u32 :libraries (std)
+  (native-struct sensor :id 10 :c-struct sensor
+    (member history :id 1 :type u16 :extent 4 :rights read-write :c-member history)
+    (member commands :id 2 :type u16 :extent 4 :rights write :c-member commands)
+    (member channels :id 3 :type channel :extent 3 :rights read-write :c-member channels)
+    (member spares :id 4 :type channel :extent 3 :rights read-write :c-member spares))
+  (native-struct channel :id 20 :c-struct channel
+    (member duty :id 1 :type u16 :rights read-write :c-member duty)
+    (member limit :id 2 :type u16 :rights read :c-member limit)
+    (member enabled :id 3 :type bool :rights read :c-member enabled))
+  (defnative board.index :id 17 :args (u32) :returns u32
+    :effects nonblocking :binding adapter :c-function board_index)
+  (defnative board.value :id 18 :args (u32) :returns u32
+    :effects nonblocking :binding adapter :c-function board_value)
+  (defnative board.apply :id 19 :args ((const channel) u32 (mut channel)) :returns u32
+    :effects nonblocking :binding adapter :c-function board_apply))

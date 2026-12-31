@@ -1,0 +1,3 @@
+(vm indexed_sample :implements indexed-board :preload factory
+  :stack-cells 8 :data-cells 12 :binding-slots 8 :location-slots 32 :selection-slots 2
+  :scratch-bytes 2048 :package-bytes 2048 :fuel 100)

@@ -90,6 +90,7 @@ class Behavior:
     native_defaults: tuple[tuple[Place, Cell], ...] = ()
     persistent_registers: tuple[tuple[int, int], ...] = ()
     scope_depth: int = 0
+    selection_slots: int = 0
 
     @property
     def persistent_cells(self) -> int:

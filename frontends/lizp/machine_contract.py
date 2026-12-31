@@ -2,7 +2,10 @@
 
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from tools.bvm_package import LIFETIME_PACKAGE_VERSION, LOCATION_PACKAGE_VERSION, READ, TYPED_PACKAGE_VERSION
+from tools.bvm_package import (
+    INDEXED_PACKAGE_VERSION, LIFETIME_PACKAGE_VERSION, LOCATION_PACKAGE_VERSION, READ,
+    TYPED_PACKAGE_VERSION,
+)
 
 from . import facts as _facts
 from .macros import head
@@ -12,8 +15,8 @@ from .native_build import (
 )
 from .ir import Effects
 from .native_locations import LoanParameter, parse_schema, public_structure_lines
-from .native_lifetimes import parse_registers, require_registers
-from .options import ARENA_LIMIT, SCOPE_LIMIT, LOCATION_LIMIT, OWNED_LIMIT, VM_LIMITS, vm_limits
+from .native_lifetimes import parse_registers, require_registers, scope_capacity
+from .options import ARENA_LIMIT, SCOPE_LIMIT, LOCATION_LIMIT, OWNED_LIMIT, SELECTION_LIMIT, VM_LIMITS, vm_limits
 from .reader import Diagnostic, ListNode, Span, invalid_utf8, read
 from .trait_build import (
     MACHINE_ENTRY_ID, Trait, _name, _options, add_trait_libraries, compile_trait_behavior,
@@ -94,6 +97,8 @@ def export_contract(machine: Machine) -> Output:
             lines.append(f"  {key} {machine.limits[key]}")
     if machine.locations:
         lines.append(f"  {LOCATION_LIMIT} {machine.limits[LOCATION_LIMIT]}")
+        if machine.locations.indexed:
+            lines.append(f"  {SELECTION_LIMIT} {machine.limits[SELECTION_LIMIT]}")
         if machine.locations.lifetime:
             names = {t.id: name for name, t in machine.locations.types.items()}
             rows = " ".join(f"({names[t]} {local} {persistent})"
@@ -163,12 +168,19 @@ def read_contract(path) -> MachineContract:
         raise Diagnostic("expected only one machine-contract form", forms[1].span)
     form = forms[0]
     machine_name(form.items[1])
-    fields, children = _options(form.items[2:], _FIELDS | {":input", ":args", ARENA_LIMIT, SCOPE_LIMIT, LOCATION_LIMIT, OWNED_LIMIT},
+    fields, children = _options(form.items[2:], _FIELDS | {
+        ":input", ":args", ARENA_LIMIT, SCOPE_LIMIT, LOCATION_LIMIT, OWNED_LIMIT, SELECTION_LIMIT},
                                 _FIELDS, form)
-    version = _uint(fields[":version"], 4, ":version", 1)
+    version = _uint(fields[":version"], 5, ":version", 1)
     typed = version >= 2
-    lifetime = version == 4
-    package_version = (LIFETIME_PACKAGE_VERSION if lifetime else LOCATION_PACKAGE_VERSION
+    lifetime = version >= 4
+    indexed = version == 5
+    if indexed and SELECTION_LIMIT not in fields:
+        raise Diagnostic(f"machine-contract requires {SELECTION_LIMIT}", form.span)
+    if not indexed and SELECTION_LIMIT in fields:
+        raise Diagnostic(f"{SELECTION_LIMIT} requires machine contract v5", fields[SELECTION_LIMIT].span)
+    package_version = (INDEXED_PACKAGE_VERSION if indexed else
+                       LIFETIME_PACKAGE_VERSION if lifetime else LOCATION_PACKAGE_VERSION
                        if version == 3 else TYPED_PACKAGE_VERSION if typed else 1)
     for key, expected in ((":package-version", package_version),
                           (":entry-id", MACHINE_ENTRY_ID)):
@@ -188,7 +200,8 @@ def read_contract(path) -> MachineContract:
             raise Diagnostic(f"machine-contract requires {LOCATION_LIMIT}", form.span)
         structures = [child for child in children if head(child) == "native-struct"]
         children = [child for child in children if head(child) != "native-struct"]
-        location_schema, parameters = parse_schema(structures, parameters, public=True, lifetime=lifetime)
+        location_schema, parameters = parse_schema(structures, parameters, public=True,
+                                                   lifetime=lifetime, indexed=indexed)
     elif LOCATION_LIMIT in fields:
         raise Diagnostic(f"{LOCATION_LIMIT} requires machine contract v3", fields[LOCATION_LIMIT].span)
     binding_forms = trait_binding_forms(form.span, fields[":interface-id"],
@@ -198,7 +211,7 @@ def read_contract(path) -> MachineContract:
     limits = {key: (_uint(fields[key], maximum, key, minimum), fields[key].span)
               for key, (maximum, minimum) in vm_limits(
                   typed, len(manifest.entries[0].args),
-                  len(location_schema.objects) if location_schema else 0, lifetime).items()}
+                  len(location_schema.objects) if location_schema else 0, lifetime, indexed).items()}
     if ARENA_LIMIT in fields:
         stack, data = limits[":stack-cells"][0], limits[":data-cells"][0]
         node = fields[ARENA_LIMIT]
@@ -210,6 +223,9 @@ def read_contract(path) -> MachineContract:
         node = fields[SCOPE_LIMIT]
         minimum = 0
         limits[SCOPE_LIMIT] = (_uint(node, 65535, SCOPE_LIMIT, minimum), node.span)
+    elif indexed:
+        capacity, span = limits[SELECTION_LIMIT]
+        scope_capacity(registers, capacity, span)
 
     libraries, custom = [], []
     for child in children:

@@ -316,6 +316,13 @@ class Expander:
         if op == "defmacro": raise Diagnostic("macro-definition: expected top-level declaration", n.span)
         items = n.items
         allowance.take(1,n.span)
+        if op == "with-slots" and op in self.reserved and len(items) >= 3:
+            # v6 slot names and renames are binding metadata, not macro calls.
+            for fixed in items[:2]:
+                allowance.take(node_size(fixed), fixed.span)
+            return self._seq(chain(items[:2],
+                                   (self._walk(value, depth+1, "expression", allowance)
+                                    for value in items[2:])), n.span)
         if op == "let" and len(items) >= 2 and isinstance(items[1], ListNode):
             bindings = items[1]
             allowance.take(node_size(items[0]),items[0].span)
@@ -367,8 +374,12 @@ class Expander:
             return self._seq(chain(islice(items,0,start),(self._walk(v,depth+1,"expression",allowance) for v in islice(items,start,None))),n.span)
         if op == "setf" and len(items)==3:
             allowance.take(node_size(items[0]),items[0].span)
-            allowance.take(node_size(items[1]),items[1].span)
-            return self._seq((items[0],items[1],self._walk(items[2],depth+1,"expression",allowance)),n.span)
+            target = items[1]
+            if "aref" in self.reserved and head(target) in ("field", "aref"):
+                target = self._walk(target, depth+1, "expression", allowance)
+            else:
+                allowance.take(node_size(target), target.span)
+            return self._seq((items[0],target,self._walk(items[2],depth+1,"expression",allowance)),n.span)
         fixed = {"behavior":2}.get(op,1)
         if op=="behavior" and len(items)>1:
             self._check_decl_name(items[1])

@@ -25,9 +25,10 @@ MSLEEP_OPTIONS = frozenset((":id", ":max-call-ms", ":max-invocation-ms"))
 
 BEHAVIOR_OPTIONS = frozenset((":requires", ":input", ":args", ":package-version"))
 BEHAVIOR_REQUIRED = frozenset((":requires",))
-PACKAGE_VERSIONS = (1, 2, 3, 4, 5)
+PACKAGE_VERSIONS = (1, 2, 3, 4, 5, 6)
 LOCATION_LIMIT = ":location-slots"
 OWNED_LIMIT = ":owned-registers"
+SELECTION_LIMIT = ":selection-slots"
 MEMORY_LIMIT = ":memory"
 ARENA_LIMIT = ":arena-cells"
 SCOPE_LIMIT = ":scope-slots"
@@ -42,7 +43,7 @@ VM_LIMITS = {
 }
 
 
-def vm_limits(typed, argc=0, object_count=0, lifetime=False):
+def vm_limits(typed, argc=0, object_count=0, lifetime=False, indexed=False):
     if not typed:
         return VM_LIMITS
     # A zero-argument void body can be HALT alone with no operand/data cells.
@@ -53,8 +54,11 @@ def vm_limits(typed, argc=0, object_count=0, lifetime=False):
     if object_count or lifetime:
         limits[LOCATION_LIMIT] = (65535, 0)
         limits[":package-bytes"] = (0xFFFFFFFF, 67 + 10 * object_count + (8 if lifetime else 0))
+    if indexed:
+        limits[SELECTION_LIMIT] = (65535, 0)
+        limits[":package-bytes"] = (0xFFFFFFFF, 83 + 10 * object_count)
     return limits
 
 
 VM_FLAGS = frozenset((":sealed", ":implements", ":preload", ":allow-msleep", ":compact"))
-VM_OPTIONS = frozenset(VM_LIMITS) | VM_FLAGS | {LOCATION_LIMIT, OWNED_LIMIT, MEMORY_LIMIT}
+VM_OPTIONS = frozenset(VM_LIMITS) | VM_FLAGS | {LOCATION_LIMIT, OWNED_LIMIT, SELECTION_LIMIT, MEMORY_LIMIT}

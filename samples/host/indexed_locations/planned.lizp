@@ -1,0 +1,1 @@
+(vm indexed_sample :implements indexed-board :preload factory)

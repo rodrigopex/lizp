@@ -13,6 +13,9 @@ or runtime handle values. The package cannot retain a caller loan, manage
 memory, or grant itself access to a C type or native. There is no support for
 sleep, arrays, text, plugin loading or Zbus here.
 
+Fixed native arrays are available only through the separate opt-in
+[package v6](package-v6.md) profile.
+
 ## Wire format
 
 Use the [v4 framing and entry format](package-v4.md), modified as follows.

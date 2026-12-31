@@ -1,0 +1,6 @@
+(import std)
+
+(behavior factory :requires indexed-board
+  :args ((source (const sensor)) (destination sensor) (from u32) (to u32) (value u32) (apply bool))
+  (defvar calls 10 :type u32)
+  (setf calls (+ calls 1)))

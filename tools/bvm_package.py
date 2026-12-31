@@ -1,4 +1,4 @@
-"""Independent host analysis for v1 and opted-in fixed-machine v2/v3/v4.
+"""Independent host analysis for v1 and opted-in fixed-machine v2–v6.
 
 This is analysis only. It does not execute packages, provision firmware
 bindings, or make a deployment admission decision. The caller supplies the
@@ -109,8 +109,9 @@ MSLEEP_NATIVE_ID = 0x5A4D0001
 TYPED_PACKAGE_VERSION = 3
 LOCATION_PACKAGE_VERSION = 4
 LIFETIME_PACKAGE_VERSION = 5
+INDEXED_PACKAGE_VERSION = 6
 TYPED_ENTRY_ID = 1
-ENTER, LEAVE = 8, 9  # Only package v5; not part of the raw assembler.
+ENTER, LEAVE = 8, 9  # Lifetime packages only; not part of the raw assembler.
 BORROWED, LOCAL, PERSISTENT = 0, 1, 2
 
 
@@ -129,9 +130,18 @@ class Place:
     representation: Representation
     origin: int = BORROWED
     index: int = 0
+    selection: int = 0  # One-based index cell, or zero.
+    array_step: int = 0  # One-based path step, or zero.
+    extent: int = 0
 
     def wire_key(self):
-        return self.origin, self.authority_id, self.index, tuple(member for member, _ in self.path)
+        return (*self.root_key(), self.selection, tuple(member for member, _ in self.path))
+
+    def root_key(self):
+        return self.origin, self.authority_id, self.index
+
+    def array_key(self):
+        return self.root_key(), self.path[:self.array_step]
 
 
 @dataclass(frozen=True)
@@ -139,6 +149,7 @@ class MemberGrant:
     rights: int
     representation: Representation
     child_type_id: int = 0
+    extent: int = 0
 
 
 @dataclass(frozen=True)
@@ -147,6 +158,7 @@ class LocationPolicy:
     types: Mapping[int, Mapping[int, MemberGrant]]
     capacity: int
     lifetime: LifetimePolicy | None = None
+    selection_capacity: int | None = None  # None preserves v4/v5.
 
 
 @dataclass(frozen=True)
@@ -383,26 +395,43 @@ def _signature_bytes(sig: Signature) -> bytes:
 
 
 def location_section(objects: tuple[ObjectParameter, ...],
-                     places: Mapping[Place, int], *, lifetime: LifetimePlans | None = None) -> bytes:
-    """Encode the bounded v4 section; policy validation is separate."""
+                     places: Mapping[Place, int], *, lifetime: LifetimePlans | None = None,
+                     indexed=False) -> bytes:
+    """Encode the bounded location section; policy validation is separate."""
+    if indexed and lifetime is None:
+        raise ValueError("indexed locations require lifetime plans")
     result = bytearray((len(objects),))
     for obj in objects:
         result.extend((obj.position, obj.rights))
         result.extend(obj.authority_id.to_bytes(4, "little"))
         result.extend(obj.type_id.to_bytes(4, "little"))
     result.extend(len(places).to_bytes(2, "little"))
-    for place in sorted(places, key=Place.wire_key):
-        result.extend(place.authority_id.to_bytes(4, "little"))
-        result.extend((place.representation, places[place], len(place.path)))
+    ordered = sorted(places, key=Place.wire_key)
+    rows = bytearray()
+    for place in ordered:
+        rows.extend(place.authority_id.to_bytes(4, "little"))
+        rows.extend((place.representation, places[place], len(place.path)))
         if lifetime is not None:
-            result.extend((place.origin,))
-            result.extend(place.index.to_bytes(2, "little"))
+            rows.extend((place.origin,))
+            rows.extend(place.index.to_bytes(2, "little"))
         elif place.origin != BORROWED or place.index != 0:
             raise ValueError("owned locations require package v5")
+        if indexed:
+            rows.extend((place.array_step,))
+            rows.extend(place.extent.to_bytes(2, "little"))
+        elif place.selection or place.array_step or place.extent:
+            raise ValueError("indexed locations require package v6")
         for member, child in place.path:
-            result.extend(member.to_bytes(4, "little"))
-            result.extend(child.to_bytes(4, "little"))
-    return bytes(result) + (lifetime.encode() if lifetime is not None else b"")
+            rows.extend(member.to_bytes(4, "little"))
+            rows.extend(child.to_bytes(4, "little"))
+    if indexed:
+        result.extend(len(rows).to_bytes(4, "little"))
+    result.extend(rows)
+    if indexed:
+        for place in ordered:
+            result.extend(place.selection.to_bytes(2, "little"))
+    return (bytes(result) + (lifetime.encode() if lifetime is not None else b"") +
+            (bytes(4) if indexed else b""))
 
 
 def interface_fingerprint(interface_id: int, entries: tuple[EntryContract, ...],
@@ -447,7 +476,8 @@ def interface_fingerprint(interface_id: int, entries: tuple[EntryContract, ...],
     if len({native.id for native in checked_imports}) != len(checked_imports):
         raise ValueError("duplicate native ID")
     if type(package_version) is not int or package_version not in (
-            1, 2, TYPED_PACKAGE_VERSION, LOCATION_PACKAGE_VERSION, LIFETIME_PACKAGE_VERSION):
+            1, 2, TYPED_PACKAGE_VERSION, LOCATION_PACKAGE_VERSION, LIFETIME_PACKAGE_VERSION,
+            INDEXED_PACKAGE_VERSION):
         raise ValueError("unsupported package version")
     if package_version == 2:
         validate_sleep_contract(sleep)
@@ -457,7 +487,7 @@ def interface_fingerprint(interface_id: int, entries: tuple[EntryContract, ...],
         if not locations or sleep is not None:
             raise ValueError(f"package v{package_version} requires a location section and no sleep")
     elif locations:
-        raise ValueError("only packages v4/v5 have a location section")
+        raise ValueError("only packages v4 and later have a location section")
     preimage = bytearray(f"BVM-IFACE-v{package_version}\0".encode("ascii"))
     preimage.extend((0).to_bytes(1, "little"))
     preimage.extend(interface_id.to_bytes(4, "little"))
@@ -512,6 +542,7 @@ def analyze_code_resources(code: bytes, slots: tuple[Type, ...],
                            profile: Profile, signature: Signature, *,
                            sleep: SleepContract | None = None, typed: bool = False,
                            location_rights: tuple[int, ...] = (),
+                           places: tuple[Place, ...] = (),
                            lifetime: LifetimePlans | None = None) -> CodeResources:
     """Analyze one trusted-host code slice using the package verifier's rules."""
     if type(code) is not bytes or not 1 <= len(code) <= 0xFFFF:
@@ -523,7 +554,7 @@ def analyze_code_resources(code: bytes, slots: tuple[Type, ...],
         raise AnalysisError(Outcome.PROFILE, "MAY_BLOCK import is disallowed", entry_id)
     internal_imports = tuple(_Native(n.id, n.effects, n.signature) for n in imports)
     read_only = len(signature.args) if typed else 0
-    decoded = _decode(code, slots, internal_imports, entry_id, read_only, location_rights, lifetime)
+    decoded = _decode(code, slots, internal_imports, entry_id, read_only, location_rights, lifetime, places)
     edges = _edges(decoded, entry_id)
     _reachable(decoded, edges, entry_id)
     count = _sleep_profile(internal_imports, entry_id, profile, signature, decoded, sleep)
@@ -543,7 +574,8 @@ def analyze_code_resources(code: bytes, slots: tuple[Type, ...],
 def _decode(code: bytes, slots: tuple[Type, ...], imports: tuple[_Native, ...],
             entry_id: int, read_only: int = 0,
             location_rights: tuple[int, ...] = (),
-            lifetime: LifetimePlans | None = None) -> dict[int, _Instruction]:
+            lifetime: LifetimePlans | None = None,
+            places: tuple[Place, ...] = ()) -> dict[int, _Instruction]:
     ins: dict[int, _Instruction] = {}
     pc = 0
     while pc < len(code):
@@ -578,6 +610,8 @@ def _decode(code: bytes, slots: tuple[Type, ...], imports: tuple[_Native, ...],
                 _fail(Outcome.CODE, "import ordinal out of range", entry_id, pc)
             if op == ENTER and arg >= len(lifetime.enters):
                 _fail(Outcome.CODE, "ENTER plan ordinal out of range", entry_id, pc)
+            if op == ENTER and places and places[lifetime.enters[arg][0]].selection:
+                typ = Type.U32
         ins[pc] = _Instruction(pc, op, end, arg, typ)
         pc = end
     return ins
@@ -653,6 +687,10 @@ def _flow(entry: _Entry, ins: dict[int, _Instruction],
             if not stack or stack[-1] != Type.BOOL:
                 _fail(Outcome.STACK_SHAPE, "JZ requires bool", entry.id, pc)
             stack.pop()
+        elif item.op == ENTER and item.typ is not None:
+            if not stack or stack[-1] != Type.U32:
+                _fail(Outcome.STACK_SHAPE, "selection ENTER requires a u32 index", entry.id, pc)
+            stack.pop()
         elif item.op == 7:
             sig = imports[item.arg].signature
             if sig.args and (len(stack) < len(sig.args) or
@@ -694,6 +732,9 @@ def _validate_location_policy(policy: LocationPolicy, scalar_count: int) -> None
     _config(type(policy) is LocationPolicy and isinstance(policy.objects, tuple) and
             isinstance(policy.types, Mapping), "invalid location policy")
     argc = scalar_count + len(policy.objects)
+    indexed = policy.selection_capacity is not None
+    _config(not indexed or (policy.lifetime is not None and _uint(policy.selection_capacity, 65535)),
+            "invalid indexed location capacity")
     _config((bool(policy.objects) or policy.lifetime is not None) and argc <= 255 and
             _uint(policy.capacity, 65535) and
             0 < len(policy.types) <= 65535, "invalid location counts/capacity")
@@ -703,9 +744,10 @@ def _validate_location_policy(policy: LocationPolicy, scalar_count: int) -> None
                 "invalid location type descriptor")
         for member_id, member in members.items():
             _config(_uint(member_id, 0xFFFFFFFF) and member_id != 0 and type(member) is MemberGrant
-                    and type(member.rights) is int and member.rights in (READ, RW)
+                    and type(member.rights) is int and member.rights in ((READ, WRITE, RW) if indexed else (READ, RW))
                     and type(member.representation) is Representation
-                    and _uint(member.child_type_id, 0xFFFFFFFF), "invalid location member grant")
+                    and _uint(member.child_type_id, 0xFFFFFFFF) and _uint(member.extent, 65535)
+                    and (indexed or member.extent == 0), "invalid location member grant")
             _config(member.child_type_id in policy.types if member.representation is Representation.OBJECT
                     else member.child_type_id == 0, "invalid location member child type")
     previous, authorities = -1, set()
@@ -773,7 +815,8 @@ def _location_records(data: bytes, slot_count: int, scalar_count: int):
     return objects, places
 
 
-def location_records(data: bytes, slot_count: int, scalar_count: int, *, lifetime=False):
+def location_records(data: bytes, slot_count: int, scalar_count: int, *, lifetime=False, indexed=False):
+    lifetime = lifetime or indexed
     if (len(data) < 3 or not int(not lifetime) <= data[0] <= 255 - scalar_count or
             3 + 10 * data[0] > len(data)):
         _fail(Outcome.FORMAT, "invalid object parameter count")
@@ -790,23 +833,35 @@ def location_records(data: bytes, slot_count: int, scalar_count: int, *, lifetim
     if count + slot_count > 65535:
         _fail(Outcome.FORMAT, "location ordinals overflow")
     pos += 2
+    place_end = len(data)
+    if indexed:
+        if len(data) - pos < 4:
+            _fail(Outcome.FORMAT, "missing v6 place table length")
+        place_end = pos + 4 + _u32(data, pos)
+        pos += 4
+        if place_end + 2 * count > len(data):
+            _fail(Outcome.FORMAT, "truncated v6 place or selection table")
     places = {}
     previous = None
-    prefix = 10 if lifetime else 7
-    for _ in range(count):
-        if pos + prefix > len(data):
+    prefix = 13 if indexed else 10 if lifetime else 7
+    for ordinal in range(count):
+        if pos + prefix > place_end:
             _fail(Outcome.FORMAT, "truncated location descriptor")
         root = _u32(data, pos)
         repr_id, rights, depth = data[pos + 4:pos + 7]
         origin, index = (data[pos + 7], _u16(data, pos + 8)) if lifetime else (0, 0)
+        selection, step, extent = (_u16(data, place_end + 2 * ordinal), data[pos + 10],
+                                   _u16(data, pos + 11)) if indexed else (0, 0, 0)
         pos += prefix
         if (not root or not int(not lifetime) <= repr_id <= Representation.U16 or
-                not 1 <= rights <= RW or (depth == 0 and repr_id != Representation.OBJECT) or
-                depth > MAX_LOCATION_DEPTH or pos + 8 * depth > len(data) or
+                rights > RW or (not rights and (not selection or step != depth)) or
+                (not (1 <= step <= depth and extent) if selection else bool(step or extent)) or
+                (depth == 0 and repr_id != Representation.OBJECT) or
+                depth > MAX_LOCATION_DEPTH or pos + 8 * depth > place_end or
                 origin not in (BORROWED, LOCAL, PERSISTENT) or (origin == BORROWED and index)):
             _fail(Outcome.FORMAT, "invalid location descriptor")
         path = tuple((_u32(data, pos + 8 * j), _u32(data, pos + 8 * j + 4)) for j in range(depth))
-        place = Place(root, path, Representation(repr_id), origin, index)
+        place = Place(root, path, Representation(repr_id), origin, index, selection, step, extent)
         key = place.wire_key()
         if (any(not member or (child == 0) != (j + 1 == depth and repr_id != Representation.OBJECT)
                 for j, (member, child) in enumerate(path)) or
@@ -815,20 +870,28 @@ def location_records(data: bytes, slot_count: int, scalar_count: int, *, lifetim
         previous = key
         places[place] = rights
         pos += 8 * depth
+    if indexed:
+        if pos != place_end:
+            _fail(Outcome.FORMAT, "unclaimed v6 place table bytes")
+        pos += 2 * count
     if lifetime:
-        return tuple(objects), places, _lifetime_records(data[pos:])
+        return tuple(objects), places, _lifetime_records(data[pos:], indexed=indexed)
     if pos != len(data):
         _fail(Outcome.FORMAT, "trailing location bytes")
     return tuple(objects), places, None
 
 
-def _lifetime_records(data):
+def _lifetime_records(data, *, indexed=False):
     if len(data) < 8:
         _fail(Outcome.FORMAT, "truncated lifetime plan header")
     nenter, ndefault, ncall, nargs = (_u16(data, offset) for offset in range(0, 8, 2))
     d, c = 8 + 4 * nenter, 8 + 4 * nenter + 6 * ndefault
     a = c + 5 * ncall
-    if a + 4 * nargs != len(data):
+    end = a + 4 * nargs
+    if indexed:
+        if data[end:] != bytes(4):
+            _fail(Outcome.FORMAT, "invalid or unsupported v6 extension trailer")
+    elif end != len(data):
         _fail(Outcome.FORMAT, "invalid lifetime plan section extent")
     enters = tuple((_u16(data, i), _u16(data, i + 2)) for i in range(8, d, 4))
     defaults = tuple((_u16(data, i), _u32(data, i + 2)) for i in range(d, c, 6))
@@ -851,6 +914,8 @@ def _bind_places(places: Mapping[Place, int], locations: LocationPolicy):
     objects = {obj.authority_id: obj for obj in locations.objects}
     bound = []
     for place, rights in places.items():
+        if place.selection and place.selection > locations.selection_capacity:
+            _fail(Outcome.LOCATION_CAPACITY, "insufficient selection cells")
         if place.origin == BORROWED:
             root = objects.get(place.authority_id)
             if root is None:
@@ -864,11 +929,12 @@ def _bind_places(places: Mapping[Place, int], locations: LocationPolicy):
         for i, (member_id, child_id) in enumerate(place.path):
             member = locations.types.get(type_id, {}).get(member_id)
             expected = place.representation if i + 1 == len(place.path) else Representation.OBJECT
-            if member is None or member.representation != expected or member.child_type_id != child_id:
+            if (member is None or member.representation != expected or member.child_type_id != child_id or
+                    member.extent != (place.extent if i + 1 == place.array_step else 0)):
                 _fail(Outcome.CAPABILITY, "location path or representation mismatch")
             type_id = member.child_type_id
             effective &= member.rights
-        if rights & effective != rights:
+        if not effective or rights & effective != rights:
             _fail(Outcome.CAPABILITY, "location exceeds effective rights")
         bound.append(type_id)
     return tuple(bound)
@@ -877,14 +943,20 @@ def _bind_places(places: Mapping[Place, int], locations: LocationPolicy):
 def _check_plans(plans, places, bound, policy):
     ordered, rights = tuple(places), tuple(places.values())
     for dest, src in plans.enters:
-        if (dest >= len(ordered) or ordered[dest].origin != LOCAL or ordered[dest].path or
-                not rights[dest] & WRITE):
+        if dest >= len(ordered):
+            _fail(Outcome.CAPABILITY, "ENTER destination is out of range")
+        place = ordered[dest]
+        if place.selection:
+            if place.array_step != len(place.path) or src != 65535:
+                _fail(Outcome.CAPABILITY, "selection ENTER must end at the array step and cannot copy")
+            continue
+        if place.origin != LOCAL or place.path or not rights[dest] & WRITE:
             _fail(Outcome.CAPABILITY, "ENTER requires writable owned local root")
         if src != 65535 and (src >= len(ordered) or not rights[src] & READ or
                              bound[src] != bound[dest] or bound[dest] not in policy.copy_types):
             _fail(Outcome.CAPABILITY, "ENTER copy lacks an exact readable value grant")
     for dest, bits in plans.defaults:
-        if (dest >= len(ordered) or ordered[dest].origin != PERSISTENT or
+        if (dest >= len(ordered) or ordered[dest].origin != PERSISTENT or ordered[dest].selection or
                 not rights[dest] & WRITE or ordered[dest].representation is Representation.OBJECT or
                 (ordered[dest].representation is Representation.U16 and bits > 65535) or
                 (ordered[dest].representation is Representation.BOOL and bits > 1)):
@@ -892,9 +964,10 @@ def _check_plans(plans, places, bound, policy):
 
 
 def places_overlap(a: Place, b: Place) -> bool:
-    first, second = a.wire_key(), b.wire_key()
+    # Distinct dynamic indices cannot prove disjointness, but diverging
+    # embedded members cannot overlap even if the indices coincide.
     depth = min(len(a.path), len(b.path))
-    return first[:3] == second[:3] and first[3][:depth] == second[3][:depth]
+    return a.root_key() == b.root_key() and a.path[:depth] == b.path[:depth]
 
 
 def _check_calls(entry, ins, imports, plans, places, bound, policy):
@@ -916,23 +989,35 @@ def _check_calls(entry, ins, imports, plans, places, bound, policy):
 
 
 def _lifetime_flow(entry, ins, edges, plans, places, slot_count, capacity):
-    roots = [p.wire_key()[:3] for p in places]
+    places = tuple(places)
     states = {0: ()}
     for pc, item in ins.items():
         origins = states.pop(pc)
 
+        def root_live(place):
+            return place.origin != LOCAL or any(
+                not active.selection and active.root_key() == place.root_key() for _, active in origins)
+
+        def selection(place):
+            return next((active for _, active in origins if active.selection == place.selection), None)
+
         def live(index):
-            root = roots[index]
-            return root[0] != LOCAL or any(existing == root for _, existing in origins)
+            place = places[index]
+            if not place.selection:
+                return root_live(place)
+            active = selection(place)
+            return active is not None and active.array_key() == place.array_key()
 
         def reject(detail):
             _fail(Outcome.LIFETIME, detail, entry.id, pc)
 
         if item.op == ENTER:
             dest, src = plans.enters[item.arg]
-            if live(dest) or (src != 65535 and not live(src)) or len(origins) == capacity:
-                reject("ENTER targets a live register, copies a dead source, or exceeds live scope capacity")
-            origins += ((pc, roots[dest]),)
+            place = places[dest]
+            bad_dest = (not root_live(place) or selection(place) is not None) if place.selection else root_live(place)
+            if bad_dest or (src != 65535 and not live(src)) or len(origins) == capacity:
+                reject("ENTER reuses live storage, uses a dead source, or exceeds scope capacity")
+            origins += ((pc, place),)
         elif item.op == LEAVE:
             if not origins:
                 reject("LEAVE without owning ENTER")
@@ -956,7 +1041,8 @@ def _analyze(package, provisioning, *, fixed=False, sleep=None, typed=False, loc
         _fail(Outcome.FORMAT, "short header or wrong magic")
     version = package[4]
     life_policy = locations.lifetime if locations is not None else None
-    versions = ((LIFETIME_PACKAGE_VERSION if life_policy is not None else
+    indexed = locations is not None and locations.selection_capacity is not None
+    versions = ((INDEXED_PACKAGE_VERSION if indexed else LIFETIME_PACKAGE_VERSION if life_policy is not None else
                  LOCATION_PACKAGE_VERSION,) if locations is not None else
                 (TYPED_PACKAGE_VERSION,) if typed else ((1, 2) if sleep is not None else (1,)))
     if version not in versions or package[5] != 0:
@@ -1027,7 +1113,7 @@ def _analyze(package, provisioning, *, fixed=False, sleep=None, typed=False, loc
     if locations is not None:
         section = package[pos:metadata_end]
         objects, places, plans = location_records(section, slot_count, len(entries[0].signature.args),
-                                                  lifetime=life_policy is not None)
+                                                  lifetime=life_policy is not None, indexed=indexed)
     elif pos != metadata_end:
         _fail(Outcome.FORMAT, "metadata or code slices do not partition package")
 
@@ -1081,7 +1167,8 @@ def _analyze(package, provisioning, *, fixed=False, sleep=None, typed=False, loc
     offset = code_start
     for entry in entries:
         code = package[offset:offset + entry.length]
-        decoded = _decode(code, all_slots, tuple(imports), entry.id, read_only, location_rights, plans)
+        decoded = _decode(code, all_slots, tuple(imports), entry.id, read_only, location_rights,
+                          plans, tuple(places))
         if plans is not None:
             _check_calls(entry, decoded, imports, plans, places, bound, life_policy)
         # Quota is checked before structural analysis and using arbitrary precision.

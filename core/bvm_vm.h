@@ -70,7 +70,7 @@ struct bvm_vm_config {
      * and platform qualification before calling init, even without a preload.
      * The resolved descriptor's user must be this exact immutable object. */
     const struct bvm_msleep_config *msleep;
-    /* v4 only; config.signature is the scalar projection of the call. */
+    /* v4–v6; config.signature is the scalar projection of the call. */
     const struct bvm_location_config *locations;
     /* Planned machines only. Stack/data/scratch pointers and scratch_size
      * must be zero; stack/data capacities remain logical ceilings. */
@@ -146,6 +146,10 @@ struct bvm_vm_load_result bvm_vm_init_locations(
  * byte buffers. All descriptor, witness and disjoint backing rules apply. */
 struct bvm_vm_load_result bvm_vm_init_lifetimes(
     struct bvm_vm *vm, const struct bvm_vm_config *config, const struct bvm_behavior_image *initial);
+/* Caller-provisioned v6 only. As for v5, plus .locations->indexed and any
+ * disjoint private selection cells and reviewed array member witnesses. */
+struct bvm_vm_load_result bvm_vm_init_indexed(
+    struct bvm_vm *vm, const struct bvm_vm_config *config, const struct bvm_behavior_image *initial);
 /* Generated objects only. Selects the generated provisioning, including its mode.
  * Call deinit before reinitializing. Provisioning survives deinit; runtime
  * state does not. Caller serializes this call with all other VM operations. */
@@ -163,7 +167,7 @@ struct bvm_vm_load_result bvm_init_with_workspace(struct bvm_vm *vm,
 struct bvm_vm_load_result bvm_vm_init_planned(
     struct bvm_vm *vm, const struct bvm_vm_config *config, const struct bvm_behavior_image *initial,
     bool typed, const struct bvm_vm_workspace *workspace);
-/* Releases the active bytes and clears installed v5 owned registers.
+/* Releases the active bytes and clears installed owned registers and index cells.
  * Does not undo native effects. */
 enum bvm_status bvm_vm_deinit(struct bvm_vm *vm);
 
@@ -226,7 +230,7 @@ enum bvm_status bvm_vm_invoke(struct bvm_vm *vm, enum bvm_call_context context,
                               struct bvm_signature signature, const uint32_t *args,
                               uint32_t *result);
 
-/* v4/v5 only. The scalar projection follows bvm_vm_invoke. Objects appear in
+/* v4–v6 only. The scalar projection follows bvm_vm_invoke. Objects appear in
  * increasing parameter position, with exact type ID and rights. Loaned C
  * objects must be initialized, aligned, live, of the declared effective type,
  * and stable through return. Writable loans must be disjoint from all other

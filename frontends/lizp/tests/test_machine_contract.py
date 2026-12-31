@@ -159,7 +159,7 @@ class MachineContractTest(unittest.TestCase):
             (original.replace("  :fuel", "  :bogus 0 :fuel"), "unknown or duplicate"),
             (re.sub(r"  :fuel \d+\n", "", original), "requires :fuel"),
             (re.sub(r":fuel \d+", ":fuel t", original), ":fuel must be in"),
-            (original.replace(":version 1", ":version 5"), ":version must be in"),
+            (original.replace(":version 1", ":version 6"), ":version must be in"),
             (original.replace(":version 1", ":version 2"), ":package-version must be in"),
             (original.replace(":package-version 1", ":package-version 2"), ":package-version must be in"),
             (original.replace(":profile thread", ":profile inline"), "requires the thread profile"),

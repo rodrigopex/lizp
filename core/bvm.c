@@ -152,6 +152,20 @@ static inline bool advance(const uint8_t **pc, const uint8_t *end, size_t width)
     return true;
 }
 
+/* The witness returns the address of the whole array. Only a checked ENTER
+ * can install the index; exact extent and element size were bound earlier. */
+static uint16_t execution_selection(const struct bvm_execution *vm, size_t place)
+{
+    return bvm_place_selection(vm->lifetime_config, vm->lifetime_wire, vm->location_count, place);
+}
+
+static size_t element_offset(const struct bvm_execution *vm, const struct bvm_location_plan *place,
+                              const struct bvm_location_member *member)
+{
+    const uint16_t selection = execution_selection(vm, (size_t)(place - vm->locations));
+    return (size_t)vm->lifetime_config->indexed->indices[selection - 1u] * member->stride;
+}
+
 static const void *location_read(const struct bvm_execution *vm,
                                  const struct bvm_location_plan *place)
 {
@@ -165,7 +179,11 @@ static const void *location_read(const struct bvm_execution *vm,
         p = loan->rights == BVM_LOCATION_RW ? loan->object.write : loan->object.read;
     }
     for (size_t i = 0; i < place->private_depth; ++i) {
-        p = place->private_path[i]->read(p);
+        const struct bvm_location_member *member = place->private_path[i];
+        p = member->read(p);
+        if (member->extent != 0u) {
+            p = (const unsigned char *)p + element_offset(vm, place, member);
+        }
     }
     return p;
 }
@@ -176,7 +194,11 @@ static void *location_write(const struct bvm_execution *vm, const struct bvm_loc
                                            bvm_place_register(vm->lifetime_config, place);
     void *p = reg == NULL ? vm->objects[place->private_object].object.write : reg->object;
     for (size_t i = 0; i < place->private_depth; ++i) {
-        p = place->private_path[i]->write(p);
+        const struct bvm_location_member *member = place->private_path[i];
+        p = member->write(p);
+        if (member->extent != 0u) {
+            p = (unsigned char *)p + element_offset(vm, place, member);
+        }
     }
     return p;
 }
@@ -241,6 +263,11 @@ static bool location_store(const struct bvm_execution *vm, size_t ordinal, uint3
 void bvm_owned_clear(const struct bvm_location_config *config)
 {
     const struct bvm_lifetime_config *life = config->lifetimes;
+    if (config->indexed != NULL) {
+        for (size_t i = 0; i < config->indexed->capacity; ++i) {
+            config->indexed->indices[i] = 0u;
+        }
+    }
     for (size_t i = 0; i < life->register_count; ++i) {
         const struct bvm_owned_register *reg = &life->registers[i];
         reg->zero(reg->object);
@@ -261,10 +288,18 @@ void bvm_owned_activate(const struct bvm_verified_package *view)
     }
 }
 
-static void leave_scope(const struct bvm_lifetime_config *life, size_t *depth)
+static void leave_scope(const struct bvm_execution *vm, size_t *depth)
 {
-    const struct bvm_owned_register *reg = &life->registers[life->scopes[--*depth]];
-    reg->zero(reg->object);
+    const struct bvm_location_config *config = vm->lifetime_config;
+    const uint8_t *plan = bvm_enter_record(vm->lifetime_wire, config->lifetimes->scopes[--*depth]);
+    const size_t destination = bvm_read_u16(plan);
+    const uint16_t selection = execution_selection(vm, destination);
+    if (selection != 0u) {
+        config->indexed->indices[selection - 1u] = 0u;
+    } else {
+        const struct bvm_owned_register *reg = bvm_place_register(config, &vm->locations[destination]);
+        reg->zero(reg->object);
+    }
 }
 
 static enum bvm_status run(const struct bvm_execution *vm, size_t depth,
@@ -404,18 +439,28 @@ static enum bvm_status run(const struct bvm_execution *vm, size_t depth,
             if (scope_depth == NULL) {
                 return BVM_ERR_OPCODE;
             }
-            /* This path is reachable only for an immutable, verified v5 slice. */
-            const uint8_t *plan = bvm_enter_record(vm->lifetime_wire, bvm_read_u16(operand));
-            const struct bvm_location_plan *place = &vm->locations[bvm_read_u16(plan)];
-            const struct bvm_lifetime_config *life = vm->lifetime_config->lifetimes;
-            const size_t index = place->private_object - vm->lifetime_config->object_count;
-            const struct bvm_owned_register *reg = &life->registers[index];
-            life->scopes[(*scope_depth)++] = (uint16_t)index;
-            reg->zero(reg->object);
-            const uint16_t source = bvm_read_u16(plan + 2u);
-            if (source != UINT16_MAX) {
-                reg->copy(reg->object, location_read(vm, &vm->locations[source]));
+            /* Reachable only for an immutable, verified lifetime slice. */
+            const uint16_t ordinal = bvm_read_u16(operand);
+            const uint8_t *plan = bvm_enter_record(vm->lifetime_wire, ordinal);
+            const size_t destination = bvm_read_u16(plan);
+            const struct bvm_location_plan *place = &vm->locations[destination];
+            const struct bvm_location_config *config = vm->lifetime_config;
+            const uint16_t selection = execution_selection(vm, destination);
+            if (selection != 0u) {
+                const uint32_t index = vm->stack[--depth];
+                if (index >= place->private_path[place->private_depth - 1u]->extent) {
+                    return BVM_ERR_LOCATION_RANGE;
+                }
+                config->indexed->indices[selection - 1u] = (uint16_t)index;
+            } else {
+                const struct bvm_owned_register *reg = bvm_place_register(config, place);
+                reg->zero(reg->object);
+                const uint16_t source = bvm_read_u16(plan + 2u);
+                if (source != UINT16_MAX) {
+                    reg->copy(reg->object, location_read(vm, &vm->locations[source]));
+                }
             }
+            config->lifetimes->scopes[(*scope_depth)++] = ordinal;
             pc += 3u;
             break;
         }
@@ -423,7 +468,7 @@ static enum bvm_status run(const struct bvm_execution *vm, size_t depth,
             if (scope_depth == NULL) {
                 return BVM_ERR_OPCODE;
             }
-            leave_scope(vm->lifetime_config->lifetimes, scope_depth);
+            leave_scope(vm, scope_depth);
             ++pc;
             break;
         default:
@@ -442,7 +487,7 @@ enum bvm_status bvm_run(const struct bvm_execution *vm, size_t depth,
     size_t scope_depth = 0u;
     const enum bvm_status status = run(vm, depth, fuel, result_count, &scope_depth);
     while (scope_depth != 0u) {
-        leave_scope(vm->lifetime_config->lifetimes, &scope_depth);
+        leave_scope(vm, &scope_depth);
     }
     return status;
 }

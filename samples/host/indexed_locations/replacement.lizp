@@ -1,0 +1,17 @@
+(import std)
+
+(behavior replacement :requires indexed-board
+  :args ((source (const sensor)) (destination sensor) (from u32) (to u32) (value u32) (apply bool))
+  (defvar calls 100 :type u32)
+  (setf calls (+ calls 1))
+  (if apply
+      (let ((input (aref (field source channels) (board.index from)))
+            (output (aref (field destination channels) (board.index to))))
+        (if (= value 1)
+            calls
+            (with-slots (duty (maximum limit) enabled) output
+              (setf duty (field input duty))
+              (if enabled (+ calls (board.apply input maximum output)) (+ calls duty)))))
+      (let ((previous (aref (field source history) (board.index from))))
+        (setf (aref (field destination commands) (board.index to)) (board.value value))
+        (+ calls (+ previous (setf (aref (field destination history) to) value))))))

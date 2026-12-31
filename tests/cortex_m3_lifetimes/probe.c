@@ -95,6 +95,40 @@ static bool execute(void)
     }
     return result == 38 && defaults == 2 && src.calibration.limit == 7;
 }
+#elif PROFILE == 6
+#include "bvm_machine_indexed_sample.h"
+#define MACHINE LZ_VM_GET(indexed_sample)
+#include "package.inc.h"
+#if defined(PLANNED)
+#include "bvm_vm_atomic.h"
+static unsigned char scratch[BVM_MACHINE_INDEXED_SAMPLE_SHARED_SCRATCH_BYTES];
+static atomic_flag workspace_lock = ATOMIC_FLAG_INIT;
+static const struct bvm_vm_workspace workspace = BVM_VM_ATOMIC_WORKSPACE_INITIALIZER(scratch, workspace_lock);
+#endif
+
+uint32_t board_index(void *user, uint32_t value) { (void)user; return value; }
+uint32_t board_value(void *user, uint32_t value) { (void)user; return value; }
+uint32_t board_apply(void *user, const struct channel *source, uint32_t limit, struct channel *destination)
+{
+    (void)user;
+    destination->applied = source->duty < limit ? source->duty : limit;
+    return destination->applied;
+}
+
+static bool execute(void)
+{
+    const struct sensor source = {.history = {4, 5, 6, 7}, .channels = {{.duty = 37}}};
+    struct sensor destination = {.channels = {{.limit = 25, .enabled = true}}};
+    uint32_t result = UINT32_MAX;
+    return bvm_machine_indexed_sample_invoke(BVM_CALL_THREAD, &source, &destination, 3, 3, 11, false,
+                                             &result) == BVM_OK &&
+           result == 119 && destination.history[3] == 11 && destination.commands[3] == 11 &&
+           bvm_machine_indexed_sample_invoke(BVM_CALL_THREAD, &source, &destination, 0, UINT32_MAX, 1, true,
+                                             &result) == BVM_ERR_LOCATION_RANGE && result == 119 &&
+           bvm_machine_indexed_sample_invoke(BVM_CALL_THREAD, &source, &destination, 0, 0, 0, true,
+                                             &result) == BVM_OK &&
+           result == 128 && destination.channels[0].duty == 37 && destination.channels[0].applied == 25;
+}
 #else
 #error unsupported probe profile
 #endif
@@ -109,7 +143,7 @@ static bool admit(void)
     if (init.status != BVM_OK) {
         return false;
     }
-#if PROFILE == 5
+#if PROFILE == 5 || PROFILE == 6
     const struct bvm_behavior_image image = {replacement, sizeof(replacement)};
     return bvm_vm_load(MACHINE, &image).status == BVM_OK;
 #else
@@ -177,7 +211,11 @@ void reset(void)
     hex(run);
 #if defined(PLANNED)
     semihost(4, " private=");
+#if PROFILE == 6
+    hex(bvm_machine_indexed_sample_private_bytes());
+#else
     hex(bvm_machine_owned_sample_private_bytes());
+#endif
     semihost(4, " group=");
     hex(sizeof(workspace) + sizeof(workspace_lock) + sizeof(scratch));
 #endif

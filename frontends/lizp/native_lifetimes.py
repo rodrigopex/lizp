@@ -58,6 +58,13 @@ def require_registers(compiled, registers, schema, span):
                              f"{local} local and {persistent} persistent registers", span)
 
 
+def scope_capacity(registers, selections=0, span=None):
+    count = selections + sum(local for local, _ in registers.values())
+    if count > 65535:
+        raise Diagnostic("local registers plus selection slots must fit 65535 scopes", span)
+    return count
+
+
 def lifetime_c(schema, prefix, registers, natives, storage, scopes):
     lines, reg_rows, native_rows = [], [], []
     types = {t.id: t for t in schema.types.values()}

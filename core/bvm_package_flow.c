@@ -13,6 +13,12 @@ static bool has_fallthrough(uint8_t op)
     return op != BVM_OP_JMP && op != BVM_OP_HALT;
 }
 
+static uint16_t selection_for(const struct bvm_verified_package *view, size_t ordinal)
+{
+    return bvm_place_selection(view->private_lifetime_config, view->private_lifetime_wire,
+                               view->private_location_count, ordinal);
+}
+
 static bool slot_permitted(const struct bvm_verified_package *view, size_t slot,
                            size_t read_only, bool store)
 {
@@ -343,9 +349,18 @@ static enum bvm_package_admission transfer(const struct bvm_verified_package *vi
         break;
     }
     case BVM_OP_JMP:
-    case BVM_OP_ENTER:
     case BVM_OP_LEAVE:
         break;
+    case BVM_OP_ENTER: {
+        const uint8_t *plan = bvm_enter_record(view->private_lifetime_wire, bvm_read_u16(insn + 1));
+        if (selection_for(view, bvm_read_u16(plan)) != 0u) {
+            if (*depth == 0u || work->top[*depth - 1u] != BVM_LITERAL_U32) {
+                return BVM_PACKAGE_STACK_SHAPE;
+            }
+            --*depth;
+        }
+        break;
+    }
     default:
         /* HALT is handled by the caller; any other opcode failed decode. */
         return BVM_PACKAGE_CODE;
@@ -445,23 +460,41 @@ static bool propagate_origin(unsigned char *origins, size_t target, uint16_t top
     return prior == top;
 }
 
-static bool live_place(const struct bvm_verified_package *view, const uint8_t *code,
-                       const unsigned char *origins, uint16_t top, size_t place_index)
+static const struct bvm_location_plan *active_place(
+    const struct bvm_verified_package *view, const uint8_t *code, const unsigned char *origins,
+    uint16_t top, const struct bvm_location_plan *place, uint16_t selection)
 {
-    const struct bvm_location_plan *places = view->private_locations;
-    const struct bvm_location_plan *place = &places[place_index];
-    const struct bvm_owned_register *reg = bvm_place_register(view->private_lifetime_config, place);
-    if (reg == NULL || reg->persistent) {
-        return true;
-    }
     const uint8_t *wire = view->private_lifetime_wire;
     for (; top != 0u; top = read_scratch_u16(origins + 2u * top)) {
         const uint8_t *enter = bvm_enter_record(wire, bvm_read_u16(code + top));
-        if (places[bvm_read_u16(enter)].private_object == place->private_object) {
-            return true;
+        const size_t dest = bvm_read_u16(enter);
+        const struct bvm_location_plan *active = &view->private_locations[dest];
+        if (selection_for(view, dest) == selection &&
+            (selection != 0u || active->private_object == place->private_object)) {
+            return active;
         }
     }
-    return false;
+    return NULL;
+}
+
+static bool live_root(const struct bvm_verified_package *view, const uint8_t *code,
+                      const unsigned char *origins, uint16_t top,
+                      const struct bvm_location_plan *place)
+{
+    const struct bvm_owned_register *reg = bvm_place_register(view->private_lifetime_config, place);
+    return reg == NULL || reg->persistent || active_place(view, code, origins, top, place, 0u) != NULL;
+}
+
+static bool live_place(const struct bvm_verified_package *view, const uint8_t *code,
+                       const unsigned char *origins, uint16_t top, size_t place_index)
+{
+    const struct bvm_location_plan *place = &view->private_locations[place_index];
+    const uint16_t selection = selection_for(view, place_index);
+    if (selection == 0u) {
+        return live_root(view, code, origins, top, place);
+    }
+    const struct bvm_location_plan *active = active_place(view, code, origins, top, place, selection);
+    return active != NULL && bvm_same_array(active, place);
 }
 
 static bool verify_lifetimes(const struct bvm_verified_package *view,
@@ -479,7 +512,14 @@ static bool verify_lifetimes(const struct bvm_verified_package *view,
         if (op == BVM_OP_ENTER) {
             const uint8_t *plan = bvm_enter_record(wire, bvm_read_u16(code + pc + 1u));
             const size_t source = bvm_read_u16(plan + 2u);
-            if (live_place(view, code, origins, top, bvm_read_u16(plan)) ||
+            const size_t destination = bvm_read_u16(plan);
+            const struct bvm_location_plan *dest = &view->private_locations[destination];
+            const uint16_t selection = selection_for(view, destination);
+            const bool bad_dest = selection == 0u ?
+                live_root(view, code, origins, top, dest) :
+                !live_root(view, code, origins, top, dest) ||
+                active_place(view, code, origins, top, dest, selection) != NULL;
+            if (bad_dest ||
                 (source != UINT16_MAX && !live_place(view, code, origins, top, source))) {
                 return false;
             }

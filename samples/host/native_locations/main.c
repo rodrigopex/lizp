@@ -124,7 +124,7 @@ static const void *read_count(const void *obj)
 static void arity_boundary(const char *valid_path, const char *excess_path)
 {
     const struct bvm_object_parameter param = {100u, 20u, 0u, BVM_LOCATION_READ};
-    struct bvm_location_member member = {1u, 0u, BVM_LOCATION_U16, BVM_LOCATION_READ, read_count, NULL};
+    struct bvm_location_member member = {1u, 0u, BVM_LOCATION_U16, BVM_LOCATION_READ, read_count, NULL, 0, 0};
     const struct bvm_location_type type = {20u, sizeof(struct metrics), 1u, &member};
     const struct bvm_location_config locations = {
         .types = &type, .objects = &param, .type_count = 1u, .object_count = 1u,
