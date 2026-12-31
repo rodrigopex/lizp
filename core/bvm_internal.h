@@ -15,6 +15,15 @@ static inline size_t bvm_instruction_width(uint8_t op)
     return op < (uint8_t)BVM_OP_COUNT ? widths[op] : 0u;
 }
 
+/* Package v5 extension; never exposed by the ISA v0 decoder. */
+enum { BVM_OP_ENTER = 8, BVM_OP_LEAVE = 9 };
+
+static inline size_t bvm_verified_width(bool lifetimes, uint8_t op)
+{
+    return lifetimes && op == BVM_OP_ENTER ? 3u :
+           lifetimes && op == BVM_OP_LEAVE ? 1u : bvm_instruction_width(op);
+}
+
 static inline uint16_t bvm_read_u16(const uint8_t *bytes)
 {
     return (uint16_t)((uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8));
@@ -53,6 +62,8 @@ struct bvm_execution {
     const struct bvm_location_plan *locations;
     const struct bvm_object_loan *objects;
     size_t location_count;
+    const struct bvm_location_config *lifetime_config;
+    const uint8_t *lifetime_wire;
 };
 
 enum bvm_status bvm_run(const struct bvm_execution *vm, size_t depth,
@@ -60,5 +71,8 @@ enum bvm_status bvm_run(const struct bvm_execution *vm, size_t depth,
 
 /* Test-only entry point for trusted raw bytecode. Starts with an empty stack. */
 enum bvm_status bvm_exec_raw(struct bvm *vm);
+
+void bvm_owned_clear(const struct bvm_location_config *config);
+void bvm_owned_activate(const struct bvm_verified_package *view);
 
 #endif

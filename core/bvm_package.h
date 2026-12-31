@@ -23,7 +23,8 @@ enum bvm_package_admission {
     BVM_PACKAGE_STACK_SHAPE,
     BVM_PACKAGE_STACK_CLAIM,
     BVM_PACKAGE_FUEL_CLAIM,
-    BVM_PACKAGE_LOCATION_CAPACITY
+    BVM_PACKAGE_LOCATION_CAPACITY,
+    BVM_PACKAGE_LIFETIME
 };
 
 enum bvm_package_profile {
@@ -117,6 +118,8 @@ struct bvm_verified_package {
     uint16_t private_import_count;
     uint16_t private_location_count;
     const struct bvm_location_plan *private_locations;
+    const struct bvm_location_config *private_lifetime_config;
+    const uint8_t *private_lifetime_wire;
 };
 
 struct bvm_package_instance {

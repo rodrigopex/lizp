@@ -55,6 +55,16 @@ cmake --build build/host --target bvm_native_locations_0 bvm_native_locations_1
 ctest --test-dir build/host --output-on-failure -R 'native_location'
 ```
 
+The [native lifetime sample](../samples/host/native_lifetimes/README.md)
+checks package v5 with independently compiled replacement bytes, raw v5
+vectors against both readers, compile-time diagnostics, and caller-owned
+C provisioning witnesses for activation, rejection, exit and unwind:
+
+```sh
+cmake --build build/host --target bvm_native_lifetimes_sample
+ctest --test-dir build/host --output-on-failure -R 'native_lifetime'
+```
+
 For `lizp_lsp` and `lizp_lsp_composition`, configure with
 `-DBVM_LSP_PYTHON=/path/to/venv/bin/python3`, using an environment with the
 [server dependencies](../frontends/lizp/lsp/requirements.txt). Without
@@ -80,6 +90,10 @@ cmake -S . -B build/san -DCMAKE_BUILD_TYPE=Debug -DBVM_SANITIZERS=ON
 cmake --build build/san
 ctest --test-dir build/san --output-on-failure
 ```
+
+For release validation, repeat the Release, sanitizer and Python discovery
+checks from an extracted `git archive` of the candidate tree. The source
+archive must build and test without Git metadata or `experimental/`.
 
 ## Optional Zephyr checks
 

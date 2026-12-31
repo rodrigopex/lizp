@@ -1,8 +1,8 @@
 """Public machine contracts: data only, with no firmware binding information."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from tools.bvm_package import LOCATION_PACKAGE_VERSION, TYPED_PACKAGE_VERSION
+from tools.bvm_package import LIFETIME_PACKAGE_VERSION, LOCATION_PACKAGE_VERSION, READ, TYPED_PACKAGE_VERSION
 
 from . import facts as _facts
 from .macros import head
@@ -12,7 +12,8 @@ from .native_build import (
 )
 from .ir import Effects
 from .native_locations import LoanParameter, parse_schema, public_structure_lines
-from .options import LOCATION_LIMIT, VM_LIMITS, vm_limits
+from .native_lifetimes import parse_registers, require_registers
+from .options import LOCATION_LIMIT, OWNED_LIMIT, VM_LIMITS, vm_limits
 from .reader import Diagnostic, ListNode, Span, invalid_utf8, read
 from .trait_build import (
     MACHINE_ENTRY_ID, Trait, _name, _options, add_trait_libraries, compile_trait_behavior,
@@ -31,6 +32,7 @@ _NATIVE_FIELDS = frozenset((":id", ":args", ":returns", ":effects"))
 class MachineContract:
     trait: Trait
     limits: dict[str, tuple[int, Span]]
+    registers: dict[int, tuple[int, int]] = field(default_factory=dict)
 
 
 def check_contract_paths(output_dir: Path, outputs: tuple[Output, ...], *inputs: Path | None):
@@ -53,9 +55,14 @@ def check_contract_paths(output_dir: Path, outputs: tuple[Output, ...], *inputs:
         raise Diagnostic(f"cannot check machine contract paths: {exc}") from exc
 
 
-def _native_line(row: NativeGrant):
+def _native_line(row: NativeGrant, schema=None):
     native = row.native
-    args = " ".join(arg.value for arg in native.args)
+    ordered = [arg.value for arg in native.args]
+    if native.object_args:
+        names = {t.id: name for name, t in schema.types.items()}
+        for obj in native.object_args:
+            ordered.insert(obj.position, f"({'const' if obj.rights == READ else 'mut'} {names[obj.type_id]})")
+    args = " ".join(ordered)
     result = native.result.value if native.result else "void"
     effects = native.effects.name.lower().replace("_", "-")
     return (f"(native {native.name} :id {native.id} :args ({args})"
@@ -64,7 +71,7 @@ def _native_line(row: NativeGrant):
 
 def export_contract(machine: Machine) -> Output:
     """Project the public contract from the exact machine used to generate C."""
-    version = 3 if machine.locations else 2 if machine.typed else 1
+    version = machine.package_version - 1 if machine.typed else 1
     if machine.sealed or machine.sleep is not None:
         raise Diagnostic(f"machine contract v{version} requires a replaceable machine without sleep",
                          machine.span)
@@ -84,11 +91,16 @@ def export_contract(machine: Machine) -> Output:
     lines.extend(f"  {key} {machine.limits[key]}" for key in VM_LIMITS)
     if machine.locations:
         lines.append(f"  {LOCATION_LIMIT} {machine.limits[LOCATION_LIMIT]}")
+        if machine.locations.lifetime:
+            names = {t.id: name for name, t in machine.locations.types.items()}
+            rows = " ".join(f"({names[t]} {local} {persistent})"
+                            for t, (local, persistent) in sorted(machine.registers.items()))
+            lines.append(f"  {OWNED_LIMIT} ({rows})")
         lines.extend(public_structure_lines(machine.locations))
     libraries: dict[str, list[NativeGrant]] = {}
     for row in sorted(machine.manifest.natives, key=lambda row: row.native.id):
         if row.library is None:
-            lines.append(f"  {_native_line(row)}")
+            lines.append(f"  {_native_line(row, machine.locations)}")
         else:
             libraries.setdefault(row.library, []).append(row)
     for library, rows in sorted(libraries.items()):
@@ -104,7 +116,7 @@ def export_contract(machine: Machine) -> Output:
     return CONTRACT_FILE, data.encode("ascii"), None
 
 
-def _read_grants(forms):
+def _read_grants(forms, schema=None):
     """Return the grants and their declaration/name locations in input order."""
     grants = {}
     ids = set()
@@ -121,7 +133,7 @@ def _read_grants(forms):
             raise Diagnostic("duplicate native ID", fields[":id"].span)
         try:
             native = parse_native_grant(name, fields[":args"], fields[":returns"], fields[":effects"],
-                                        ident)
+                                        ident, locations=schema)
         except ManifestError as exc:
             raise Diagnostic(str(exc), name.span) from exc
         if native.name in grants:
@@ -148,12 +160,13 @@ def read_contract(path) -> MachineContract:
         raise Diagnostic("expected only one machine-contract form", forms[1].span)
     form = forms[0]
     machine_name(form.items[1])
-    fields, children = _options(form.items[2:], _FIELDS | {":input", ":args", LOCATION_LIMIT},
+    fields, children = _options(form.items[2:], _FIELDS | {":input", ":args", LOCATION_LIMIT, OWNED_LIMIT},
                                 _FIELDS, form)
-    version = _uint(fields[":version"], 3, ":version", 1)
+    version = _uint(fields[":version"], 4, ":version", 1)
     typed = version >= 2
-    package_version = (LOCATION_PACKAGE_VERSION if version == 3 else TYPED_PACKAGE_VERSION
-                       if typed else 1)
+    lifetime = version == 4
+    package_version = (LIFETIME_PACKAGE_VERSION if lifetime else LOCATION_PACKAGE_VERSION
+                       if version == 3 else TYPED_PACKAGE_VERSION if typed else 1)
     for key, expected in ((":package-version", package_version),
                           (":entry-id", MACHINE_ENTRY_ID)):
         _uint(fields[key], expected, key, expected)
@@ -167,21 +180,22 @@ def read_contract(path) -> MachineContract:
         raise Diagnostic("machine contract requires the thread profile", fields[":profile"].span)
     name = _name(fields[":trait"], "trait name")
     location_schema, parameters = None, fields[parameter_key]
-    if version == 3:
+    if version >= 3:
         if LOCATION_LIMIT not in fields:
             raise Diagnostic(f"machine-contract requires {LOCATION_LIMIT}", form.span)
         structures = [child for child in children if head(child) == "native-struct"]
         children = [child for child in children if head(child) != "native-struct"]
-        location_schema, parameters = parse_schema(structures, parameters, public=True)
+        location_schema, parameters = parse_schema(structures, parameters, public=True, lifetime=lifetime)
     elif LOCATION_LIMIT in fields:
         raise Diagnostic(f"{LOCATION_LIMIT} requires machine contract v3", fields[LOCATION_LIMIT].span)
     binding_forms = trait_binding_forms(form.span, fields[":interface-id"],
                                         parameters, fields[":result"], typed=typed)
     manifest, _ = parse_binding_forms("", binding_forms)
+    registers = parse_registers(fields.get(OWNED_LIMIT), location_schema)
     limits = {key: (_uint(fields[key], maximum, key, minimum), fields[key].span)
               for key, (maximum, minimum) in vm_limits(
                   typed, len(manifest.entries[0].args),
-                  len(location_schema.objects) if location_schema else 0).items()}
+                  len(location_schema.objects) if location_schema else 0, lifetime).items()}
 
     libraries, custom = [], []
     for child in children:
@@ -189,7 +203,7 @@ def read_contract(path) -> MachineContract:
             libraries.append(child)
         else:
             custom.append(child)
-    grants = _read_grants(custom)
+    grants = _read_grants(custom, location_schema)
     if typed:
         for row, span, _ in grants.values():
             if row.native.effects is Effects.MAY_BLOCK:
@@ -224,7 +238,7 @@ def read_contract(path) -> MachineContract:
         for row in manifest.natives:
             _, span, name_span = grants[row.native.name]
             recorder.native(row, span, name_span)
-    return MachineContract(Trait(name, manifest, typed=typed, locations=location_schema), limits)
+    return MachineContract(Trait(name, manifest, typed=typed, locations=location_schema), limits, registers)
 
 
 def analyze_contract(source, *, contract_path, behavior_name=None, tier="builtins"):
@@ -236,4 +250,7 @@ def analyze_contract(source, *, contract_path, behavior_name=None, tier="builtin
         limit, span = contract.limits[key]
         if required > limit:
             raise Diagnostic(f"{key}: behavior requires {required}, machine limit is {limit}", span)
+    schema = contract.trait.locations
+    if schema is not None and schema.lifetime:
+        require_registers(compiled, contract.registers, schema, contract.limits[LOCATION_LIMIT][1])
     return package_outputs(compiled), warnings

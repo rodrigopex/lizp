@@ -4,12 +4,14 @@ from dataclasses import dataclass, replace
 from enum import Enum, auto
 from typing import Mapping
 
-from tools.bvm_package import MAX_LOCATION_DEPTH, Place, READ, Representation, WRITE
+from tools.bvm_package import (
+    LOCAL, MAX_LOCATION_DEPTH, PERSISTENT, Place, READ, RW, Representation, WRITE, places_overlap,
+)
 
 from . import facts as _facts
 from . import static_eval
 from .ir import (
-    Behavior, Effects, Entry, Instruction, Lowered, Native, Op, Profile, Slot,
+    Behavior, Effects, Enter, Entry, Instruction, Lowered, Native, ObjectCall, Op, Profile, Slot,
 )
 from .macros import Expander, head, sym
 from .reader import Diagnostic, Fresh, FreshIdentity, Limits, ListNode, Literal, Span, Symbol, read
@@ -128,6 +130,13 @@ class _Selection:
 class _Borrow:
     selection: _Selection
     span: Span
+
+
+@dataclass(frozen=True)
+class _Owned:
+    root: Place
+    source: Place | None
+    fields: tuple[Place, ...]
 
 
 @dataclass
@@ -279,11 +288,12 @@ class _Compiler:
     def __init__(self, scope, interface, warnings, constants):
         self.scope = scope
         self.interface = interface
-        self.package_label = ("package v4" if interface.locations else
+        self.lifetimes = interface.locations if interface.locations and interface.locations.lifetime else None
+        self.package_label = (f"package v{interface.locations.package_version}" if interface.locations else
                               "package v3" if interface.argument_slots else "package v1")
         self.warnings = warnings
         self.constants: Mapping[str, static_eval.ConstantExport] = constants
-        self.state: dict[str, _Binding] = {}
+        self.state: dict[str, _Binding | _Borrow] = {}
         self.state_names: set[str] = set()
         self.functions: dict[str, _Routine] = {}
         self.slots: list[Slot] = []
@@ -292,6 +302,10 @@ class _Compiler:
         self.depth = 0
         self.emitted = 0
         self.lowering_work = 0
+        self.owned_id = 0  # Symbolic site identities, assigned physical slots during emission.
+        self.persistent_registers: dict[int, int] = {}
+        self.native_defaults: list[tuple[Place, Cell]] = []
+        self.scope_depth = 0
 
     def behavior(self, form):
         defaults, named, implicit, variables = None, {}, [], []
@@ -307,6 +321,8 @@ class _Compiler:
                 name = _decl_name(decl.items[1], decl.span)
                 if self.interface.locations and op == "defun" and name == "field":
                     raise Diagnostic("field is a reserved native location form", decl.items[1].span)
+                if op == "defun" and self._own_form(name):
+                    raise Diagnostic(f"{name} is a reserved native lifetime form", decl.items[1].span)
                 if name in names:
                     raise Diagnostic(f"duplicate behavior declaration: {name}",
                                      _span(decl.items[1], decl.span))
@@ -368,12 +384,25 @@ class _Compiler:
             entries.append(emitter.entry(routine))
             imports.update(emitter.imports)
         return Behavior(self.interface.behavior, self.interface.id, tuple(entries),
-                        tuple(self.slots), tuple(imports[key] for key in sorted(imports)))
+                        tuple(self.slots), tuple(imports[key] for key in sorted(imports)),
+                        tuple(self.native_defaults), tuple(sorted(self.persistent_registers.items())),
+                        self.scope_depth)
 
     def _state_slot(self, name, decl):
         args = decl.items
         if len(args) not in (3, 5) or (len(args) == 5 and not sym(args[3], ":type")):
             raise Diagnostic("expected (defvar name initializer [:type type])", decl.span)
+        if self._own_form(head(args[2])):
+            selection, value = self._owned(args[2], ChainMap(), decl.span, persistent=True)
+            if len(args) == 5 and not sym(args[4], selection.child):
+                raise Diagnostic(f"native initializer requires :type {selection.child}", args[4].span)
+            self._finish(value)
+            for place, expr in zip(value.data.fields, value.args):
+                if not expr.pure or expr.known is None:
+                    raise Diagnostic("persistent native defaults must be constant scalars", expr.span)
+                self.native_defaults.append((place, Cell(expr.concrete, expr.known)))
+            self.state[name] = _Borrow(selection, _span(args[1], decl.span))
+            return
         allowed = _SCALARS
         if len(args) == 5:
             typ = _type_name(args[4], decl.span, self.package_label)
@@ -447,7 +476,9 @@ class _Compiler:
         borrow = env.get(name)
         if not isinstance(borrow, _Borrow):
             if required or members:
-                raise Diagnostic("field origin must be a borrowed object or lexical alias",
+                label = "a native object binding or lexical alias" if self.lifetimes else \
+                        "a borrowed object or lexical alias"
+                raise Diagnostic(f"field origin must be {label}",
                                  _span(origin, span))
             return None
         _record_local(origin, borrow)
@@ -464,10 +495,57 @@ class _Compiler:
             if len(path) == MAX_LOCATION_DEPTH:
                 raise Diagnostic(f"field path exceeds depth {MAX_LOCATION_DEPTH}", where)
             child_id = self.interface.locations.types[member.child].id if member.child else 0
-            place = Place(selection.place.authority_id, (*path, (member.id, child_id)),
-                          member.representation)
+            place = replace(selection.place, path=(*path, (member.id, child_id)),
+                            representation=member.representation)
             selection = _Selection(place, member.child, selection.rights & member.rights)
         return selection
+
+    def _own_form(self, op):
+        return self.lifetimes is not None and op is not None and (
+            op == "copy-structure" or (op.startswith("make-") and op[5:] in self.lifetimes.types))
+
+    def _owned(self, node, env, span, *, persistent=False):
+        where = _span(node, span)
+        op, args = head(node), node.items[1:]
+        source = None
+        if op == "copy-structure":
+            if persistent:
+                raise Diagnostic("persistent native state cannot copy an invocation object", where)
+            if len(args) != 1:
+                raise Diagnostic("copy-structure requires one native object", where)
+            selection = self._select(args[0], env, where, required=True)
+            if selection.child is None:
+                raise Diagnostic("copy-structure requires a native structure, not a scalar field", where)
+            name, source = selection.child, selection.place
+        else:
+            name = op[5:]
+        typ = self.lifetimes.types[name]
+        if typ.value is None or (source is not None and typ.value != "copy"):
+            raise Diagnostic(f"{name} lacks a reviewed {'copy' if source else 'construction'} grant", where)
+        if persistent:
+            index = self.persistent_registers.get(typ.id, 0)
+            self.persistent_registers[typ.id] = index + 1
+        else:
+            self.owned_id += 1
+            index = -self.owned_id
+        root = Place(typ.id, (), Representation.OBJECT, PERSISTENT if persistent else LOCAL, index)
+        fields, values, seen = [], [], set()
+        if source is None:
+            if len(args) % 2:
+                raise Diagnostic(f"{op} requires :member value pairs", where)
+            for key, value in zip(args[::2], args[1::2]):
+                ident = key.name[1:] if isinstance(key, Symbol) and key.name.startswith(":") else ""
+                member = typ.members.get(ident)
+                if member is None or member.child or not member.rights & WRITE or ident in seen:
+                    raise Diagnostic(f"expected a unique writable scalar member of {name}", _span(key, where))
+                seen.add(ident)
+                place = replace(root, path=((member.id, 0),), representation=member.representation)
+                expr = self._expr(value, env, initializer=persistent, enclosing=where)
+                expr.type.require(frozenset((Scalar[member.representation.scalar_type.name],)), expr.span)
+                fields.append(place)
+                values.append(expr)
+        return (_Selection(root, name, RW),
+                _Expr("own", _fixed(None), where, tuple(values), _Owned(root, source, tuple(fields))))
 
     @staticmethod
     def _read_place(selection, span):
@@ -522,6 +600,9 @@ class _Compiler:
 
         if op is None:
             raise Diagnostic("expected scalar expression or named call", span)
+        if self._own_form(op):
+            raise Diagnostic("native constructors and copies require an owning let, defvar or native operand",
+                             span)
         if op == "field" and self.interface.locations is not None:
             if initializer:
                 raise Diagnostic("field access is not allowed in a persistent initializer", span)
@@ -540,6 +621,12 @@ class _Compiler:
                 name_span = _span(row.items[0], row_span)
                 if name in bindings:
                     raise Diagnostic("duplicate let binding", name_span)
+                if not initializer and self._own_form(head(row.items[1])):
+                    selection, value = self._owned(row.items[1], env, row_span)
+                    bindings[name] = _Borrow(selection, name_span)
+                    stored.append(None)
+                    values.append(value)
+                    continue
                 selection = (None if initializer else self._select(row.items[1], env, row_span))
                 if selection is not None and selection.child is not None:
                     bindings[name] = _Borrow(selection, name_span)
@@ -646,6 +733,38 @@ class _Compiler:
         _record_export(node.items[0].span, export)
         if not isinstance(export, Native):
             raise Diagnostic(f"fixture constant is not callable: {export.name}", span)
+        if export.object_args:
+            arity(len(export.args) + len(export.object_args))
+            values, places, shape = [], [], []
+            scalars = iter(export.args)
+            objects = iter(export.object_args)
+            expected = next(objects, None)
+            for i, arg in enumerate(args):
+                if expected is None or expected.position != i:
+                    value = child(arg)
+                    value.type.require(frozenset((next(scalars),)), value.span)
+                    values.append(value)
+                    shape.append(True)
+                    continue
+                if self._own_form(head(arg)):
+                    selection, value = self._owned(arg, env, span)
+                    values.append(value)
+                    shape.append(False)
+                else:
+                    selection = self._select(arg, env, span, required=True)
+                if (selection.child is None or
+                    self.lifetimes.types[selection.child].id != expected.type_id or
+                    selection.rights & expected.rights != expected.rights):
+                    raise Diagnostic(f"native {export.name} object operand has wrong type or rights",
+                                     _span(arg, span))
+                if any((grant.rights == RW or expected.rights == RW) and
+                       places_overlap(place, selection.place) for place, grant in
+                       zip(places, export.object_args)):
+                    raise Diagnostic("native object operands overlap with a writable view", _span(arg, span))
+                places.append(selection.place)
+                expected = next(objects, None)
+            return _Expr("object-call", _fixed(export.result), span, tuple(values),
+                         (ObjectCall(export, tuple(places)), tuple(shape)))
         arity(len(export.args))
         values = tuple(child(arg) for arg in args)
         for value, typ in zip(values, export.args):
@@ -657,7 +776,8 @@ class _Compiler:
             self._finish(child)
         expr.concrete = typ = expr.type.concrete(expr.span)
         op, args = expr.op, expr.args
-        expr.pure = op not in ("load", "setf", "load-place", "store-place", "native", "inline") and all(
+        expr.pure = op not in ("load", "setf", "load-place", "store-place", "native", "inline",
+                              "own", "object-call") and all(
             a.pure for a in args)
         if op == "literal":
             expr.known = literal(expr.data, expr.span, expected=typ).value
@@ -698,6 +818,10 @@ class _Compiler:
                 expr.known = yes.known
         elif op in ("let", "seq", "setf") and args:
             expr.known = args[-1].known
+        if op == "own":
+            for place, expr in zip(expr.data.fields, args):
+                if place.representation is Representation.U16 and expr.known is not None and expr.known > 65535:
+                    raise Diagnostic("native u16 default exceeds 65535", expr.span)
 
 
 class _Emitter:
@@ -709,6 +833,8 @@ class _Emitter:
         self.labels = 0
         self.depth = 0
         self.inline: tuple[Span, ...] = ()
+        self.live: dict[int, int] = {}
+        self.local_counts: dict[int, int] = {}
 
     def entry(self, routine):
         if self.compiler.interface.argument_slots:
@@ -751,6 +877,28 @@ class _Emitter:
         assert binding in locals_, "private slot is not definitely initialized"
         return locals_[binding]
 
+    def _place(self, place):
+        return replace(place, index=self.live[place.index]) if place.origin == LOCAL else place
+
+    def _enter(self, expr, locals_):
+        plan = expr.data
+        key, typ = plan.root.index, plan.root.authority_id
+        index = self.local_counts.get(typ, 0)
+        self.local_counts[typ] = index + 1
+        self.live[key] = index
+        self.compiler.scope_depth = max(self.compiler.scope_depth, len(self.live))
+        self._emit(Op.ENTER, expr.span, Enter(self._place(plan.root),
+                                             self._place(plan.source) if plan.source else None))
+        for value, field in zip(expr.args, plan.fields):
+            self._expr(value, locals_)
+            self._emit(Op.STORE, value.span, self._place(field))
+        return plan.root
+
+    def _leave(self, root, span):
+        self._emit(Op.LEAVE, span)
+        del self.live[root.index]
+        self.local_counts[root.authority_id] -= 1
+
     def _expr(self, expr, locals_):
         self.compiler.lowering_work += 1
         if self.compiler.lowering_work > _WORK:
@@ -777,10 +925,11 @@ class _Emitter:
         elif op == "load":
             self._emit(Op.LOAD, span, self._index(expr.data, locals_))
         elif op == "load-place":
-            self._emit(Op.LOAD, span, expr.data)
+            self._emit(Op.LOAD, span, self._place(expr.data))
         elif op == "store-place":
             self._expr(args[0], locals_)
             place, target = expr.data
+            place = self._place(place)
             self._emit(Op.STORE, target, place)
             self._emit(Op.LOAD, target, place)
         elif op == "setf":
@@ -790,12 +939,18 @@ class _Emitter:
             self._emit(Op.STORE, target_span, slot)
             self._emit(Op.LOAD, target_span, slot)
         elif op == "let":
-            new = self._locals(expr.data)
+            new = self._locals(b for b in expr.data if b is not None)
+            entered = []
             # Per initializer, the RHS sees only the *outer* environment.
-            for value, (binding, slot) in zip(args[:-1], new.items()):
-                self._expr(value, locals_)
-                self._emit(Op.STORE, binding.span, slot)
+            for value, binding in zip(args[:-1], expr.data):
+                if binding is None:
+                    entered.append(self._enter(value, locals_))
+                else:
+                    self._expr(value, locals_)
+                    self._emit(Op.STORE, binding.span, new[binding])
             self._expr(args[-1], locals_.new_child(new))
+            for root in reversed(entered):
+                self._leave(root, span)
         elif op == "inline":
             if len(self.inline) >= _INLINE_DEPTH:
                 raise Diagnostic("defun inline depth limit exceeded", span)
@@ -836,6 +991,17 @@ class _Emitter:
             for arg in args:
                 self._expr(arg, locals_)
             self._native(expr.data, span)
+        elif op == "object-call":
+            call, shape = expr.data
+            entered = []
+            for arg, scalar in zip(args, shape):
+                if scalar:
+                    self._expr(arg, locals_)
+                else:
+                    entered.append(self._enter(arg, locals_))
+            self._native(call.native, span, replace(call, places=tuple(self._place(p) for p in call.places)))
+            for root in reversed(entered):
+                self._leave(root, span)
         elif op in ("numeric", "cast"):
             for arg in args:
                 self._expr(arg, locals_)
@@ -876,7 +1042,7 @@ class _Emitter:
         self._emit(Op.PUSH, span, Cell(Scalar.BOOL, int(is_or)))
         self._emit(Op.LABEL, span, end)
 
-    def _native(self, native, span):
+    def _native(self, native, span, call=None):
         sleep = native == self.compiler.interface.sleep_native
         if (native.effects is Effects.MAY_BLOCK and not sleep) or (
                 self.binding.profile is Profile.INLINE and native.effects is not Effects.INLINE_SAFE):
@@ -894,7 +1060,7 @@ class _Emitter:
                 replace(primary, trace=()), trace,
                 code="W_ZEPHYR_MSLEEP"))
         self.imports[native.id] = native
-        self._emit(Op.NATIVE, span, native)
+        self._emit(Op.NATIVE, span, native if call is None else call)
 
 
 def lower_sources(sources: Mapping[str, str], *, fixtures: FixtureExports,

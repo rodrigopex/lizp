@@ -88,11 +88,17 @@ struct bvm_vm_load_result bvm_vm_init_typed(struct bvm_vm *vm, const struct bvm_
 /* Caller-provisioned v4 only. Requires .locations and no .msleep. */
 struct bvm_vm_load_result bvm_vm_init_locations(
     struct bvm_vm *vm, const struct bvm_vm_config *config, const struct bvm_behavior_image *initial);
+/* Caller-provisioned v5 only. Requires .locations->lifetimes and no .msleep.
+ * Register objects are real, writable instances of the declared types, not
+ * byte buffers. All descriptor, witness and disjoint backing rules apply. */
+struct bvm_vm_load_result bvm_vm_init_lifetimes(
+    struct bvm_vm *vm, const struct bvm_vm_config *config, const struct bvm_behavior_image *initial);
 /* Generated objects only. Selects the generated provisioning, including its mode.
  * Call deinit before reinitializing. Provisioning survives deinit; runtime
  * state does not. Caller serializes this call with all other VM operations. */
 struct bvm_vm_load_result bvm_init(struct bvm_vm *vm);
-/* Releases the VM's loan of the active bytes. Does not undo native effects. */
+/* Releases the active bytes and clears installed v5 owned registers.
+ * Does not undo native effects. */
 enum bvm_status bvm_vm_deinit(struct bvm_vm *vm);
 
 /* No copy of the bytes. On success, the caller keeps the used bytes live and
@@ -142,7 +148,7 @@ enum bvm_status bvm_vm_invoke(struct bvm_vm *vm, enum bvm_call_context context,
                               struct bvm_signature signature, const uint32_t *args,
                               uint32_t *result);
 
-/* v4 only. The scalar projection follows bvm_vm_invoke. Objects appear in
+/* v4/v5 only. The scalar projection follows bvm_vm_invoke. Objects appear in
  * increasing parameter position, with exact type ID and rights. Loaned C
  * objects must be initialized, aligned, live, of the declared effective type,
  * and stable through return. Writable loans must be disjoint from all other

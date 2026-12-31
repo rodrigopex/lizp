@@ -36,6 +36,12 @@ static bool encodings(void)
     vm.code = long_jump;
     vm.code_size = sizeof(long_jump);
     CHECK(bvm_exec_raw(&vm) == BVM_OK && vm.result_count == 0);
+    const uint8_t package_only[][3] = {{8, 0, 0}, {9, 0, 0}};
+    for (size_t i = 0; i < sizeof(package_only) / sizeof(package_only[0]); ++i) {
+        vm.code = package_only[i];
+        vm.code_size = sizeof(package_only[i]);
+        CHECK(bvm_exec_raw(&vm) == BVM_ERR_OPCODE && vm.result_count == 0);
+    }
     return true;
 }
 

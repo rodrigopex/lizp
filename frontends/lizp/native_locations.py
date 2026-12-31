@@ -34,6 +34,7 @@ class NativeStructure:
     id: int
     members: dict[str, Member]
     c_struct: str | None
+    value: str | None = None
 
 
 @dataclass(frozen=True)
@@ -52,6 +53,11 @@ class LoanParameter:
 class LocationSchema:
     types: dict[str, NativeStructure]
     objects: tuple[LoanParameter, ...]
+    lifetime: bool = False
+
+    @property
+    def package_version(self):
+        return 5 if self.lifetime else 4
 
     def signature(self, scalars):
         ordered = list(scalars)
@@ -68,8 +74,8 @@ def _c_name(node, label):
     return name
 
 
-def parse_schema(structures, args, *, public):
-    """Parse only the v4 profile. Return the schema and the scalar projection."""
+def parse_schema(structures, args, *, public, lifetime=False):
+    """Parse native locations and return the scalar projection of the entry."""
     from .trait_build import _name, _options
 
     if not isinstance(args, ListNode) or len(args.items) > 255:
@@ -82,20 +88,23 @@ def parse_schema(structures, args, *, public):
         if name in declarations or name in ("const", "mut", "field"):
             raise Diagnostic(f"duplicate or reserved native struct name: {name}", form.items[1].span)
         keys = {":id"} if public else {":id", ":c-struct"}
-        opts, members = _options(form.items[2:], keys, keys, form)
+        opts, members = _options(form.items[2:], keys | ({":value"} if lifetime else set()), keys, form)
         ident = _uint(opts[":id"], 0xFFFFFFFF, "type ID", 1)
         c_tag = None if public else _c_name(opts[":c-struct"], "struct tag")
+        mode = _symbol(opts[":value"], "zero or copy") if ":value" in opts else None
+        if mode not in (None, "zero", "copy"):
+            raise Diagnostic(":value requires zero or copy", opts[":value"].span)
         if ident in type_ids or (not public and c_tag in c_tags):
             raise Diagnostic("duplicate type ID or C struct tag", form.span)
         if not 1 <= len(members) <= 65535:
             raise Diagnostic("native-struct requires 1..65535 members", form.span)
         type_ids.add(ident)
         c_tags.add(c_tag)
-        declarations[name] = (ident, c_tag, members, form.span)
+        declarations[name] = (ident, c_tag, members, form.span, mode)
 
     types = {}
     dependencies, parents = {}, {name: [] for name in declarations}
-    for name, (ident, c_tag, rows, _) in declarations.items():
+    for name, (ident, c_tag, rows, _, mode) in declarations.items():
         members, ids, c_members, children = {}, set(), set(), set()
         for row in rows:
             if head(row) != "member" or len(row.items) < 2:
@@ -125,7 +134,7 @@ def parse_schema(structures, args, *, public):
             members[member_name] = Member(member_id, representation, child, rights, c_member)
             ids.add(member_id)
             c_members.add(c_member)
-        types[name] = NativeStructure(ident, members, c_tag)
+        types[name] = NativeStructure(ident, members, c_tag, mode)
         dependencies[name] = len(children)
         for child in children:
             parents[child].append(name)
@@ -157,14 +166,17 @@ def parse_schema(structures, args, *, public):
         authorities.add(authority)
         rights = READ if head(node) == "const" else RW
         roots.append(LoanParameter(name, ObjectParameter(position, rights, authority, types[name].id)))
-    if not roots:
+    if not roots and not lifetime:
         raise Diagnostic("native structures require at least one borrowed machine parameter", args.span)
-    return LocationSchema(types, tuple(roots)), ListNode(tuple(scalars), args.span)
+    if not types:
+        raise Diagnostic("native lifetime profile requires a native-struct declaration", args.span)
+    return LocationSchema(types, tuple(roots), lifetime), ListNode(tuple(scalars), args.span)
 
 
 def public_structure_lines(schema):
     for name, typ in sorted(schema.types.items(), key=lambda pair: pair[1].id):
-        yield f"  (native-struct {name} :id {typ.id}"
+        value = f" :value {typ.value}" if typ.value else ""
+        yield f"  (native-struct {name} :id {typ.id}{value}"
         for member_name, member in sorted(typ.members.items(), key=lambda pair: pair[1].id):
             target = member.child or member.representation.name.lower()
             rights = "read" if member.rights == READ else "read-write"
@@ -172,7 +184,7 @@ def public_structure_lines(schema):
         yield "  )"
 
 
-def location_c(schema, prefix, capacity):
+def location_c(schema, prefix, capacity, *, registers=None, natives=()):
     """Generate projections using address-of (no layout in the public contract)."""
     lines, types = [], []
     for _, typ in sorted(schema.types.items(), key=lambda pair: pair[1].id):
@@ -214,21 +226,31 @@ def location_c(schema, prefix, capacity):
                            f"{ident}_read, {write}}},")
         lines.extend((f"static const struct bvm_location_member {table}[] = {{", *members, "};"))
         types.append(f"    {{UINT32_C({typ.id}), sizeof({tag}), {len(members)}, {table}}},")
-    lines.extend((f"static const struct bvm_location_type {prefix}_types_of_objects[] = {{", *types, "};",
-                  f"static const struct bvm_object_parameter {prefix}_object_parameters[] = {{"))
-    for param in schema.objects:
-        obj = param.wire
-        lines.append(f"    {{UINT32_C({obj.authority_id}), UINT32_C({obj.type_id}), "
-                     f"{obj.position}, {obj.rights}}},")
-    lines.append("};")
+    lines.extend((f"static const struct bvm_location_type {prefix}_types_of_objects[] = {{", *types, "};"))
+    object_parameters = "NULL"
+    if schema.objects:
+        object_parameters = f"{prefix}_object_parameters"
+        lines.append(f"static const struct bvm_object_parameter {object_parameters}[] = {{")
+        for param in schema.objects:
+            obj = param.wire
+            lines.append(f"    {{UINT32_C({obj.authority_id}), UINT32_C({obj.type_id}), "
+                         f"{obj.position}, {obj.rights}}},")
+        lines.append("};")
     banks = [f"{prefix}_locations_{i}" if capacity else "NULL" for i in range(2)]
     if capacity:
         lines.extend(f"static struct bvm_location_plan {bank}[{capacity}];" for bank in banks)
+    lifetime_field = []
+    if schema.lifetime:
+        from .native_lifetimes import lifetime_c
+
+        lines.extend(lifetime_c(schema, prefix, registers, natives))
+        lifetime_field = [f"    .lifetimes = &{prefix}_lifetimes,"]
     lines.extend((
         f"static const struct bvm_location_config {prefix}_locations = {{",
         f"    .types = {prefix}_types_of_objects, .type_count = {len(types)},",
-        f"    .objects = {prefix}_object_parameters, .object_count = {len(schema.objects)},",
+        f"    .objects = {object_parameters}, .object_count = {len(schema.objects)},",
         f"    .banks = {{{', '.join(banks)}}}, .capacity = {capacity},",
+        *lifetime_field,
         "};",
     ))
     return lines

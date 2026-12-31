@@ -134,14 +134,33 @@ slots have a separate per-bank capacity and are not data cells. No
 ownership transfer, arrays, text, structure construction or object
 arguments to behavior-to-native calls are part of this profile.
 
+### Verified native object lifetimes
+
+[Package v5](spec/package-v5.md) explicitly opts into typed C register
+storage and generic `ENTER`/`LEAVE` plans. Lizp can initialize owned locals
+and persistent native state, explicitly copy reviewed values (including
+borrowed nested objects), and pass typed object operands to authorized
+synchronous natives. Object addresses never enter operand cells. Local
+registers are reused by disjoint lexical scopes and are cleared on entry,
+normal exit and fault unwind. Borrowed aliases never clear caller storage.
+Successful replacement clears all owned registers before persistent
+defaults; safe rejection leaves the active state intact.
+
+Use the generated typed invocation or provision with
+`bvm_vm_init_lifetimes()` and `bvm_vm_invoke_locations()`. The
+[v4 public machine contract](spec/lizp-machine-contract-v4.md) and
+[host sample](samples/host/native_lifetimes/README.md) show separate
+compilation, static capacities and the matched Cortex-M3 resource comparison.
+Prior package formats and raw ISA v0 remain unchanged.
+
 ## Language, encoding and admission
 
 The [language reference](frontends/lizp/README.md#evaluation-and-typing)
 defines scalar `bool`, `i32`, `u32` and zero-result `void`. Built-in,
 template and restricted programmable macros run only on the host under
 explicit limits. Private function calls inline without recursion. `defvar`
-initializers are constants, `let` creates private bindings, and `setf`
-returns the stored value. `and` and `or` short-circuit. Runtime arithmetic
+scalar initializers are constants, `let` creates private bindings, and
+scalar `setf` returns the stored value. `and` and `or` short-circuit. Runtime arithmetic
 and comparisons use native bindings, not additional instructions.
 
 [ISA v0](spec/isa-v0.md) has eight instructions: `HALT`, `PUSH`, `LOAD`,

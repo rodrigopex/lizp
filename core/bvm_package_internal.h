@@ -17,7 +17,7 @@ enum bvm_status bvm_exec_entry(struct bvm_package_instance *instance,
 enum bvm_status bvm_exec_machine(struct bvm_package_instance *instance,
                                  enum bvm_call_context context);
 
-/* Only for a verified v3 view after the wrapper has checked readiness,
+/* Only for a verified typed-machine view after the wrapper has checked readiness,
  * context and the entire call frame. No argument cells enter the stack. */
 enum bvm_status bvm_exec_typed_machine(struct bvm_package_instance *instance,
                                        const uint32_t *args, uint32_t *result,
@@ -26,6 +26,7 @@ enum bvm_status bvm_exec_typed_machine(struct bvm_package_instance *instance,
 enum {
     BVM_PACKAGE_TYPED_VERSION = 3,
     BVM_PACKAGE_LOCATIONS_VERSION = 4,
+    BVM_PACKAGE_LIFETIME_VERSION = 5,
     BVM_PACKAGE_MACHINE_ENTRY_ID = 1,
     BVM_PACKAGE_HEADER_SIZE = 50,
     BVM_PACKAGE_ENTRY_PREFIX = 13,
@@ -108,7 +109,13 @@ static inline size_t bvm_signature_size(struct bvm_signature sig)
 static inline bool bvm_package_is_typed(const struct bvm_verified_package *view)
 {
     return view->private_bytes[4] == BVM_PACKAGE_TYPED_VERSION ||
-           view->private_bytes[4] == BVM_PACKAGE_LOCATIONS_VERSION;
+           view->private_bytes[4] >= BVM_PACKAGE_LOCATIONS_VERSION;
+}
+
+static inline size_t bvm_package_instruction_width(const struct bvm_verified_package *view,
+                                                    uint8_t op)
+{
+    return bvm_verified_width(view->private_lifetime_config != NULL, op);
 }
 
 static inline uint8_t bvm_package_slot_type(const struct bvm_verified_package *view, size_t slot)

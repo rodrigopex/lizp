@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 from enum import Enum, IntEnum, auto
 
-from tools.bvm_package import Place
+from tools.bvm_package import ObjectOperand, Place
 
 from .reader import Diagnostic, Span
 from .scalar import Cell as Cell, Scalar as Scalar
@@ -26,6 +26,7 @@ class Native:
     args: tuple[Scalar, ...]
     result: Scalar | None
     effects: Effects
+    object_args: tuple[ObjectOperand, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -45,12 +46,26 @@ class Op(Enum):
     JZ = auto()
     NATIVE = auto()
     HALT = auto()
+    ENTER = auto()
+    LEAVE = auto()
+
+
+@dataclass(frozen=True)
+class Enter:
+    destination: Place
+    source: Place | None = None
+
+
+@dataclass(frozen=True)
+class ObjectCall:
+    native: Native
+    places: tuple[Place, ...]
 
 
 @dataclass(frozen=True)
 class Instruction:
     op: Op
-    operand: Cell | Native | Place | int | None
+    operand: Cell | Native | Place | Enter | ObjectCall | int | None
     span: Span
     inlined_from: tuple[Span, ...] = ()
 
@@ -72,6 +87,9 @@ class Behavior:
     entries: tuple[Entry, ...]
     slots: tuple[Slot, ...]
     imports: tuple[Native, ...]
+    native_defaults: tuple[tuple[Place, Cell], ...] = ()
+    persistent_registers: tuple[tuple[int, int], ...] = ()
+    scope_depth: int = 0
 
     @property
     def persistent_cells(self) -> int:
