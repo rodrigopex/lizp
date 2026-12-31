@@ -1,0 +1,15 @@
+(import std)
+(behavior factory :requires monitoring-policy :args ((sample (const sensor-sample)))
+  (defvar alarms (u32 0))
+  (with-slots (valid temperature calibration) sample
+    (when valid
+      (let ((adjusted (copy-structure calibration)))
+        (sensor.calibrate adjusted)
+        (when (> temperature (i32 80))
+          (when (< alarms u32.max)
+            (setf alarms (+ alarms (u32 1))))
+          (let ((message (make-string-buffer 14)))
+            (when (format message "Alarm ~a: ~a C" alarms temperature)
+              (display.text message)))
+          (alarm.activate adjusted)))))
+  alarms)

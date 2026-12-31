@@ -1,0 +1,1 @@
+(vm monitoring :implements monitoring-policy :preload factory :compact t)

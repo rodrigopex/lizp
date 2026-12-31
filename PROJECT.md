@@ -205,6 +205,11 @@ may consume the resulting read-only view synchronously. The
 [ASCII sample](samples/host/ascii_text/README.md) shows independent replacement
 alongside a typed calibration copy and persistent scalar state.
 
+The [integrated monitoring sample](samples/host/monitoring/README.md) combines
+these features with a const sensor sample, planned storage and preload restore.
+It compiles an update after linking and applies the same bytes on two compatible
+C layouts. A display overflow skips publication without suppressing the alarm.
+
 ## Language, encoding and admission
 
 The [language reference](frontends/lizp/README.md#evaluation-and-typing)
