@@ -16,11 +16,14 @@ from .native_build import (
 from .ir import Effects
 from .native_locations import LoanParameter, parse_schema, public_structure_lines
 from .native_lifetimes import parse_registers, require_registers, scope_capacity
-from .options import ARENA_LIMIT, SCOPE_LIMIT, LOCATION_LIMIT, OWNED_LIMIT, SELECTION_LIMIT, VM_LIMITS, vm_limits
+from .options import (
+    ARENA_LIMIT, LOCATION_LIMIT, OWNED_LIMIT, SCOPE_LIMIT, SELECTION_LIMIT,
+    TEXT_LIMITS, TEXT_SCOPES, VM_LIMITS, vm_limits,
+)
 from .reader import Diagnostic, ListNode, Span, invalid_utf8, read
 from .trait_build import (
     MACHINE_ENTRY_ID, Trait, _name, _options, add_trait_libraries, compile_trait_behavior,
-    package_outputs, trait_binding_forms,
+    package_outputs, text_option, trait_binding_forms,
 )
 from .vm_build import Machine, machine_name, machine_requirements
 
@@ -60,7 +63,7 @@ def check_contract_paths(output_dir: Path, outputs: tuple[Output, ...], *inputs:
 
 def _native_line(row: NativeGrant, schema=None):
     native = row.native
-    ordered = [arg.value for arg in native.args]
+    ordered = ["text"] if native.text_arg else [arg.value for arg in native.args]
     if native.object_args:
         names = {t.id: name for name, t in schema.types.items()}
         for obj in native.object_args:
@@ -99,6 +102,9 @@ def export_contract(machine: Machine) -> Output:
         lines.append(f"  {LOCATION_LIMIT} {machine.limits[LOCATION_LIMIT]}")
         if machine.locations.indexed:
             lines.append(f"  {SELECTION_LIMIT} {machine.limits[SELECTION_LIMIT]}")
+        if machine.locations.text:
+            lines.append("  :text ascii")
+            lines.extend(f"  {key} {machine.limits[key]}" for key in TEXT_LIMITS)
         if machine.locations.lifetime:
             names = {t.id: name for name, t in machine.locations.types.items()}
             rows = " ".join(f"({names[t]} {local} {persistent})"
@@ -169,12 +175,19 @@ def read_contract(path) -> MachineContract:
     form = forms[0]
     machine_name(form.items[1])
     fields, children = _options(form.items[2:], _FIELDS | {
-        ":input", ":args", ARENA_LIMIT, SCOPE_LIMIT, LOCATION_LIMIT, OWNED_LIMIT, SELECTION_LIMIT},
+        ":input", ":args", LOCATION_LIMIT, OWNED_LIMIT, SELECTION_LIMIT, ":text", *TEXT_LIMITS,
+        ARENA_LIMIT, SCOPE_LIMIT},
                                 _FIELDS, form)
     version = _uint(fields[":version"], 5, ":version", 1)
     typed = version >= 2
     lifetime = version >= 4
     indexed = version == 5
+    text = text_option(fields, indexed)
+    for key in TEXT_LIMITS:
+        if text and key not in fields:
+            raise Diagnostic(f"machine-contract :text ascii requires {key}", form.span)
+        if not text and key in fields:
+            raise Diagnostic(f"{key} requires :text ascii", fields[key].span)
     if indexed and SELECTION_LIMIT not in fields:
         raise Diagnostic(f"machine-contract requires {SELECTION_LIMIT}", form.span)
     if not indexed and SELECTION_LIMIT in fields:
@@ -201,7 +214,7 @@ def read_contract(path) -> MachineContract:
         structures = [child for child in children if head(child) == "native-struct"]
         children = [child for child in children if head(child) != "native-struct"]
         location_schema, parameters = parse_schema(structures, parameters, public=True,
-                                                   lifetime=lifetime, indexed=indexed)
+                                                   lifetime=lifetime, indexed=indexed, text=text)
     elif LOCATION_LIMIT in fields:
         raise Diagnostic(f"{LOCATION_LIMIT} requires machine contract v3", fields[LOCATION_LIMIT].span)
     binding_forms = trait_binding_forms(form.span, fields[":interface-id"],
@@ -211,7 +224,7 @@ def read_contract(path) -> MachineContract:
     limits = {key: (_uint(fields[key], maximum, key, minimum), fields[key].span)
               for key, (maximum, minimum) in vm_limits(
                   typed, len(manifest.entries[0].args),
-                  len(location_schema.objects) if location_schema else 0, lifetime, indexed).items()}
+                  len(location_schema.objects) if location_schema else 0, lifetime, indexed, text).items()}
     if ARENA_LIMIT in fields:
         stack, data = limits[":stack-cells"][0], limits[":data-cells"][0]
         node = fields[ARENA_LIMIT]
@@ -221,11 +234,11 @@ def read_contract(path) -> MachineContract:
         raise Diagnostic(":scope-slots must accompany :arena-cells exactly for lifetime contracts", form.span)
     if SCOPE_LIMIT in fields:
         node = fields[SCOPE_LIMIT]
-        minimum = 0
+        minimum = limits[TEXT_SCOPES][0] if text else 0
         limits[SCOPE_LIMIT] = (_uint(node, 65535, SCOPE_LIMIT, minimum), node.span)
     elif indexed:
         capacity, span = limits[SELECTION_LIMIT]
-        scope_capacity(registers, capacity, span)
+        scope_capacity(registers, capacity, span, text_scopes=limits[TEXT_SCOPES][0] if text else 0)
 
     libraries, custom = [], []
     for child in children:

@@ -147,7 +147,9 @@ struct bvm_vm_load_result bvm_vm_init_locations(
 struct bvm_vm_load_result bvm_vm_init_lifetimes(
     struct bvm_vm *vm, const struct bvm_vm_config *config, const struct bvm_behavior_image *initial);
 /* Caller-provisioned v6 only. As for v5, plus .locations->indexed and any
- * disjoint private selection cells and reviewed array member witnesses. */
+ * disjoint private selection cells and reviewed array member witnesses.
+ * Optional .locations->text grants the bounded ASCII extension and provides
+ * disjoint private char storage. No text authority is implied by v6 alone. */
 struct bvm_vm_load_result bvm_vm_init_indexed(
     struct bvm_vm *vm, const struct bvm_vm_config *config, const struct bvm_behavior_image *initial);
 /* Generated objects only. Selects the generated provisioning, including its mode.

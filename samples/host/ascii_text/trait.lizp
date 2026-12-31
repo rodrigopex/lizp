@@ -1,0 +1,15 @@
+(vm-trait ascii-display :id 9607 :package-version 6 :text ascii
+  :args ((const reading :id 100) bool) :result u32 :libraries (std)
+  (native-struct reading :id 10 :c-struct reading
+    (member calibration :id 1 :type calibration :rights read :c-member calibration)
+    (member value :id 2 :type i32 :rights read :c-member value))
+  (native-struct calibration :id 20 :c-struct calibration :value copy
+    (member gain :id 1 :type u32 :rights read-write :c-member gain))
+  (defnative sample.adjust :id 10 :args ((mut calibration)) :returns void
+    :effects nonblocking :binding adapter :c-function sample_adjust)
+  (defnative sample.check :id 11 :args (bool) :returns void
+    :effects nonblocking :binding frame :c-function sample_check)
+  (defnative display.text :id 12 :args (text) :returns void
+    :effects nonblocking :binding adapter :c-function sample_display)
+  (defnative display.frame :id 13 :args (text) :returns void
+    :effects nonblocking :binding frame :c-function sample_display_frame))

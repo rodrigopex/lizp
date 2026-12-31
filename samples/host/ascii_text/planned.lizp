@@ -1,0 +1,1 @@
+(vm ascii_sample :implements ascii-display :preload initial)

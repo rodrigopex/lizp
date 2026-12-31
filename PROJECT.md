@@ -194,6 +194,17 @@ shapes and selection capacity without exposing C offsets, sizes or
 addresses. See the [two-layout sample](samples/host/indexed_locations/README.md)
 for an independent replacement and automatic planned storage.
 
+### Bounded ASCII text
+
+Package v6 machines may opt into immutable ASCII literals, lexical string
+buffers and typed, host-compiled decimal formats. Text uses a private
+character array and the existing scope stack, never a scalar cell or
+a native array place. `format` returns a completion boolean and leaves
+an empty NUL-terminated string on overflow. An explicitly granted native
+may consume the resulting read-only view synchronously. The
+[ASCII sample](samples/host/ascii_text/README.md) shows independent replacement
+alongside a typed calibration copy and persistent scalar state.
+
 ## Language, encoding and admission
 
 The [language reference](frontends/lizp/README.md#evaluation-and-typing)

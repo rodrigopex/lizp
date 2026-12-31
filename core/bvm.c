@@ -1,10 +1,14 @@
 #include "bvm_internal.h"
 #include "bvm_lifetimes_internal.h"
+#include "bvm_text_internal.h"
 
-struct object_call {
+#include <string.h>
+
+struct native_views {
     const struct bvm_execution *vm;
     const struct bvm_object_native *grant;
     const uint8_t *args;
+    const char *text;
 };
 
 struct bvm_native_stack {
@@ -13,8 +17,17 @@ struct bvm_native_stack {
     size_t results_written;
     size_t result_limit;
     bool failed;
-    const struct object_call *objects;
+    const struct native_views *views;
 };
+
+const char *bvm_native_read_text(struct bvm_native_stack *frame)
+{
+    if (frame->failed || frame->views == NULL || frame->views->text == NULL) {
+        frame->failed = true;
+        return NULL;
+    }
+    return frame->views->text;
+}
 
 bool bvm_native_pop(struct bvm_native_stack *stack, uint32_t *cell)
 {
@@ -41,7 +54,7 @@ bool bvm_native_push(struct bvm_native_stack *stack, uint32_t cell)
 
 static enum bvm_status invoke_native(uint32_t *stack, size_t capacity, size_t *depth,
                                      const struct bvm_native *native, const uint8_t *types,
-                                     enum bvm_status fault, const struct object_call *objects)
+                                     enum bvm_status fault, const struct native_views *views)
 {
     const size_t args = native->args;
     const size_t results = native->results;
@@ -59,7 +72,7 @@ static enum bvm_status invoke_native(uint32_t *stack, size_t capacity, size_t *d
         .cells = args == 0u && results == 0u ? NULL : &stack[base],
         .args_left = args,
         .result_limit = results,
-        .objects = objects,
+        .views = views,
     };
     /* The wrapper can overwrite argument cells. On failure only the prefix
      * below the frame is still live. */
@@ -81,6 +94,11 @@ static enum bvm_status invoke_native(uint32_t *stack, size_t capacity, size_t *d
     }
     *depth = base + frame.results_written;
     return BVM_OK;
+}
+
+static char *text_buffer(const struct bvm_execution *vm, const uint8_t *text, size_t ref)
+{
+    return vm->lifetime_config->text->bytes + bvm_read_u16(bvm_text_buffer(text, ref));
 }
 
 static enum bvm_status call_native(const struct bvm_execution *vm, size_t ordinal,
@@ -113,16 +131,24 @@ static enum bvm_status call_native(const struct bvm_execution *vm, size_t ordina
         .args = binding->signature.argc,
         .results = binding->signature.resultc,
     };
-    struct object_call objects;
+    struct native_views views;
     if (vm->lifetime_wire != NULL) {
+        const uint8_t *text = bvm_text_wire(vm->lifetime_config, vm->lifetime_wire);
+        const uint8_t *site = bvm_find_text_site(text, pc);
+        if (site != NULL) {
+            views = (struct native_views){.text = site[2] == BVM_TEXT_LITERAL ?
+                (const char *)bvm_text_data(text, site) : text_buffer(vm, text, bvm_read_u16(site + 3))};
+            return invoke_native(vm->stack, vm->stack_capacity, depth,
+                                 &native, binding->signature.types, fault, &views);
+        }
         const uint8_t *row = bvm_find_object_call(vm->lifetime_wire, pc);
         if (row != NULL) {
-            objects = (struct object_call){
-                vm, bvm_find_object_native(vm->lifetime_config->lifetimes, binding->id),
-                bvm_call_places(vm->lifetime_wire, row),
+            views = (struct native_views){
+                .vm = vm, .grant = bvm_find_object_native(vm->lifetime_config->lifetimes, binding->id),
+                .args = bvm_call_places(vm->lifetime_wire, row),
             };
             return invoke_native(vm->stack, vm->stack_capacity, depth,
-                                 &native, binding->signature.types, fault, &objects);
+                                 &native, binding->signature.types, fault, &views);
         }
     }
     return invoke_native(vm->stack, vm->stack_capacity, depth,
@@ -207,8 +233,8 @@ static const struct bvm_location_plan *native_object(struct bvm_native_stack *fr
                                                       uint8_t position, uint32_t type_id,
                                                       uint8_t rights)
 {
-    const struct object_call *call = frame->objects;
-    if (frame->failed || call == NULL || position >= call->grant->count ||
+    const struct native_views *call = frame->views;
+    if (frame->failed || call == NULL || call->grant == NULL || position >= call->grant->count ||
         call->grant->args[position].type_id != type_id || call->grant->args[position].rights != rights) {
         frame->failed = true;
         return NULL;
@@ -220,13 +246,13 @@ const void *bvm_native_read_object(struct bvm_native_stack *frame, uint8_t posit
                                    uint32_t type_id)
 {
     const struct bvm_location_plan *place = native_object(frame, position, type_id, BVM_LOCATION_READ);
-    return place == NULL ? NULL : location_read(frame->objects->vm, place);
+    return place == NULL ? NULL : location_read(frame->views->vm, place);
 }
 
 void *bvm_native_write_object(struct bvm_native_stack *frame, uint8_t position, uint32_t type_id)
 {
     const struct bvm_location_plan *place = native_object(frame, position, type_id, BVM_LOCATION_RW);
-    return place == NULL ? NULL : location_write(frame->objects->vm, place);
+    return place == NULL ? NULL : location_write(frame->views->vm, place);
 }
 
 /* Admission fixed the path, witness types and permissions; invocation
@@ -263,6 +289,9 @@ static bool location_store(const struct bvm_execution *vm, size_t ordinal, uint3
 void bvm_owned_clear(const struct bvm_location_config *config)
 {
     const struct bvm_lifetime_config *life = config->lifetimes;
+    if (config->text != NULL && config->text->capacity != 0u) {
+        memset(config->text->bytes, 0, config->text->capacity);
+    }
     if (config->indexed != NULL) {
         for (size_t i = 0; i < config->indexed->capacity; ++i) {
             config->indexed->indices[i] = 0u;
@@ -288,11 +317,91 @@ void bvm_owned_activate(const struct bvm_verified_package *view)
     }
 }
 
+static void clear_text_buffer(const struct bvm_execution *vm, size_t ref)
+{
+    const uint8_t *text = bvm_text_wire(vm->lifetime_config, vm->lifetime_wire);
+    memset(text_buffer(vm, text, ref), 0, bvm_read_u16(bvm_text_buffer(text, ref) + 2));
+}
+
+/* Render backwards into a fixed digit array, then copy only if it fits.
+ * Unsigned subtraction gives the signed magnitude even for INT32_MIN. */
+static bool decimal(char *out, size_t left, uint32_t cell, uint8_t type, size_t *written)
+{
+    char digits[11];
+    size_t pos = sizeof(digits);
+    const bool negative = type == BVM_LITERAL_I32 && cell > INT32_MAX;
+    uint32_t value = negative ? 0u - cell : cell;
+    do {
+        digits[--pos] = (char)(0x30u + value % 10u);
+        value /= 10u;
+    } while (value != 0u);
+    if (negative) {
+        digits[--pos] = (char)0x2d;
+    }
+    *written = sizeof(digits) - pos;
+    if (*written > left) {
+        return false;
+    }
+    memcpy(out, digits + pos, *written);
+    return true;
+}
+
+static bool render_text(char *out, size_t capacity, const uint8_t *data, const uint32_t *values)
+{
+    const size_t argc = data[0];
+    const uint8_t *types = data + 1u, *part = types + argc;
+    size_t left = capacity - 1u; /* Reserve the terminator before any write. */
+    char *next = out;
+    for (size_t i = 0; i <= argc; ++i) {
+        const size_t len = bvm_read_u16(part);
+        part += 2u;
+        if (len > left) {
+            break;
+        }
+        for (size_t j = 0; j < len; ++j) {
+            next[j] = (char)part[j]; /* Framing restricts every byte to 1..127. */
+        }
+        next += len;
+        left -= len;
+        part += len;
+        if (i == argc) {
+            *next = '\0';
+            return true;
+        }
+        size_t written;
+        if (!decimal(next, left, values[i], types[i], &written)) {
+            break;
+        }
+        next += written;
+        left -= written;
+    }
+    /* No native can observe the private buffer until after this operation. */
+    memset(out, 0, capacity);
+    return false;
+}
+
+static void format_text(const struct bvm_execution *vm, size_t pc, size_t *depth)
+{
+    const uint8_t *text = bvm_text_wire(vm->lifetime_config, vm->lifetime_wire);
+    const uint8_t *site = bvm_find_text_site(text, pc);
+    const uint8_t *data = bvm_text_data(text, site);
+    const size_t ref = bvm_read_u16(site + 3);
+    const size_t base = *depth - data[0];
+    const size_t capacity = bvm_read_u16(bvm_text_buffer(text, ref) + 2);
+    const bool complete = render_text(text_buffer(vm, text, ref), capacity, data, vm->stack + base);
+    vm->stack[base] = complete ? 1u : 0u;
+    *depth = base + 1u;
+}
+
 static void leave_scope(const struct bvm_execution *vm, size_t *depth)
 {
     const struct bvm_location_config *config = vm->lifetime_config;
     const uint8_t *plan = bvm_enter_record(vm->lifetime_wire, config->lifetimes->scopes[--*depth]);
     const size_t destination = bvm_read_u16(plan);
+    if (destination == UINT16_MAX) {
+        clear_text_buffer(vm, bvm_read_u16(plan + 2u));
+        return;
+    }
     const uint16_t selection = execution_selection(vm, destination);
     if (selection != 0u) {
         config->indexed->indices[selection - 1u] = 0u;
@@ -429,7 +538,12 @@ static enum bvm_status run(const struct bvm_execution *vm, size_t depth,
             if (!advance(&pc, end, bvm_instruction_width(BVM_OP_NATIVE))) {
                 return BVM_ERR_OPERAND;
             }
-            const enum bvm_status status = call_native(vm, bvm_read_u16(operand), offset, &depth);
+            const uint16_t ordinal = bvm_read_u16(operand);
+            if (scope_depth != NULL && ordinal == UINT16_MAX) {
+                format_text(vm, offset, &depth);
+                break;
+            }
+            const enum bvm_status status = call_native(vm, ordinal, offset, &depth);
             if (status != BVM_OK) {
                 return status;
             }
@@ -443,8 +557,14 @@ static enum bvm_status run(const struct bvm_execution *vm, size_t depth,
             const uint16_t ordinal = bvm_read_u16(operand);
             const uint8_t *plan = bvm_enter_record(vm->lifetime_wire, ordinal);
             const size_t destination = bvm_read_u16(plan);
-            const struct bvm_location_plan *place = &vm->locations[destination];
             const struct bvm_location_config *config = vm->lifetime_config;
+            if (destination == UINT16_MAX) {
+                clear_text_buffer(vm, bvm_read_u16(plan + 2u));
+                config->lifetimes->scopes[(*scope_depth)++] = ordinal;
+                pc += 3u;
+                break;
+            }
+            const struct bvm_location_plan *place = &vm->locations[destination];
             const uint16_t selection = execution_selection(vm, destination);
             if (selection != 0u) {
                 const uint32_t index = vm->stack[--depth];

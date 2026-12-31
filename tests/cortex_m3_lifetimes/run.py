@@ -13,12 +13,12 @@ SAMPLES = {1: ("machine_contract", "monitor"), 3: ("typed_machine", "typed_monit
            6: ("indexed_locations", "indexed_sample")}
 
 
-def run(root, dest, profile, prefix, *, planned=False, cpu="cortex-m3", link_only=False, layout=0):
-    sample, machine = SAMPLES[profile]
+def run(root, dest, profile, prefix, *, planned=False, cpu="cortex-m3", link_only=False, layout=0, ascii_text=False):
+    sample, machine = ("ascii_text", "ascii_sample") if ascii_text else SAMPLES[profile]
     source = root / "samples" / "host" / sample
     dest.mkdir(parents=True)
     declaration = ((source / "planned.lizp" if profile == 6 else HERE / "memory.lizp")
-                   if planned else source / "machine.lizp")
+                   if planned else source / ("fixed.lizp" if ascii_text else "machine.lizp"))
     command = [sys.executable, "-B", str(root / "tools/lizpc"), str(declaration)]
     subprocess.run(command + ["--emit", "vm-access", "--out-dir", str(dest)], check=True)
     memory = ["--known-behavior-source", str(source / "replacement.lizp")] if planned else []
@@ -39,6 +39,8 @@ def run(root, dest, profile, prefix, *, planned=False, cpu="cortex-m3", link_onl
               "-I", str(source), "-I", str(dest)]
     if profile == 6:
         common.append(f"-DBOARD_LAYOUT_B={layout}")
+    if ascii_text:
+        common.append("-DASCII_TEXT=1")
     if planned:
         common.append("-DPLANNED=1")
     sources = [HERE / "probe.c", dest / f"bvm_machine_{machine}.c",
@@ -75,8 +77,16 @@ def main():
                         help="compare matched fixed v5 before/after, then run planned v5")
     mode.add_argument("--indexed", action="store_true",
                       help="compare matched v5 before/after, then run fixed and planned v6")
+    mode.add_argument("--ascii", action="store_true",
+                      help="compare matched indexed v6, then run fixed and planned ASCII v6")
     args = parser.parse_args()
     output = args.output.resolve()
+    if args.ascii:
+        run(args.baseline.resolve(), output / "base-indexed", 6, args.prefix)
+        run(ROOT, output / "updated-indexed", 6, args.prefix)
+        run(ROOT, output / "fixed-ascii", 6, args.prefix, ascii_text=True)
+        run(ROOT, output / "planned-ascii", 6, args.prefix, ascii_text=True, planned=True)
+        return
     for profile in ((5,) if args.memory or args.indexed else (1, 3, 4, 5)):
         if profile != 5 or args.memory or args.indexed:
             run(args.baseline.resolve(), output / f"base-v{profile}", profile, args.prefix)

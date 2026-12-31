@@ -159,6 +159,50 @@ class LocationPolicy:
     capacity: int
     lifetime: LifetimePolicy | None = None
     selection_capacity: int | None = None  # None preserves v4/v5.
+    text: TextPolicy | None = None
+
+
+@dataclass(frozen=True)
+class TextPolicy:
+    capacity: int
+    scope_capacity: int
+    natives: frozenset[int]
+
+
+TEXT_FORMAT, TEXT_VIEW, TEXT_LITERAL = 1, 2, 3
+TEXT_SENTINEL = 65535
+
+
+@dataclass(frozen=True)
+class TextSite:
+    kind: int
+    ref: int = 0
+    data: bytes = b""
+
+
+@dataclass(frozen=True)
+class TextPlans:
+    buffers: tuple[tuple[int, int], ...]
+    sites: Mapping[int, TextSite]
+
+    def encode(self) -> bytes:
+        if not self.buffers and not self.sites:
+            return b""
+        rows, data = bytearray(), bytearray()
+        for pc, site in sorted(self.sites.items()):
+            if len(site.data) > 65535 or len(data) + len(site.data) > 65535:
+                raise ValueError("ASCII extension exceeds 65535 bytes")
+            rows.extend(_words(pc) + bytes((site.kind,)) +
+                        _words(site.ref, len(data), len(site.data)))
+            data.extend(site.data)
+        if 5 + 4 * len(self.buffers) + len(rows) + len(data) > 65535:
+            raise ValueError("ASCII extension exceeds 65535 bytes")
+        return (b"\x01" + _words(len(self.buffers), len(self.sites)) +
+                b"".join(_words(*b) for b in self.buffers) + bytes(rows) + bytes(data))
+
+
+def _words(*values):
+    return b"".join(v.to_bytes(2, "little") for v in values)
 
 
 @dataclass(frozen=True)
@@ -182,6 +226,7 @@ class LifetimePlans:
     enters: tuple[tuple[int, int], ...]
     defaults: tuple[tuple[int, int], ...]
     calls: Mapping[int, tuple[tuple[int, int, int], ...]]
+    text: TextPlans | None = None
 
     def encode(self) -> bytes:
         def u16(n):
@@ -430,8 +475,11 @@ def location_section(objects: tuple[ObjectParameter, ...],
     if indexed:
         for place in ordered:
             result.extend(place.selection.to_bytes(2, "little"))
+    extension = lifetime.text.encode() if lifetime is not None and lifetime.text is not None else b""
+    if extension and not indexed:
+        raise ValueError("ASCII extension requires package v6")
     return (bytes(result) + (lifetime.encode() if lifetime is not None else b"") +
-            (bytes(4) if indexed else b""))
+            (len(extension).to_bytes(4, "little") + extension if indexed else b""))
 
 
 def interface_fingerprint(interface_id: int, entries: tuple[EntryContract, ...],
@@ -547,6 +595,8 @@ def analyze_code_resources(code: bytes, slots: tuple[Type, ...],
     """Analyze one trusted-host code slice using the package verifier's rules."""
     if type(code) is not bytes or not 1 <= len(code) <= 0xFFFF:
         raise ValueError("code slice length must be in 1..65535 bytes")
+    if lifetime is not None and lifetime.text is not None and (not typed or profile != Profile.THREAD or sleep):
+        _fail(Outcome.PROFILE, "ASCII extension requires a typed THREAD entry without sleep", entry_id)
     if sleep is not None:
         validate_sleep_contract(sleep)
     elif any(native.effects == Effect.MAY_BLOCK for native in imports):
@@ -565,7 +615,7 @@ def analyze_code_resources(code: bytes, slots: tuple[Type, ...],
                             "INLINE entry calls a non-INLINE_SAFE native", entry_id)
     peak, fuel = _flow(
         _Entry(entry_id, len(code), 0xFFFF, 0xFFFF, profile, signature),
-        decoded, edges, slots, internal_imports, typed=typed)
+        decoded, edges, slots, internal_imports, typed=typed, lifetime=lifetime)
     scratch = 2 * len(code) + len(decoded) * (4 + peak) + peak
     return CodeResources(len(decoded), peak, fuel, scratch, count,
                          count * sleep.max_call_ms if sleep else 0)
@@ -606,12 +656,16 @@ def _decode(code: bytes, slots: tuple[Type, ...], imports: tuple[_Native, ...],
             if op in (2, 3) and location >= 0 and not (
                     location_rights[location] & (READ if op == 2 else WRITE)):
                 _fail(Outcome.CODE, "location lacks instruction permission", entry_id, pc)
-            if op == 7 and arg >= len(imports):
+            site = lifetime.text.sites.get(pc) if lifetime and lifetime.text else None
+            if op == 7 and arg >= len(imports) and not (
+                    arg == TEXT_SENTINEL and site and site.kind == TEXT_FORMAT):
                 _fail(Outcome.CODE, "import ordinal out of range", entry_id, pc)
             if op == ENTER and arg >= len(lifetime.enters):
                 _fail(Outcome.CODE, "ENTER plan ordinal out of range", entry_id, pc)
-            if op == ENTER and places and places[lifetime.enters[arg][0]].selection:
-                typ = Type.U32
+            if op == ENTER:
+                dest = lifetime.enters[arg][0]
+                if dest != TEXT_SENTINEL and places and places[dest].selection:
+                    typ = Type.U32
         ins[pc] = _Instruction(pc, op, end, arg, typ)
         pc = end
     return ins
@@ -655,7 +709,8 @@ def _reachable(ins: dict[int, _Instruction], edges: dict[int, tuple[int, ...]],
 
 def _flow(entry: _Entry, ins: dict[int, _Instruction],
           edges: dict[int, tuple[int, ...]], slots: tuple[Type, ...],
-          imports: tuple[_Native, ...], *, typed: bool = False) -> tuple[int, int]:
+          imports: tuple[_Native, ...], *, typed: bool = False,
+          lifetime: LifetimePlans | None = None) -> tuple[int, int]:
     initial = () if typed else entry.signature.args
     shapes: dict[int, tuple[Type, ...]] = {0: initial}
     if len(initial) > entry.stack_claim:
@@ -692,7 +747,11 @@ def _flow(entry: _Entry, ins: dict[int, _Instruction],
                 _fail(Outcome.STACK_SHAPE, "selection ENTER requires a u32 index", entry.id, pc)
             stack.pop()
         elif item.op == 7:
-            sig = imports[item.arg].signature
+            if item.arg == TEXT_SENTINEL:
+                data = lifetime.text.sites[pc].data
+                sig = Signature(tuple(Type(t) for t in data[1:1 + data[0]]), (Type.BOOL,))
+            else:
+                sig = imports[item.arg].signature
             if sig.args and (len(stack) < len(sig.args) or
                              tuple(stack[-len(sig.args):]) != sig.args):
                 _fail(Outcome.STACK_SHAPE, "NATIVE argument underflow or type mismatch",
@@ -737,7 +796,8 @@ def _validate_location_policy(policy: LocationPolicy, scalar_count: int) -> None
             "invalid indexed location capacity")
     _config((bool(policy.objects) or policy.lifetime is not None) and argc <= 255 and
             _uint(policy.capacity, 65535) and
-            0 < len(policy.types) <= 65535, "invalid location counts/capacity")
+            len(policy.types) <= 65535 and (policy.types or policy.text is not None),
+            "invalid location counts/capacity")
     for type_id, members in policy.types.items():
         _config(_uint(type_id, 0xFFFFFFFF) and type_id != 0 and
                 isinstance(members, Mapping) and 0 < len(members) <= 65535,
@@ -796,6 +856,14 @@ def analyze_fixed(package: bytes, provisioning: Provisioning, *,
                                 for a in args) and
                             all(x.position < y.position for x, y in zip(args, args[1:])),
                             "invalid object native grant")
+            if (text := locations.text) is not None:
+                _config(type(text) is TextPolicy and locations.selection_capacity is not None and
+                        _uint(text.capacity, 65535) and _uint(text.scope_capacity, life.scope_capacity)
+                        and type(text.natives) is frozenset and len(text.natives) <= 65535 and
+                        all(_uint(id_, 0xFFFFFFFF) and id_ in provisioning.natives and
+                            not provisioning.natives[id_].signature.args and
+                            len(provisioning.natives[id_].signature.results) <= 1 and id_ not in life.natives
+                            for id_ in text.natives), "invalid text authority")
         return _analyze(package, provisioning, fixed=True, typed=True, locations=locations)
     _config(len(entries) == 1 and
             entries[0].signature == Signature((Type.U32,), (Type.U32,)),
@@ -881,6 +949,62 @@ def location_records(data: bytes, slot_count: int, scalar_count: int, *, lifetim
     return tuple(objects), places, None
 
 
+def _ascii(data):
+    return all(0 < byte < 128 for byte in data)
+
+
+def _format_record(data):
+    if not data or 1 + data[0] > len(data):
+        return False
+    pos = 1 + data[0]
+    if any(t not in (Type.I32, Type.U32) for t in data[1:pos]):
+        return False
+    for _ in range(data[0] + 1):
+        if pos + 2 > len(data):
+            return False
+        end = pos + 2 + _u16(data, pos)
+        if end > len(data) or not _ascii(data[pos + 2:end]):
+            return False
+        pos = end
+    return pos == len(data)
+
+
+def _text_records(trailer):
+    def malformed():
+        _fail(Outcome.FORMAT, "malformed v6 ASCII extension")
+
+    if len(trailer) < 4 or _u32(trailer, 0) != len(trailer) - 4 or len(trailer) - 4 > 65535:
+        malformed()
+    data = trailer[4:]
+    if not data:
+        return None
+    if len(data) < 5 or data[0] != 1:
+        malformed()
+    buffers, count = _u16(data, 1), _u16(data, 3)
+    first = 5 + 4 * buffers
+    payload = first + 9 * count
+    if not (buffers or count) or payload > len(data):
+        malformed()
+    ranges = tuple((_u16(data, i), _u16(data, i + 2)) for i in range(5, first, 4))
+    if any(not capacity for _, capacity in ranges):
+        malformed()
+    sites, prior, used = {}, -1, 0
+    for row in range(first, payload, 9):
+        pc, kind, ref, offset, size = (_u16(data, row), data[row + 2], _u16(data, row + 3),
+                                       _u16(data, row + 5), _u16(data, row + 7))
+        if pc <= prior or offset != used or payload + used + size > len(data):
+            malformed()
+        value = data[payload + used:payload + used + size]
+        if not ((kind == TEXT_FORMAT and ref < buffers and _format_record(value)) or
+                (kind == TEXT_VIEW and ref < buffers and not size) or
+                (kind == TEXT_LITERAL and ref == 0 and value.endswith(b"\x00") and _ascii(value[:-1]))):
+            malformed()
+        sites[pc], prior, used = TextSite(kind, ref, value), pc, used + size
+    if payload + used != len(data):
+        malformed()
+    return TextPlans(ranges, sites)
+
+
 def _lifetime_records(data, *, indexed=False):
     if len(data) < 8:
         _fail(Outcome.FORMAT, "truncated lifetime plan header")
@@ -888,11 +1012,9 @@ def _lifetime_records(data, *, indexed=False):
     d, c = 8 + 4 * nenter, 8 + 4 * nenter + 6 * ndefault
     a = c + 5 * ncall
     end = a + 4 * nargs
-    if indexed:
-        if data[end:] != bytes(4):
-            _fail(Outcome.FORMAT, "invalid or unsupported v6 extension trailer")
-    elif end != len(data):
+    if not indexed and end != len(data):
         _fail(Outcome.FORMAT, "invalid lifetime plan section extent")
+    text = _text_records(data[end:]) if indexed else None
     enters = tuple((_u16(data, i), _u16(data, i + 2)) for i in range(8, d, 4))
     defaults = tuple((_u16(data, i), _u32(data, i + 2)) for i in range(d, c, 6))
     if any(x[0] >= y[0] for x, y in zip(defaults, defaults[1:])):
@@ -907,7 +1029,7 @@ def _lifetime_records(data, *, indexed=False):
         used, prior = used + count, pc
     if used != nargs:
         _fail(Outcome.FORMAT, "unclaimed object operands")
-    return LifetimePlans(enters, defaults, calls)
+    return LifetimePlans(enters, defaults, calls, text)
 
 
 def _bind_places(places: Mapping[Place, int], locations: LocationPolicy):
@@ -943,6 +1065,8 @@ def _bind_places(places: Mapping[Place, int], locations: LocationPolicy):
 def _check_plans(plans, places, bound, policy):
     ordered, rights = tuple(places), tuple(places.values())
     for dest, src in plans.enters:
+        if dest == TEXT_SENTINEL and plans.text is not None and src < len(plans.text.buffers):
+            continue
         if dest >= len(ordered):
             _fail(Outcome.CAPABILITY, "ENTER destination is out of range")
         place = ordered[dest]
@@ -970,13 +1094,23 @@ def places_overlap(a: Place, b: Place) -> bool:
     return a.root_key() == b.root_key() and a.path[:depth] == b.path[:depth]
 
 
-def _check_calls(entry, ins, imports, plans, places, bound, policy):
-    if not plans.calls.keys() <= ins.keys():
-        _fail(Outcome.CODE, "object call row is not at an instruction", entry.id)
+def _check_calls(entry, ins, imports, plans, places, bound, policy, text_policy):
+    sites = plans.text.sites if plans.text else {}
+    if not (plans.calls.keys() | sites.keys()) <= ins.keys():
+        _fail(Outcome.CODE, "call row is not at an instruction", entry.id)
     ordered, rights = tuple(places), tuple(places.values())
     for pc, item in ins.items():
         operands = plans.calls.get(pc, ())
-        expected = policy.natives.get(imports[item.arg].id, ()) if item.op == 7 else ()
+        ordinary = item.op == 7 and item.arg != TEXT_SENTINEL
+        id_ = imports[item.arg].id if ordinary else None
+        site = sites.get(pc)
+        granted = ordinary and text_policy is not None and id_ in text_policy.natives
+        if ordinary:
+            if bool(site) != granted or (site and site.kind == TEXT_FORMAT):
+                _fail(Outcome.CAPABILITY, "text call plan does not match native grant", entry.id, pc)
+        elif site and item.op != 7:
+            _fail(Outcome.CAPABILITY, "text call plan is not on NATIVE", entry.id, pc)
+        expected = policy.natives.get(id_, ())
         if len(operands) != len(expected):
             _fail(Outcome.CAPABILITY, "object call plan does not match native grant", entry.id, pc)
         for i, ((arg, position, mode), grant) in enumerate(zip(operands, expected)):
@@ -988,18 +1122,21 @@ def _check_calls(entry, ins, imports, plans, places, bound, policy):
                 _fail(Outcome.CAPABILITY, "overlapping writable object operands", entry.id, pc)
 
 
-def _lifetime_flow(entry, ins, edges, plans, places, slot_count, capacity):
+def _lifetime_flow(entry, ins, edges, plans, places, slot_count, capacity, text_policy):
     places = tuple(places)
     states = {0: ()}
     for pc, item in ins.items():
         origins = states.pop(pc)
+        live_buffers = tuple(active for _, active in origins if isinstance(active, int))
 
         def root_live(place):
             return place.origin != LOCAL or any(
-                not active.selection and active.root_key() == place.root_key() for _, active in origins)
+                isinstance(active, Place) and not active.selection and active.root_key() == place.root_key()
+                for _, active in origins)
 
         def selection(place):
-            return next((active for _, active in origins if active.selection == place.selection), None)
+            return next((active for _, active in origins
+                         if isinstance(active, Place) and active.selection == place.selection), None)
 
         def live(index):
             place = places[index]
@@ -1013,11 +1150,21 @@ def _lifetime_flow(entry, ins, edges, plans, places, slot_count, capacity):
 
         if item.op == ENTER:
             dest, src = plans.enters[item.arg]
-            place = places[dest]
-            bad_dest = (not root_live(place) or selection(place) is not None) if place.selection else root_live(place)
-            if bad_dest or (src != 65535 and not live(src)) or len(origins) == capacity:
-                reject("ENTER reuses live storage, uses a dead source, or exceeds scope capacity")
-            origins += ((pc, place),)
+            if len(origins) == capacity:
+                reject("ENTER exceeds scope capacity")
+            if dest == TEXT_SENTINEL:
+                offset, size = plans.text.buffers[src]
+                if len(live_buffers) == text_policy.scope_capacity or any(
+                        offset < other + extent and other < offset + size
+                        for other, extent in (plans.text.buffers[i] for i in live_buffers)):
+                    reject("ENTER exceeds text scope capacity or overlaps live text storage")
+                active = src
+            else:
+                active = places[dest]
+                bad_dest = (not root_live(active) or selection(active) is not None) if active.selection else root_live(active)
+                if bad_dest or (src != 65535 and not live(src)):
+                    reject("ENTER reuses live storage or uses a dead source")
+            origins += ((pc, active),)
         elif item.op == LEAVE:
             if not origins:
                 reject("LEAVE without owning ENTER")
@@ -1028,6 +1175,9 @@ def _lifetime_flow(entry, ins, edges, plans, places, slot_count, capacity):
             reject("access to an inactive owned register")
         elif item.op == 7 and any(not live(arg) for arg, _, _ in plans.calls.get(pc, ())):
             reject("native call from an inactive owned register")
+        if plans.text and (site := plans.text.sites.get(pc)) and site.kind != TEXT_LITERAL:
+            if site.ref not in live_buffers:
+                reject("text site references an inactive buffer")
         for successor in edges[pc]:
             if states.setdefault(successor, origins) != origins:
                 _fail(Outcome.LIFETIME, "incompatible owning ENTER origins at join", entry.id, successor)
@@ -1157,6 +1307,11 @@ def _analyze(package, provisioning, *, fixed=False, sleep=None, typed=False, loc
             _fail(Outcome.LOCATION_CAPACITY, "insufficient resolved location slots")
         bound = _bind_places(places, locations)
         if plans is not None:
+            if plans.text:
+                if locations.text is None:
+                    _fail(Outcome.CAPABILITY, "ASCII extension is not granted")
+                if any(offset + size > locations.text.capacity for offset, size in plans.text.buffers):
+                    _fail(Outcome.LOCATION_CAPACITY, "insufficient ASCII buffer bytes")
             _check_plans(plans, places, bound, life_policy)
     all_slots = (*slot_types, *(p.representation.scalar_type if p.representation else Type.BOOL
                                for p in places))
@@ -1170,7 +1325,7 @@ def _analyze(package, provisioning, *, fixed=False, sleep=None, typed=False, loc
         decoded = _decode(code, all_slots, tuple(imports), entry.id, read_only, location_rights,
                           plans, tuple(places))
         if plans is not None:
-            _check_calls(entry, decoded, imports, plans, places, bound, life_policy)
+            _check_calls(entry, decoded, imports, plans, places, bound, life_policy, locations.text)
         # Quota is checked before structural analysis and using arbitrary precision.
         quota = 2 * entry.length + len(decoded) * (4 + entry.stack_claim) + entry.stack_claim
         slices.append((entry, offset, code, decoded, {}, quota))
@@ -1198,13 +1353,14 @@ def _analyze(package, provisioning, *, fixed=False, sleep=None, typed=False, loc
                       entry.id)
     reports: list[EntryAnalysis] = []
     for entry, start, _code, decoded, edges, quota in slices:
-        peak, fuel = _flow(entry, decoded, edges, all_slots, tuple(imports), typed=typed)
+        peak, fuel = _flow(entry, decoded, edges, all_slots, tuple(imports), typed=typed, lifetime=plans)
         if entry.stack_claim != peak:
             _fail(Outcome.STACK_CLAIM, "stack claim differs from computed peak", entry.id)
         if entry.fuel_claim != fuel:
             _fail(Outcome.FUEL_CLAIM, "fuel claim differs from longest path", entry.id)
         if plans is not None:
-            _lifetime_flow(entry, decoded, edges, plans, places, slot_count, life_policy.scope_capacity)
+            _lifetime_flow(entry, decoded, edges, plans, places, slot_count, life_policy.scope_capacity,
+                           locations.text)
         reports.append(EntryAnalysis(entry.id, start, entry.length, len(decoded),
                                      peak, fuel, quota))
     return Analysis(interface_id, tuple(reports), tuple(slot_types),

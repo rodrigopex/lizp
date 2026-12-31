@@ -108,6 +108,16 @@ struct bvm_index_config {
     uint16_t capacity;
 };
 
+/* Optional v6 ASCII extension. Private char storage is disjoint from every
+ * other span; the sorted native IDs grant one synchronous text argument each. */
+struct bvm_text_config {
+    char *bytes;
+    uint16_t capacity;
+    uint16_t scope_capacity;
+    const uint32_t *natives;
+    uint16_t native_count;
+};
+
 struct bvm_location_config {
     const struct bvm_location_type *types; /* Strictly increasing IDs. */
     const struct bvm_object_parameter *objects; /* Increasing positions. */
@@ -117,6 +127,7 @@ struct bvm_location_config {
     uint8_t object_count; /* v4: at least one. Total scalar + object <= 255. */
     const struct bvm_lifetime_config *lifetimes; /* NULL for v4. */
     const struct bvm_index_config *indexed; /* NULL for v4/v5. */
+    const struct bvm_text_config *text; /* NULL denies the ASCII extension. */
 };
 
 /* v5/v6 native frame only. Position is in the object projection (not scalar
@@ -127,5 +138,9 @@ const void *bvm_native_read_object(struct bvm_native_stack *frame, uint8_t posit
                                    uint32_t type_id);
 void *bvm_native_write_object(struct bvm_native_stack *frame, uint8_t position,
                                uint32_t type_id);
+
+/* A NUL-terminated ASCII view valid only during this synchronous native call.
+ * No mutation or retention. Calling without a text grant fails the frame. */
+const char *bvm_native_read_text(struct bvm_native_stack *frame);
 
 #endif

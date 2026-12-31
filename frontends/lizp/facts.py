@@ -61,8 +61,8 @@ class Facts:
         native = descriptor.native if hasattr(descriptor, "native") else descriptor
         fact = self.natives.get(native.name)
         if fact is None:
-            fact = NativeFact(native.name, native.id,
-                              tuple(arg.value.removeprefix("type.") for arg in native.args),
+            args = ("text",) if native.text_arg else tuple(arg.value.removeprefix("type.") for arg in native.args)
+            fact = NativeFact(native.name, native.id, args,
                               native.result.value.removeprefix("type.") if native.result else None,
                               native.effects.name.lower().replace("_", "-"))
             self.natives[native.name] = fact

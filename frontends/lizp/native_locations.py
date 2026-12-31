@@ -56,6 +56,7 @@ class LocationSchema:
     objects: tuple[LoanParameter, ...]
     lifetime: bool = False
     indexed: bool = False
+    text: bool = False
 
     @property
     def package_version(self):
@@ -76,7 +77,7 @@ def _c_name(node, label):
     return name
 
 
-def parse_schema(structures, args, *, public, lifetime=False, indexed=False):
+def parse_schema(structures, args, *, public, lifetime=False, indexed=False, text=False):
     """Parse native locations and return the scalar projection of the entry."""
     from .trait_build import _name, _options
 
@@ -87,7 +88,7 @@ def parse_schema(structures, args, *, public, lifetime=False, indexed=False):
         if len(form.items) < 2:
             raise Diagnostic("native-struct requires a name", form.span)
         name = _name(form.items[1], "native struct name")
-        if name in declarations or name in ("const", "mut", "field"):
+        if name in declarations or name in ("const", "mut", "field") or (text and name == "string-buffer"):
             raise Diagnostic(f"duplicate or reserved native struct name: {name}", form.items[1].span)
         keys = {":id"} if public else {":id", ":c-struct"}
         opts, members = _options(form.items[2:], keys | ({":value"} if lifetime else set()), keys, form)
@@ -172,9 +173,9 @@ def parse_schema(structures, args, *, public, lifetime=False, indexed=False):
         roots.append(LoanParameter(name, ObjectParameter(position, rights, authority, types[name].id)))
     if not roots and not lifetime:
         raise Diagnostic("native structures require at least one borrowed machine parameter", args.span)
-    if not types:
+    if not types and not text:
         raise Diagnostic("native lifetime profile requires a native-struct declaration", args.span)
-    return LocationSchema(types, tuple(roots), lifetime, indexed), ListNode(tuple(scalars), args.span)
+    return LocationSchema(types, tuple(roots), lifetime, indexed, text), ListNode(tuple(scalars), args.span)
 
 
 def public_structure_lines(schema):
@@ -189,7 +190,8 @@ def public_structure_lines(schema):
         yield "  )"
 
 
-def location_c(schema, prefix, capacity, *, storage, scope_slots, registers=None, natives=(), selections=0):
+def location_c(schema, prefix, capacity, *, storage, registers=None, natives=(), selections=0, scope_slots=0,
+               text_bytes=0, text_scopes=0):
     """Generate projections using address-of (no layout in the public contract)."""
     lines, types = [], []
     for _, typ in sorted(schema.types.items(), key=lambda pair: pair[1].id):
@@ -241,7 +243,10 @@ def location_c(schema, prefix, capacity, *, storage, scope_slots, registers=None
                            f"{read}, {write}, {member.extent}, {stride}}},")
         lines.extend((f"static const struct bvm_location_member {table}[] = {{", *members, "};"))
         types.append(f"    {{UINT32_C({typ.id}), sizeof({tag}), {len(members)}, {table}}},")
-    lines.extend((f"static const struct bvm_location_type {prefix}_types_of_objects[] = {{", *types, "};"))
+    type_array = "NULL"
+    if types:
+        type_array = f"{prefix}_types_of_objects"
+        lines.extend((f"static const struct bvm_location_type {type_array}[] = {{", *types, "};"))
     object_parameters = "NULL"
     if schema.objects:
         object_parameters = f"{prefix}_object_parameters"
@@ -264,9 +269,22 @@ def location_c(schema, prefix, capacity, *, storage, scope_slots, registers=None
         lines.extend((f"static const struct bvm_index_config {prefix}_indexed = {{",
                       f"    .indices = {indices}, .capacity = {selections},", "};"))
         lifetime_field.append(f"    .indexed = &{prefix}_indexed,")
+    if schema.text:
+        array = storage.array(lines, "char", f"{prefix}_text_bytes", text_bytes)
+        ids = sorted(n.id for n in natives if n.text_arg)
+        grants = "NULL"
+        if ids:
+            grants = f"{prefix}_text_natives"
+            lines.append(f"static const uint32_t {grants}[] = {{")
+            lines.extend(f"    UINT32_C({ident})," for ident in ids)
+            lines.append("};")
+        lines.extend((f"static const struct bvm_text_config {prefix}_text = {{",
+                      f"    .bytes = {array}, .capacity = {text_bytes}, .scope_capacity = {text_scopes},",
+                      f"    .natives = {grants}, .native_count = {len(ids)},", "};"))
+        lifetime_field.append(f"    .text = &{prefix}_text,")
     lines.extend((
         f"static const struct bvm_location_config {prefix}_locations = {{",
-        f"    .types = {prefix}_types_of_objects, .type_count = {len(types)},",
+        f"    .types = {type_array}, .type_count = {len(types)},",
         f"    .objects = {object_parameters}, .object_count = {len(schema.objects)},",
         f"    .banks = {{{', '.join(banks)}}}, .capacity = {capacity},",
         *lifetime_field,

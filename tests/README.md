@@ -77,6 +77,18 @@ cmake --build build/host --target bvm_indexed_fixed_0 bvm_indexed_fixed_1 bvm_in
 ctest --test-dir build/host --output-on-failure -R 'indexed_locations'
 ```
 
+The [bounded ASCII sample](../samples/host/ascii_text/README.md) checks
+exact-fit signed/unsigned formats, empty overflow even without a guard,
+fault unwind with a live owning copy and text buffer, and state across
+rejection and replacement. It compiles replacement bytes against only the
+public contracts and compares C/Python admission of independent v6 vectors.
+Python discovery also checks compiler limits and pre-ASCII package bytes.
+
+```sh
+cmake --build build/host --target bvm_ascii_fixed bvm_ascii_planned
+ctest --test-dir build/host --output-on-failure -R 'ascii_text'
+```
+
 The [planned memory sample](../samples/host/memory/README.md) checks the public
 transition API, shared scratch ownership, safe rejection, destructive
 admission and preload recovery. The focused tests also run a typed v5
@@ -103,6 +115,11 @@ Use `--indexed` instead of `--memory` with the extracted pre-v6 baseline
 to compare matched fixed v5 images, then run the v6 replacement in fixed
 original/revised layouts and with planned backing. The output retains
 ELFs, maps, stack-usage files, packages and canary measurements.
+
+Use `--ascii` with an extracted #18 source tree to run the same array-only
+v6 probe before and after the ASCII extension. It also exercises the ASCII
+sample as fixed and planned v6 images. Compare the first pair for the cost
+on an unchanged workload; the ASCII images execute different behavior.
 
 For `lizp_lsp` and `lizp_lsp_composition`, configure with
 `-DBVM_LSP_PYTHON=/path/to/venv/bin/python3`, using an environment with the

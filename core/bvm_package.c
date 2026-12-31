@@ -1,5 +1,6 @@
 #include "bvm_package_internal.h"
 #include "bvm_lifetimes_internal.h"
+#include "bvm_text_internal.h"
 #include "bvm_sha256.h"
 
 #include <string.h>
@@ -145,6 +146,107 @@ static bool path_before(const uint8_t *a, const uint8_t *b, bool lifetime, bool 
     return a[6] < b[6];
 }
 
+static bool ascii_part(const uint8_t *p, size_t length)
+{
+    for (size_t i = 0; i < length; ++i) {
+        if (p[i] == 0u || p[i] > 127u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool frame_format(const uint8_t *p, size_t left)
+{
+    if (left == 0u || p[0] >= left) {
+        return false;
+    }
+    const size_t argc = *p++;
+    for (size_t i = 0; i < argc; ++i) {
+        if (p[i] != BVM_LITERAL_U32 && p[i] != BVM_LITERAL_I32) {
+            return false;
+        }
+    }
+    p += argc;
+    left -= argc + 1u;
+    for (size_t i = 0; i <= argc; ++i) {
+        if (left < 2u) {
+            return false;
+        }
+        const size_t len = bvm_read_u16(p);
+        p += 2u;
+        left -= 2u;
+        if (len > left || !ascii_part(p, len)) {
+            return false;
+        }
+        p += len;
+        left -= len;
+    }
+    return left == 0u;
+}
+
+static bool frame_text(const uint8_t *p, size_t left)
+{
+    if (left < 4u || left - 4u > UINT16_MAX || bvm_read_u32(p) != left - 4u) {
+        return false;
+    }
+    left -= 4u;
+    p += 4u;
+    if (left == 0u) {
+        return true;
+    }
+    if (left < BVM_TEXT_HEADER || p[0] != 1u) {
+        return false;
+    }
+    const size_t buffers = bvm_read_u16(p + 1), sites = bvm_read_u16(p + 3);
+    left -= BVM_TEXT_HEADER;
+    if (buffers > left / BVM_TEXT_BUFFER) {
+        return false;
+    }
+    left -= buffers * BVM_TEXT_BUFFER;
+    if ((buffers == 0u && sites == 0u) || sites > left / BVM_TEXT_SITE) {
+        return false;
+    }
+    left -= sites * BVM_TEXT_SITE;
+    const uint8_t *row = bvm_text_sites(p);
+    const uint8_t *data = row + sites * BVM_TEXT_SITE;
+    for (size_t i = 0; i < buffers; ++i) {
+        if (bvm_read_u16(bvm_text_buffer(p, i) + 2u) == 0u) {
+            return false;
+        }
+    }
+    size_t used = 0u;
+    for (size_t i = 0; i < sites; ++i, row += BVM_TEXT_SITE) {
+        const size_t ref = bvm_read_u16(row + 3), length = bvm_read_u16(row + 7);
+        if ((i != 0u && bvm_read_u16(row) <= bvm_read_u16(row - BVM_TEXT_SITE)) ||
+            bvm_read_u16(row + 5) != used || length > left - used) {
+            return false;
+        }
+        switch (row[2]) {
+        case BVM_TEXT_FORMAT:
+            if (ref >= buffers || !frame_format(data + used, length)) {
+                return false;
+            }
+            break;
+        case BVM_TEXT_VIEW:
+            if (ref >= buffers || length != 0u) {
+                return false;
+            }
+            break;
+        case BVM_TEXT_LITERAL:
+            if (ref != 0u || length == 0u || data[used + length - 1u] != 0u ||
+                !ascii_part(data + used, length - 1u)) {
+                return false;
+            }
+            break;
+        default:
+            return false;
+        }
+        used += length;
+    }
+    return used == left;
+}
+
 static bool frame_lifetime(const uint8_t *p, size_t left, bool indexed)
 {
     if (left < BVM_LIFETIME_HEADER) {
@@ -162,9 +264,7 @@ static bool frame_lifetime(const uint8_t *p, size_t left, bool indexed)
         }
         left -= (size_t)counts[i] * widths[i];
     }
-    /* The v6 trailer starts with a u32 payload length. This reader recognizes
-     * no extension kinds, so only the zero-length form is accepted. */
-    if (indexed ? left != 4u || bvm_read_u32(p + (size - left)) != 0u : left != 0u) {
+    if (indexed ? !frame_text(p + (size - left), left) : left != 0u) {
         return false;
     }
     const uint8_t *row = bvm_call_records(p);
@@ -676,9 +776,13 @@ static bool valid_lifetime_plans(const struct bvm_verified_package *view)
     const struct bvm_location_config *config = view->private_lifetime_config;
     const struct bvm_location_plan *places = view->private_locations;
     const size_t count = view->private_location_count;
+    const uint8_t *text = bvm_text_wire(config, wire);
     for (size_t i = 0; i < bvm_read_u16(wire); ++i) {
         const uint8_t *row = bvm_enter_record(wire, i);
         const size_t dest = bvm_read_u16(row), src = bvm_read_u16(row + 2);
+        if (dest == UINT16_MAX && text != NULL && src < bvm_read_u16(text + 1)) {
+            continue;
+        }
         if (dest >= count) {
             return false;
         }
@@ -720,6 +824,27 @@ static bool valid_lifetime_plans(const struct bvm_verified_package *view)
         }
     }
     return true;
+}
+
+static enum bvm_package_admission check_text(const struct bvm_location_config *config,
+                                             const uint8_t *wire)
+{
+    if (config->indexed == NULL || bvm_read_u32(bvm_lifetime_end(wire)) == 0u) {
+        return BVM_PACKAGE_ACCEPT;
+    }
+    if (config->text == NULL) {
+        return BVM_PACKAGE_CAPABILITY;
+    }
+    const uint8_t *text = bvm_text_wire(config, wire);
+    const size_t capacity = config->text->capacity;
+    for (size_t i = 0; i < bvm_read_u16(text + 1); ++i) {
+        const uint8_t *buffer = bvm_text_buffer(text, i);
+        const size_t offset = bvm_read_u16(buffer);
+        if (offset > capacity || bvm_read_u16(buffer + 2) > capacity - offset) {
+            return BVM_PACKAGE_LOCATION_CAPACITY;
+        }
+    }
+    return BVM_PACKAGE_ACCEPT;
 }
 
 static enum bvm_package_admission verify_package(
@@ -793,8 +918,14 @@ static enum bvm_package_admission verify_package(
         if (status != BVM_PACKAGE_ACCEPT) {
             return status;
         }
-        if (view.private_lifetime_config != NULL && !valid_lifetime_plans(&view)) {
-            return BVM_PACKAGE_CAPABILITY;
+        if (view.private_lifetime_config != NULL) {
+            status = check_text(locations, view.private_lifetime_wire);
+            if (status != BVM_PACKAGE_ACCEPT) {
+                return status;
+            }
+            if (!valid_lifetime_plans(&view)) {
+                return BVM_PACKAGE_CAPABILITY;
+            }
         }
     }
     size_t index = 0u;

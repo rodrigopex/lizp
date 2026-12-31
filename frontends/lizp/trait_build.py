@@ -126,6 +126,13 @@ def add_trait_libraries(manifest, selection, *, contract_version=None):
     return replace(manifest, natives=tuple(combined)), selected
 
 
+def text_option(fields, indexed):
+    node = fields.get(":text")
+    if node is not None and (not indexed or not isinstance(node, Symbol) or node.name != "ascii"):
+        raise Diagnostic(":text ascii requires package v6", node.span)
+    return node is not None
+
+
 def read_trait(path):
     text = read_source(path)
     forms = read(text, str(path), allow_strings=False)
@@ -151,6 +158,7 @@ def read_trait(path):
             raise Diagnostic(f"package v{version} requires :args", fields[":package-version"].span)
     if typed and ":msleep" in fields:
         raise Diagnostic("typed machine traits do not support :msleep", fields[":msleep"].span)
+    ascii_text = text_option(fields, indexed)
     structures = [node for node in natives if head(node) == "native-struct"]
     natives = [node for node in natives if head(node) != "native-struct"]
     locations, scalar_args = None, fields[parameters]
@@ -158,7 +166,7 @@ def read_trait(path):
         if not typed:
             raise Diagnostic("native structures require :args", structures[0].span)
         locations, scalar_args = parse_schema(structures, scalar_args, public=False,
-                                              lifetime=lifetime, indexed=indexed)
+                                              lifetime=lifetime, indexed=indexed, text=ascii_text)
     contract = trait_binding_forms(form.span, fields[":id"], scalar_args, fields[":result"],
                                    typed=typed)
     for native in natives:
@@ -268,7 +276,9 @@ def _location_behavior_args(node, expected):
 
 def _read_behaviors(source):
     text = read_source(source)
-    source_forms = read(text, str(source), allow_strings=False)
+    # Other traits can share one source. Restrict strings at expansion of
+    # the selected body and its shared declarations, not before selection.
+    source_forms = read(text, str(source))
     constants, forms = split_behavior_constants(source_forms)
     behaviors, prelude = {}, []
     for form in forms:
@@ -414,7 +424,7 @@ def _compile_behavior(source, trait, text, constants, prelude, row, tier, requir
     try:
         compiled = emit_package(lowered, package_version=version, sleep=trait.sleep,
                                 objects=tuple(p.wire for p in trait.locations.objects)
-                                if trait.locations else ())
+                                if trait.locations else (), text=bool(trait.locations and trait.locations.text))
     except ValueError as exc:
         if (required_package_version is None and not trait.typed) or isinstance(exc, Diagnostic):
             raise

@@ -103,7 +103,7 @@ class _NodeAllowance:
 
 class Expander:
     def __init__(self, tier="builtins", limits=Limits(), *, reserved=(),
-                 allow_qualified_macros=True, static_syntax=False):
+                 allow_qualified_macros=True, static_syntax=False, allow_strings=False):
         if tier not in MACRO_TIERS:
             raise ValueError("unknown macro tier")
         self.tier, self.limits = tier, limits
@@ -117,6 +117,7 @@ class Expander:
         self.reserved = frozenset(reserved) | (STATIC_SYNTAX_OPERATORS if static_syntax else frozenset())
         self.allow_qualified_macros = allow_qualified_macros
         self.static_syntax = static_syntax
+        self.allow_strings = allow_strings
 
     def macro_definitions(self):
         return ((name, definition.span) for name, definition in self.macros.items())
@@ -128,8 +129,18 @@ class Expander:
             # Callers can supply reader syntax directly. Reject before a
             # macro can discard an argument or leave an unused body hidden.
             string_span = node_string_span(form)
-            if string_span is not None:
+            if string_span is not None and not self.allow_strings:
                 raise Diagnostic(STATIC_STRINGS_ONLY, string_span)
+            if string_span is not None:
+                pending = [form]
+                while pending:
+                    node = pending.pop()
+                    if node_string_span(node) is None:
+                        continue
+                    if isinstance(node, ListNode):
+                        pending.extend(reversed(node.items))
+                    elif not node.value.isascii() or "\0" in node.value:
+                        raise Diagnostic("runtime text must be ASCII without NUL", node.span)
             op = head(form)
             if op == "defmacro":
                 if self.tier == "builtins": raise Diagnostic("macro-tier: defmacro requires templates or programmable", form.span)
