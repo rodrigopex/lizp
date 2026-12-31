@@ -1,5 +1,25 @@
 # Contributing to BVM and Lizp
 
+## Design conformance
+
+For changes to Lizp or BVM, compare the [implemented architecture](PROJECT.md)
+with the [target design](spec/lizp-production-design.md). Use the
+[decision register](spec/lizp-design-decisions.md) to identify requirements
+and the [roadmap](spec/lizp-production-roadmap.md) to check scope.
+Research is preserved in [Git](experimental/README.md), not shipped.
+
+Before changing an agreed decision, announce the change, its evidence,
+alternatives, impact and recommendation. Stop the affected work until the
+maintainer explicitly agrees. Record the approval and updated acceptance
+checks in the register before implementing it. A reviewer cannot waive this.
+
+Complete the [PR checklist](.github/pull_request_template.md), including
+for stacked PRs. Use “not applicable” with a reason rather than claiming
+checks that did not run. Review the actual revision against each applicable
+decision separately from functional correctness. Unapproved deviations
+block integration. A draft PR or an accepted design is not permission to
+merge.
+
 ## Commits
 
 Use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/):
