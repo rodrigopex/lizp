@@ -4,7 +4,7 @@ from collections import deque
 from dataclasses import dataclass
 import re
 
-from tools.bvm_package import ObjectParameter, READ, RW, Representation
+from tools.bvm_package import ObjectParameter, READ, RW, Representation, WRITE
 
 from .macros import head
 from .native_build import _C_KEYWORDS, _symbol, _uint, scalar_type
@@ -13,7 +13,7 @@ from .reader import Diagnostic, ListNode
 
 _REPRS = {name.lower(): rep for name, rep in Representation.__members__.items()
           if rep is not Representation.OBJECT}
-_RIGHTS = {"read": READ, "read-write": RW}
+_RIGHTS = {"read": READ, "read-write": RW, "write": WRITE}
 _C_TYPES = {
     Representation.BOOL: "bool", Representation.I32: "int32_t",
     Representation.U32: "uint32_t", Representation.U16: "uint16_t",
@@ -27,6 +27,7 @@ class Member:
     child: str | None
     rights: int
     c_member: str | None
+    extent: int = 0
 
 
 @dataclass(frozen=True)
@@ -54,10 +55,11 @@ class LocationSchema:
     types: dict[str, NativeStructure]
     objects: tuple[LoanParameter, ...]
     lifetime: bool = False
+    indexed: bool = False
 
     @property
     def package_version(self):
-        return 5 if self.lifetime else 4
+        return 6 if self.indexed else 5 if self.lifetime else 4
 
     def signature(self, scalars):
         ordered = list(scalars)
@@ -74,7 +76,7 @@ def _c_name(node, label):
     return name
 
 
-def parse_schema(structures, args, *, public, lifetime=False):
+def parse_schema(structures, args, *, public, lifetime=False, indexed=False):
     """Parse native locations and return the scalar projection of the entry."""
     from .trait_build import _name, _options
 
@@ -113,7 +115,7 @@ def parse_schema(structures, args, *, public, lifetime=False):
             keys = {":id", ":type", ":rights"}
             if not public:
                 keys.add(":c-member")
-            fields, extra = _options(row.items[2:], keys, keys, row)
+            fields, extra = _options(row.items[2:], keys | ({":extent"} if indexed else set()), keys, row)
             if extra:
                 raise Diagnostic("member accepts only declared options", extra[0].span)
             member_id = _uint(fields[":id"], 0xFFFFFFFF, "member ID", 1)
@@ -129,9 +131,11 @@ def parse_schema(structures, args, *, public, lifetime=False):
             else:
                 raise Diagnostic(f"unknown member type: {type_name}", fields[":type"].span)
             rights = _RIGHTS.get(_symbol(fields[":rights"], "read or read-write"))
-            if rights is None:
-                raise Diagnostic("member :rights must be read or read-write", fields[":rights"].span)
-            members[member_name] = Member(member_id, representation, child, rights, c_member)
+            if rights is None or (rights == WRITE and not indexed):
+                choices = "read, write or read-write" if indexed else "read or read-write"
+                raise Diagnostic(f"member :rights must be {choices}", fields[":rights"].span)
+            extent = _uint(fields[":extent"], 65535, "array extent", 1) if ":extent" in fields else 0
+            members[member_name] = Member(member_id, representation, child, rights, c_member, extent)
             ids.add(member_id)
             c_members.add(c_member)
         types[name] = NativeStructure(ident, members, c_tag, mode)
@@ -170,7 +174,7 @@ def parse_schema(structures, args, *, public, lifetime=False):
         raise Diagnostic("native structures require at least one borrowed machine parameter", args.span)
     if not types:
         raise Diagnostic("native lifetime profile requires a native-struct declaration", args.span)
-    return LocationSchema(types, tuple(roots), lifetime), ListNode(tuple(scalars), args.span)
+    return LocationSchema(types, tuple(roots), lifetime, indexed), ListNode(tuple(scalars), args.span)
 
 
 def public_structure_lines(schema):
@@ -179,12 +183,13 @@ def public_structure_lines(schema):
         yield f"  (native-struct {name} :id {typ.id}{value}"
         for member_name, member in sorted(typ.members.items(), key=lambda pair: pair[1].id):
             target = member.child or member.representation.name.lower()
-            rights = "read" if member.rights == READ else "read-write"
-            yield f"    (member {member_name} :id {member.id} :type {target} :rights {rights})"
+            rights = next(name for name, bits in _RIGHTS.items() if bits == member.rights)
+            extent = f" :extent {member.extent}" if member.extent else ""
+            yield f"    (member {member_name} :id {member.id} :type {target}{extent} :rights {rights})"
         yield "  )"
 
 
-def location_c(schema, prefix, capacity, *, storage, scope_slots, registers=None, natives=()):
+def location_c(schema, prefix, capacity, *, storage, scope_slots, registers=None, natives=(), selections=0):
     """Generate projections using address-of (no layout in the public contract)."""
     lines, types = [], []
     for _, typ in sorted(schema.types.items(), key=lambda pair: pair[1].id):
@@ -198,22 +203,31 @@ def location_c(schema, prefix, capacity, *, storage, scope_slots, registers=None
             ident = f"{table}_{member.id}"
             field = member.c_member
             label = f"{tag}.{field}"
+            pointer = f"{c_type} (*)[{member.extent}]" if member.extent else f"{c_type} *"
             lines.extend((
-                f"_Static_assert(_Generic(&((const {tag} *)0)->{field}, const {c_type} *: 1, default: 0),",
+                f"_Static_assert(_Generic(&((const {tag} *)0)->{field}, const {pointer}: 1, default: 0),",
                 f'               "native member type mismatch: {label}");',
                 f"_Static_assert(_Alignof({tag}) >= _Alignof({c_type}) &&",
                 f"               offsetof({tag}, {field}) % _Alignof({c_type}) == 0,",
                 f'               "native member alignment mismatch: {label}");',
-                f"static const void *{ident}_read(const void *p)",
-                "{",
-                f"    return &((const {tag} *)p)->{field};",
-                "}",
             ))
+            if member.extent:
+                # An incomplete array is compatible with T (*)[N] for
+                # _Generic. Taking sizeof also requires a complete member.
+                lines.extend((
+                    f"_Static_assert(sizeof((({tag} *)0)->{field}) / sizeof({c_type}) == {member.extent},",
+                    f'               "native array extent mismatch: {label}");',
+                ))
+            read = "NULL"
+            if member.rights & READ:
+                read = f"{ident}_read"
+                lines.extend((f"static const void *{read}(const void *p)",
+                              "{", f"    return &((const {tag} *)p)->{field};", "}"))
             write = "NULL"
-            if member.rights == RW:
+            if member.rights & WRITE:
                 write = f"{ident}_write"
                 lines.extend((
-                    f"_Static_assert(_Generic(&(({tag} *)0)->{field}, {c_type} *: 1, default: 0),",
+                    f"_Static_assert(_Generic(&(({tag} *)0)->{field}, {pointer}: 1, default: 0),",
                     f'               "native member must be writable: {label}");',
                     f"static void *{write}(void *p)",
                     "{",
@@ -221,9 +235,10 @@ def location_c(schema, prefix, capacity, *, storage, scope_slots, registers=None
                     "}",
                 ))
             child_id = child.id if child else 0
+            stride = f"sizeof({c_type})" if member.extent else "0"
             members.append(f"    {{UINT32_C({member.id}), UINT32_C({child_id}), "
                            f"BVM_LOCATION_{member.representation.name}, {member.rights}, "
-                           f"{ident}_read, {write}}},")
+                           f"{read}, {write}, {member.extent}, {stride}}},")
         lines.extend((f"static const struct bvm_location_member {table}[] = {{", *members, "};"))
         types.append(f"    {{UINT32_C({typ.id}), sizeof({tag}), {len(members)}, {table}}},")
     lines.extend((f"static const struct bvm_location_type {prefix}_types_of_objects[] = {{", *types, "};"))
@@ -244,6 +259,11 @@ def location_c(schema, prefix, capacity, *, storage, scope_slots, registers=None
 
         lines.extend(lifetime_c(schema, prefix, registers, natives, storage, scope_slots))
         lifetime_field = [f"    .lifetimes = &{prefix}_lifetimes,"]
+    if schema.indexed:
+        indices = storage.array(lines, "uint16_t", f"{prefix}_indices", selections)
+        lines.extend((f"static const struct bvm_index_config {prefix}_indexed = {{",
+                      f"    .indices = {indices}, .capacity = {selections},", "};"))
+        lifetime_field.append(f"    .indexed = &{prefix}_indexed,")
     lines.extend((
         f"static const struct bvm_location_config {prefix}_locations = {{",
         f"    .types = {prefix}_types_of_objects, .type_count = {len(types)},",

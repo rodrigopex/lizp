@@ -109,11 +109,18 @@ static bool valid_storage(const struct bvm_package_storage *storage)
 }
 
 enum { OBJECT_RECORD_SIZE = 10, LOCATION_PREFIX = 7, PATH_STEP_SIZE = 8,
-       OWNED_ORIGIN_SIZE = 3 };
+       OWNED_ORIGIN_SIZE = 3, INDEXED_PATH_SIZE = 3 };
 
-static bool path_before(const uint8_t *a, const uint8_t *b, bool lifetime)
+static size_t place_prefix(bool lifetime, bool indexed)
 {
-    const size_t prefix = LOCATION_PREFIX + (lifetime ? OWNED_ORIGIN_SIZE : 0u);
+    return LOCATION_PREFIX + (lifetime ? OWNED_ORIGIN_SIZE : 0u) +
+           (indexed ? INDEXED_PATH_SIZE : 0u);
+}
+
+static bool path_before(const uint8_t *a, const uint8_t *b, bool lifetime, bool indexed,
+                        uint16_t selection_a, uint16_t selection_b)
+{
+    const size_t prefix = place_prefix(lifetime, indexed);
     if (lifetime && a[7] != b[7]) {
         return a[7] < b[7];
     }
@@ -125,6 +132,9 @@ static bool path_before(const uint8_t *a, const uint8_t *b, bool lifetime)
     if (lifetime && bvm_read_u16(a + 8) != bvm_read_u16(b + 8)) {
         return bvm_read_u16(a + 8) < bvm_read_u16(b + 8);
     }
+    if (selection_a != selection_b) {
+        return selection_a < selection_b;
+    }
     for (size_t i = 0; i < a[6] && i < b[6]; ++i) {
         const uint32_t x = bvm_read_u32(a + prefix + PATH_STEP_SIZE * i);
         const uint32_t y = bvm_read_u32(b + prefix + PATH_STEP_SIZE * i);
@@ -135,7 +145,7 @@ static bool path_before(const uint8_t *a, const uint8_t *b, bool lifetime)
     return a[6] < b[6];
 }
 
-static bool frame_lifetime(const uint8_t *p, size_t left)
+static bool frame_lifetime(const uint8_t *p, size_t left, bool indexed)
 {
     if (left < BVM_LIFETIME_HEADER) {
         return false;
@@ -144,6 +154,7 @@ static bool frame_lifetime(const uint8_t *p, size_t left)
                                bvm_read_u16(p + 4), bvm_read_u16(p + 6)};
     const size_t widths[] = {BVM_ENTER_RECORD, BVM_DEFAULT_RECORD, BVM_OBJECT_CALL_RECORD,
                              BVM_OBJECT_OPERAND};
+    const size_t size = left;
     left -= BVM_LIFETIME_HEADER;
     for (size_t i = 0; i < sizeof(counts) / sizeof(counts[0]); ++i) {
         if (counts[i] > left / widths[i]) {
@@ -151,7 +162,9 @@ static bool frame_lifetime(const uint8_t *p, size_t left)
         }
         left -= (size_t)counts[i] * widths[i];
     }
-    if (left != 0u) {
+    /* The v6 trailer starts with a u32 payload length. This reader recognizes
+     * no extension kinds, so only the zero-length form is accepted. */
+    if (indexed ? left != 4u || bvm_read_u32(p + (size - left)) != 0u : left != 0u) {
         return false;
     }
     const uint8_t *row = bvm_call_records(p);
@@ -174,7 +187,7 @@ static bool frame_lifetime(const uint8_t *p, size_t left)
 }
 
 static bool frame_locations(struct bvm_verified_package *view, const uint8_t *p, size_t left,
-                             uint8_t scalar_count, bool lifetime)
+                             uint8_t scalar_count, bool lifetime, bool indexed)
 {
     if (left < 3u || (!lifetime && p[0] == 0u) || p[0] > UINT8_MAX - scalar_count ||
         p[0] > (left - 3u) / OBJECT_RECORD_SIZE) {
@@ -195,16 +208,42 @@ static bool frame_locations(struct bvm_verified_package *view, const uint8_t *p,
     }
     left -= 2u;
     p += 2u;
+    const uint8_t *selections = NULL;
+    size_t lifetime_size = 0u;
+    const size_t place_count = view->private_location_count;
+    if (indexed) {
+        if (left < 4u) {
+            return false;
+        }
+        const uint32_t place_bytes = bvm_read_u32(p);
+        p += 4u;
+        left -= 4u;
+        if (place_bytes > left || place_count > (left - (size_t)place_bytes) / 2u) {
+            return false;
+        }
+        selections = p + (size_t)place_bytes;
+        lifetime_size = left - (size_t)place_bytes - 2u * place_count;
+        left = (size_t)place_bytes;
+    }
     const uint8_t *previous = NULL;
-    const size_t prefix = LOCATION_PREFIX + (lifetime ? OWNED_ORIGIN_SIZE : 0u);
-    for (size_t i = 0; i < view->private_location_count; ++i) {
+    uint16_t previous_selection = 0u;
+    const size_t prefix = place_prefix(lifetime, indexed);
+    for (size_t i = 0; i < place_count; ++i) {
+        const uint16_t selection = indexed ? bvm_read_u16(selections + 2u * i) : 0u;
         if (left < prefix || bvm_read_u32(p) == 0u || p[4] > BVM_LOCATION_U16 ||
             (!lifetime && p[4] == BVM_LOCATION_OBJECT) ||
-            p[5] == 0u || p[5] > BVM_LOCATION_RW ||
+            p[5] > BVM_LOCATION_RW ||
             (p[6] == 0u && p[4] != BVM_LOCATION_OBJECT) || p[6] > BVM_LOCATION_MAX_DEPTH ||
             p[6] > (left - prefix) / PATH_STEP_SIZE ||
             (lifetime && (p[7] > 2u || (p[7] == 0u && bvm_read_u16(p + 8) != 0u))) ||
-            (previous != NULL && !path_before(previous, p, lifetime))) {
+            (previous != NULL && !path_before(previous, p, lifetime, indexed, previous_selection, selection))) {
+            return false;
+        }
+        const uint8_t array_step = indexed ? p[10] : 0u;
+        const uint16_t extent = indexed ? bvm_read_u16(p + 11u) : 0u;
+        if ((selection == 0u ? array_step != 0u || extent != 0u
+                             : array_step == 0u || array_step > p[6] || extent == 0u) ||
+            (p[5] == 0u && (selection == 0u || array_step != p[6]))) {
             return false;
         }
         for (size_t j = 0; j < p[6]; ++j) {
@@ -216,14 +255,22 @@ static bool frame_locations(struct bvm_verified_package *view, const uint8_t *p,
         }
         const size_t width = prefix + PATH_STEP_SIZE * p[6];
         previous = p;
+        previous_selection = selection;
         p += width;
         left -= width;
     }
     if (!lifetime) {
         return left == 0u;
     }
+    if (indexed) {
+        if (left != 0u) {
+            return false;
+        }
+        p += 2u * place_count;
+        left = lifetime_size;
+    }
     view->private_lifetime_wire = p;
-    return frame_lifetime(p, left);
+    return frame_lifetime(p, left, indexed);
 }
 
 static enum bvm_package_admission frame_package(struct bvm_verified_package *view,
@@ -311,7 +358,8 @@ static enum bvm_package_admission frame_package(struct bvm_verified_package *vie
     *locations_size = metadata_end - pos;
     if (typed_version >= BVM_PACKAGE_LOCATIONS_VERSION
         ? !frame_locations(view, *locations, *locations_size, first_argc,
-                            typed_version == BVM_PACKAGE_LIFETIME_VERSION) : pos != metadata_end) {
+                            typed_version >= BVM_PACKAGE_LIFETIME_VERSION,
+                            typed_version == BVM_PACKAGE_INDEXED_VERSION) : pos != metadata_end) {
         return BVM_PACKAGE_FORMAT;
     }
     view->private_bytes = bytes;
@@ -532,6 +580,7 @@ static bool resolve_location(const struct bvm_location_config *config, const uin
     uint32_t type_id = id;
     uint8_t rights = BVM_LOCATION_RW;
     const bool lifetime = config->lifetimes != NULL;
+    const bool indexed = config->indexed != NULL;
     if (!lifetime || p[7] == 0u) {
         while (root < config->object_count && config->objects[root].authority_id != id) {
             ++root;
@@ -558,7 +607,8 @@ static bool resolve_location(const struct bvm_location_config *config, const uin
     struct bvm_location_plan place = {
         .private_depth = p[6], .private_object = (uint16_t)root, .private_rights = p[5],
     };
-    const size_t prefix = LOCATION_PREFIX + (lifetime ? OWNED_ORIGIN_SIZE : 0u);
+    const size_t array_step = indexed ? p[10] : 0u;
+    const size_t prefix = place_prefix(lifetime, indexed);
     for (size_t i = 0; i < p[6]; ++i) {
         const uint8_t *step = p + prefix + PATH_STEP_SIZE * i;
         const struct bvm_location_type *type = bvm_location_find_type(config, type_id);
@@ -566,14 +616,15 @@ static bool resolve_location(const struct bvm_location_config *config, const uin
             find_member(type, bvm_read_u32(step));
         const uint8_t repr = i + 1u == p[6] ? p[4] : BVM_LOCATION_OBJECT;
         if (member == NULL || member->representation != repr ||
-            member->child_type_id != bvm_read_u32(step + 4u)) {
+            member->child_type_id != bvm_read_u32(step + 4u) ||
+            member->extent != (i + 1u == array_step ? bvm_read_u16(p + 11u) : 0u)) {
             return false;
         }
         place.private_path[i] = member;
         rights &= member->rights;
         type_id = member->child_type_id;
     }
-    if ((p[5] & rights) != p[5]) {
+    if (rights == 0u || (p[5] & rights) != p[5]) {
         return false;
     }
     *out = place;
@@ -598,13 +649,18 @@ static enum bvm_package_admission bind_locations(struct bvm_verified_package *vi
     if (view->private_location_count > config->capacity) {
         return BVM_PACKAGE_LOCATION_CAPACITY;
     }
-    p += 2u;
+    p += config->indexed == NULL ? 2u : 6u;
     struct bvm_location_plan *plans = config->banks[bank];
     for (size_t i = 0; i < view->private_location_count; ++i) {
+        if (config->indexed != NULL &&
+            bvm_place_selection(config, view->private_lifetime_wire,
+                                view->private_location_count, i) > config->indexed->capacity) {
+            return BVM_PACKAGE_LOCATION_CAPACITY;
+        }
         if (!resolve_location(config, p, &plans[i])) {
             return BVM_PACKAGE_CAPABILITY;
         }
-        p += LOCATION_PREFIX + (config->lifetimes != NULL ? OWNED_ORIGIN_SIZE : 0u) +
+        p += place_prefix(config->lifetimes != NULL, config->indexed != NULL) +
              PATH_STEP_SIZE * p[6];
     }
     view->private_locations = plans;
@@ -623,7 +679,17 @@ static bool valid_lifetime_plans(const struct bvm_verified_package *view)
     for (size_t i = 0; i < bvm_read_u16(wire); ++i) {
         const uint8_t *row = bvm_enter_record(wire, i);
         const size_t dest = bvm_read_u16(row), src = bvm_read_u16(row + 2);
-        if (dest >= count || places[dest].private_depth != 0u ||
+        if (dest >= count) {
+            return false;
+        }
+        const struct bvm_location_plan *place = &places[dest];
+        if (bvm_place_selection(config, wire, count, dest) != 0u) {
+            if (place->private_path[place->private_depth - 1u]->extent == 0u || src != UINT16_MAX) {
+                return false;
+            }
+            continue;
+        }
+        if (place->private_depth != 0u ||
             (places[dest].private_rights & BVM_LOCATION_WRITE) == 0u) {
             return false;
         }
@@ -647,6 +713,7 @@ static bool valid_lifetime_plans(const struct bvm_verified_package *view)
         const struct bvm_owned_register *reg = bvm_place_register(config, &places[dest]);
         const uint8_t repr = bvm_place_repr(&places[dest]);
         if (reg == NULL || !reg->persistent || repr == BVM_LOCATION_OBJECT ||
+            bvm_place_selection(config, wire, count, dest) != 0u ||
             (places[dest].private_rights & BVM_LOCATION_WRITE) == 0u ||
             !bvm_place_value_fits(repr, bvm_read_u32(row + 2))) {
             return false;

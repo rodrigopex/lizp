@@ -66,6 +66,30 @@ static inline uint8_t bvm_place_repr(const struct bvm_location_plan *place)
            place->private_path[place->private_depth - 1u]->representation;
 }
 
+/* v6 keeps ordinal-to-cell mapping in the immutable wire, not in either
+ * resolved bank. The dense table immediately precedes the lifetime header. */
+static inline uint16_t bvm_place_selection(const struct bvm_location_config *config,
+                                            const uint8_t *wire, size_t places, size_t place)
+{
+    return config->indexed == NULL ? 0u : bvm_read_u16(wire - 2u * (places - place));
+}
+
+/* Selection must name this exact array, not just a lane or element type. */
+static inline bool bvm_same_array(const struct bvm_location_plan *binding,
+                                  const struct bvm_location_plan *place)
+{
+    if (binding->private_object != place->private_object ||
+        binding->private_depth > place->private_depth) {
+        return false;
+    }
+    for (size_t i = 0; i < binding->private_depth; ++i) {
+        if (binding->private_path[i] != place->private_path[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Returns NULL for a borrowed root. The place is already resolved. */
 static inline const struct bvm_owned_register *bvm_place_register(
     const struct bvm_location_config *config, const struct bvm_location_plan *place)

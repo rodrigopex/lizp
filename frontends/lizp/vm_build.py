@@ -12,12 +12,15 @@ from .native_build import (
     Manifest, ManifestError, NativeDescriptor, Output, _c_literal_types, _c_type, _declaration_include, _symbol,
     _uint, generate_c, read_source, write_outputs,
 )
-from .options import ARENA_LIMIT, LOCATION_LIMIT, MEMORY_LIMIT, OWNED_LIMIT, SCOPE_LIMIT, VM_LIMITS as LIMITS, VM_OPTIONS, vm_limits
+from .options import (
+    ARENA_LIMIT, LOCATION_LIMIT, MEMORY_LIMIT, OWNED_LIMIT, SCOPE_LIMIT, SELECTION_LIMIT, VM_LIMITS as LIMITS, VM_OPTIONS,
+    vm_limits,
+)
 from .ir import Scalar
 from .package import CompiledPackage
 from .reader import Diagnostic, ListNode, Literal, Span, Symbol, read
 from .native_locations import LoanParameter, LocationSchema, location_c
-from .native_lifetimes import parse_registers, require_registers
+from .native_lifetimes import parse_registers, require_registers, scope_capacity
 from .vm_memory import MemoryPlan, PrivateArrays, memory_c
 
 def machine_name(node):
@@ -87,6 +90,8 @@ def machine_requirements(compiled: CompiledPackage, *, compact=False) -> dict[st
             requirements[SCOPE_LIMIT] = report.scope_depth
     if report.location_slots is not None:
         requirements[LOCATION_LIMIT] = report.location_slots
+    if report.selection_slots is not None:
+        requirements[SELECTION_LIMIT] = report.selection_slots
     return requirements
 
 
@@ -110,7 +115,7 @@ class Machine:
     def scope_slots(self):
         if SCOPE_LIMIT in self.limits:
             return self.limits[SCOPE_LIMIT]
-        return sum(local for local, _ in self.registers.values())
+        return scope_capacity(self.registers, self.limits.get(SELECTION_LIMIT, 0))
 
     @property
     def package_version(self):
@@ -217,6 +222,7 @@ def read_machine(path, tier="builtins", *, trait_path=None, behavior_source=None
             inferred[key] = max(inferred.get(key, 0), value)
     registers = parse_registers(fields.get(OWNED_LIMIT), trait.locations)
     lifetime = trait.locations is not None and trait.locations.lifetime
+    indexed = trait.locations is not None and trait.locations.indexed
     if lifetime:
         if planned and OWNED_LIMIT not in fields:
             for _, package in workloads:
@@ -230,16 +236,18 @@ def read_machine(path, tier="builtins", *, trait_path=None, behavior_source=None
     limits = {}
     if LOCATION_LIMIT in fields and trait.locations is None:
         raise Diagnostic(f"{LOCATION_LIMIT} requires a native-location trait", fields[LOCATION_LIMIT].span)
+    if SELECTION_LIMIT in fields and not indexed:
+        raise Diagnostic(f"{SELECTION_LIMIT} requires a package v6 trait", fields[SELECTION_LIMIT].span)
     for key, (maximum, minimum) in vm_limits(
             trait.typed, len(manifest.entries[0].args),
-            len(trait.locations.objects) if trait.locations else 0, lifetime).items():
+            len(trait.locations.objects) if trait.locations else 0, lifetime, indexed).items():
         if key in fields:
             limits[key] = _uint(fields[key], maximum, key, minimum)
         elif planned and cap is not None and not sealed and not compact and key == ":binding-slots":
             limits[key] = len(manifest.natives)
         elif key in inferred:
             limits[key] = inferred[key]
-        elif planned and key != ":fuel":
+        elif key == SELECTION_LIMIT or (planned and key != ":fuel"):
             limits[key] = minimum
         else:
             raise Diagnostic(f"empty VM requires explicit {key}", vm.span)
@@ -250,6 +258,8 @@ def read_machine(path, tier="builtins", *, trait_path=None, behavior_source=None
         limits[ARENA_LIMIT] = inferred[ARENA_LIMIT]
         if lifetime:
             limits[SCOPE_LIMIT] = inferred[SCOPE_LIMIT]
+    else:
+        scope_capacity(registers, limits.get(SELECTION_LIMIT, 0), fields.get(SELECTION_LIMIT, vm).span)
     memory = None
     if planned:
         runtime_limits = limits.copy()
@@ -311,6 +321,8 @@ def machine_resources(machine):
                 "typed_object_bytes": "target sizeof per provisioned object",
                 "object_native_count": sum(bool(row.native.object_args) for row in machine.manifest.natives),
             }
+            if machine.locations.indexed:
+                data["native_lifetimes"]["selection_slots"] = machine.limits[SELECTION_LIMIT]
             if machine.preload is not None:
                 data["native_lifetimes"]["preload"] = {
                     "registers": [{"type_id": typ, "local": local, "persistent": persistent}
@@ -347,6 +359,8 @@ def machine_resources(machine):
             "known_workloads": [{"behavior": name, "requirements": needs}
                                 for name, needs in machine.memory.workloads],
         }
+        if SELECTION_LIMIT in l:
+            data["memory"]["private_components"]["selection_uint16_cells"] = l[SELECTION_LIMIT]
     return data
 
 
@@ -479,7 +493,8 @@ enum bvm_status {prefix}_run(void);
     if machine.locations:
         location_lines = location_c(machine.locations, prefix, l[LOCATION_LIMIT], storage=storage,
                                     scope_slots=machine.scope_slots, registers=machine.registers, natives=tuple(
-                                        row.native for row in machine.manifest.natives))
+                                        row.native for row in machine.manifest.natives),
+                                    selections=l.get(SELECTION_LIMIT, 0))
         sleep_field = f",\n    .locations = &{prefix}_locations"
     alignment = ""
     actual = l

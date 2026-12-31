@@ -244,6 +244,30 @@ do not make objects stack values. See the
 [language rules](../../spec/lizp-machine-contract-v4.md#behavior-rules)
 and [replacement sample](../../samples/host/native_lifetimes/README.md).
 
+### Indexed native arrays
+
+On a `:package-version 6` trait, add `:extent N` to a native member to
+describe a fixed embedded array of the declared scalar or record type.
+Use `(aref (field sample history) index)` to read an element and `setf`
+to write it. The `u32` index is evaluated once and checked before any
+array access or assignment right-hand side. `u16` fields and elements
+still check narrowing. A value-producing assignment does not reread its
+destination, so a v6 `:rights write` member works as a destination.
+
+A record element can be borrowed for a `let` body, selected directly for
+a typed synchronous native call, or named via `with-slots`:
+
+```lisp
+(with-slots (duty (maximum limit)) (aref (field output channels) index)
+  (if (> value maximum) (setf duty maximum) (setf duty value)))
+```
+
+The alias inherits rights and cannot escape. Binding checks bounds even if
+the body never accesses the element. Planned machines infer selection
+capacity from their known workload. The [public v5 contract](../../spec/lizp-machine-contract-v5.md)
+and [runnable sample](../../samples/host/indexed_locations/README.md)
+show fixed and inferred storage and separate replacement compilation.
+
 ## Compile a replacement against a public machine contract
 
 The trait path already compiles without C headers, but it does not constrain

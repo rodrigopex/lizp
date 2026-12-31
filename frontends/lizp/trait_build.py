@@ -2,7 +2,8 @@
 
 from dataclasses import dataclass, replace
 from tools.bvm_package import (
-    LOCATION_PACKAGE_VERSION, LIFETIME_PACKAGE_VERSION, SleepContract, TYPED_PACKAGE_VERSION,
+    INDEXED_PACKAGE_VERSION, LOCATION_PACKAGE_VERSION, LIFETIME_PACKAGE_VERSION,
+    SleepContract, TYPED_PACKAGE_VERSION,
     validate_sleep_contract,
 )
 
@@ -141,11 +142,13 @@ def read_trait(path):
     parameters = _parameter_option(form, fields)
     typed = parameters == ":args"
     lifetime = ":package-version" in fields
+    indexed = False
     if lifetime:
-        _uint(fields[":package-version"], LIFETIME_PACKAGE_VERSION, ":package-version",
-              LIFETIME_PACKAGE_VERSION)
+        version = _uint(fields[":package-version"], INDEXED_PACKAGE_VERSION, ":package-version",
+                        LIFETIME_PACKAGE_VERSION)
+        indexed = version == INDEXED_PACKAGE_VERSION
         if not typed:
-            raise Diagnostic("package v5 requires :args", fields[":package-version"].span)
+            raise Diagnostic(f"package v{version} requires :args", fields[":package-version"].span)
     if typed and ":msleep" in fields:
         raise Diagnostic("typed machine traits do not support :msleep", fields[":msleep"].span)
     structures = [node for node in natives if head(node) == "native-struct"]
@@ -154,7 +157,8 @@ def read_trait(path):
     if structures or lifetime:
         if not typed:
             raise Diagnostic("native structures require :args", structures[0].span)
-        locations, scalar_args = parse_schema(structures, scalar_args, public=False, lifetime=lifetime)
+        locations, scalar_args = parse_schema(structures, scalar_args, public=False,
+                                              lifetime=lifetime, indexed=indexed)
     contract = trait_binding_forms(form.span, fields[":id"], scalar_args, fields[":result"],
                                    typed=typed)
     for native in natives:
@@ -283,7 +287,9 @@ def _read_behaviors(source):
             version = fields[":package-version"]
             if (not isinstance(version, Literal) or type(version.value) is not int or
                     version.value not in PACKAGE_VERSIONS):
-                raise Diagnostic(":package-version requires integer literal 1, 2, 3, 4 or 5", version.span)
+                supported = ", ".join(map(str, PACKAGE_VERSIONS))
+                raise Diagnostic(f":package-version requires one of these integer literals: {supported}",
+                                 version.span)
         _name(fields[":requires"], "required trait")
         if parameters == ":input":
             _name(fields[":input"], "input binding")
@@ -337,7 +343,7 @@ def _compile_behavior(source, trait, text, constants, prelude, row, tier, requir
                          fields.get(":package-version", form).span)
     if version == 2 and trait.sleep is None:
         raise Diagnostic("package v2 requires an msleep-enabled trait", form.span)
-    if trait.locations is not None or version in (LOCATION_PACKAGE_VERSION, LIFETIME_PACKAGE_VERSION):
+    if trait.locations is not None or version >= LOCATION_PACKAGE_VERSION:
         if trait.locations is None or version != trait.package_version or parameters != ":args":
             expected = trait.package_version if trait.locations else version
             raise Diagnostic(f"package v{expected} requires a native-location trait and matching :args",

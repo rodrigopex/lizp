@@ -179,6 +179,21 @@ Use the generated typed invocation or provision with
 compilation, static capacities and the matched Cortex-M3 resource comparison.
 Prior package formats and raw ISA v0 remain unchanged.
 
+### Indexed native locations
+
+[Package v6](spec/package-v6.md) adds opt-in fixed arrays of native
+scalars or records. `aref` checks the full `u32` index at binding before
+access. Ordinary `LOAD` and `STORE` use the checked selection; generic
+`ENTER` and `LEAVE` start and release it. Releasing a selection never
+clears caller memory. `with-slots` binds record member places, including
+renamed fields, with their inherited rights. Typed synchronous calls
+can consume selected records without pointers on the operand stack.
+
+[Machine contract v5](spec/lizp-machine-contract-v5.md) publishes array
+shapes and selection capacity without exposing C offsets, sizes or
+addresses. See the [two-layout sample](samples/host/indexed_locations/README.md)
+for an independent replacement and automatic planned storage.
+
 ## Language, encoding and admission
 
 The [language reference](frontends/lizp/README.md#evaluation-and-typing)

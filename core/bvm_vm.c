@@ -8,7 +8,7 @@ struct span {
     size_t size;
 };
 
-enum { WRITABLE_SPANS = 11 };
+enum { WRITABLE_SPANS = 12 };
 
 #if defined(BVM_FLAT_ADDRESS_SPACE) && BVM_FLAT_ADDRESS_SPACE
 /* The port guarantees byte-linear uintptr_t values. Subtract the smaller
@@ -42,6 +42,13 @@ static bool overlaps(struct span a, struct span b)
 }
 #endif
 
+static struct span selection_span(const struct bvm_location_config *locations)
+{
+    const struct bvm_index_config *indexed = locations == NULL ? NULL : locations->indexed;
+    return indexed == NULL ? (struct span){0} :
+           (struct span){indexed->indices, (size_t)indexed->capacity * sizeof(*indexed->indices)};
+}
+
 static void writable_spans(const struct bvm_vm *vm, const struct bvm_vm_config *config,
                            const struct bvm_vm_workspace *workspace,
                            struct span spans[WRITABLE_SPANS])
@@ -67,6 +74,7 @@ static void writable_spans(const struct bvm_vm *vm, const struct bvm_vm_config *
                              workspace == NULL ? 0u : workspace->size};
     spans[10] = (struct span){workspace == NULL ? NULL : workspace->lock,
                               workspace == NULL ? 0u : workspace->lock_size};
+    spans[11] = selection_span(locations);
 }
 
 static struct bvm_package_authority vm_authority(const struct bvm_vm_config *config)
@@ -138,6 +146,9 @@ static bool overlaps_authority(struct span span, const struct bvm_vm_config *con
             overlaps(span, (struct span){l->objects, (size_t)l->object_count * sizeof(*l->objects)})) {
             return true;
         }
+        if (l->indexed != NULL && overlaps(span, (struct span){l->indexed, sizeof(*l->indexed)})) {
+            return true;
+        }
         for (size_t i = 0; i < l->type_count; ++i) {
             const struct bvm_location_type *t = &l->types[i];
             if (overlaps(span, (struct span){t->members, (size_t)t->member_count * sizeof(*t->members)})) {
@@ -187,12 +198,27 @@ static bool valid_locations(const struct bvm_location_config *l, uint8_t scalar_
         const struct bvm_location_type *t = &l->types[i];
         for (size_t j = 0; j < t->member_count; ++j) {
             const struct bvm_location_member *m = &t->members[j];
+            const bool read = (m->rights & BVM_LOCATION_READ) != 0u;
+            const bool write = (m->rights & BVM_LOCATION_WRITE) != 0u;
             if (m->id == 0u || (j != 0u && m->id <= t->members[j - 1u].id) ||
-                (m->rights != BVM_LOCATION_READ && m->rights != BVM_LOCATION_RW) ||
-                m->read == NULL || ((m->rights == BVM_LOCATION_RW) != (m->write != NULL)) ||
-                m->representation > BVM_LOCATION_U16 ||
-                (m->representation == BVM_LOCATION_OBJECT
-                 ? bvm_location_find_type(l, m->child_type_id) == NULL : m->child_type_id != 0u)) {
+                m->rights == 0u || m->rights > BVM_LOCATION_RW ||
+                (l->indexed == NULL && (!read || m->extent != 0u)) ||
+                read != (m->read != NULL) || write != (m->write != NULL) ||
+                m->representation > BVM_LOCATION_U16) {
+                return false;
+            }
+            const struct bvm_location_type *child = m->representation == BVM_LOCATION_OBJECT ?
+                bvm_location_find_type(l, m->child_type_id) : NULL;
+            if (m->representation == BVM_LOCATION_OBJECT ? child == NULL : m->child_type_id != 0u) {
+                return false;
+            }
+            if (m->extent != 0u) {
+                const size_t sizes[] = {0u, sizeof(bool), sizeof(int32_t), sizeof(uint32_t), sizeof(uint16_t)};
+                const size_t size = child == NULL ? sizes[m->representation] : child->size;
+                if (m->stride != size || m->extent > t->size / size) {
+                    return false;
+                }
+            } else if (m->stride != 0u) {
                 return false;
             }
         }
@@ -309,7 +335,10 @@ static bool valid_config(const struct bvm_vm *vm, const struct bvm_vm_config *co
     const struct bvm_location_config *l = config->locations;
     if ((profile != 0u) != (l != NULL) ||
         (l != NULL && (!typed || !valid_locations(l, sig.argc) ||
-         (profile == BVM_PACKAGE_LIFETIME_VERSION) != (l->lifetimes != NULL) ||
+         (profile >= BVM_PACKAGE_LIFETIME_VERSION) != (l->lifetimes != NULL) ||
+         (profile == BVM_PACKAGE_INDEXED_VERSION) != (l->indexed != NULL) ||
+         (l->indexed != NULL &&
+          !count_fits(l->indexed->capacity, sizeof(*l->indexed->indices), l->indexed->indices)) ||
          (l->lifetimes != NULL && !valid_lifetimes(config))))) {
         return false;
     }
@@ -417,6 +446,7 @@ static uint8_t machine_version(const struct bvm_vm_config *config, bool typed)
 {
     const struct bvm_location_config *l = config == NULL ? NULL : config->locations;
     return l == NULL ? (typed ? BVM_PACKAGE_TYPED_VERSION : 0u) :
+           l->indexed != NULL ? BVM_PACKAGE_INDEXED_VERSION :
            l->lifetimes == NULL ? BVM_PACKAGE_LOCATIONS_VERSION : BVM_PACKAGE_LIFETIME_VERSION;
 }
 
@@ -551,6 +581,12 @@ struct bvm_vm_load_result bvm_vm_init_lifetimes(
     return init(vm, config, initial, true, BVM_PACKAGE_LIFETIME_VERSION, NULL);
 }
 
+struct bvm_vm_load_result bvm_vm_init_indexed(
+    struct bvm_vm *vm, const struct bvm_vm_config *config, const struct bvm_behavior_image *initial)
+{
+    return init(vm, config, initial, true, BVM_PACKAGE_INDEXED_VERSION, NULL);
+}
+
 static struct bvm_vm_load_result init_generated(struct bvm_vm *vm, const struct bvm_vm_workspace *workspace)
 {
     if (vm == NULL || vm->private_provision == NULL ||
@@ -558,9 +594,8 @@ static struct bvm_vm_load_result init_generated(struct bvm_vm *vm, const struct 
         return (struct bvm_vm_load_result){BVM_ERR_ARGUMENT, BVM_PACKAGE_ACCEPT};
     }
     const struct bvm_vm_config *config = vm->private_provision->config;
-    const struct bvm_location_config *l = config == NULL ? NULL : config->locations;
-    const uint8_t profile = l == NULL ? 0u : (l->lifetimes == NULL ? BVM_PACKAGE_LOCATIONS_VERSION :
-                                             BVM_PACKAGE_LIFETIME_VERSION);
+    const uint8_t version = machine_version(config, vm->private_typed);
+    const uint8_t profile = version >= BVM_PACKAGE_LOCATIONS_VERSION ? version : 0u;
     return init(vm, config, vm->private_provision->initial, vm->private_typed, profile, workspace);
 }
 

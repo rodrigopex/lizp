@@ -125,7 +125,8 @@ def location_policy(contract):
     return p.LocationPolicy(
         tuple(obj.wire for obj in schema.objects),
         {typ.id: {member.id: p.MemberGrant(
-            member.rights, member.representation, schema.types[member.child].id if member.child else 0)
+            member.rights, member.representation, schema.types[member.child].id if member.child else 0,
+            member.extent)
             for member in typ.members.values()} for typ in schema.types.values()},
         contract.limits[":location-slots"][0])
 

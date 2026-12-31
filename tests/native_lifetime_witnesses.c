@@ -60,7 +60,7 @@ void test_native_lifetime_witnesses(const struct bvm_behavior_image *image,
                                     const struct bvm_behavior_image *reject)
 {
     const struct bvm_location_member member = {
-        1, 0, BVM_LOCATION_U16, BVM_LOCATION_RW, read_number, write_number,
+        1, 0, BVM_LOCATION_U16, BVM_LOCATION_RW, read_number, write_number, 0, 0,
     };
     const struct bvm_location_type type = {1, sizeof(struct value), 1, &member};
     const struct bvm_owned_register backing[] = {

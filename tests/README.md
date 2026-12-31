@@ -65,6 +65,18 @@ cmake --build build/host --target bvm_native_lifetimes_sample
 ctest --test-dir build/host --output-on-failure -R 'native_lifetime'
 ```
 
+The [indexed location sample](../samples/host/indexed_locations/README.md)
+replays one independently compiled v6 replacement on two C layouts and
+a planned machine. It checks scalar and record selections, inherited
+rights, assignment results, bounds and narrowing faults, state on
+rejection, and independent C/Python admission on malformed metadata and
+bytecode. The compiler tests also check the generated C array witnesses:
+
+```sh
+cmake --build build/host --target bvm_indexed_fixed_0 bvm_indexed_fixed_1 bvm_indexed_planned_0 bvm_indexed_witness
+ctest --test-dir build/host --output-on-failure -R 'indexed_locations'
+```
+
 The [planned memory sample](../samples/host/memory/README.md) checks the public
 transition API, shared scratch ownership, safe rejection, destructive
 admission and preload recovery. The focused tests also run a typed v5
@@ -86,6 +98,11 @@ a new output directory:
 python3 -B tests/cortex_m3_lifetimes/run.py build/baseline build/memory-m3 \
   --memory --prefix "$HOME/.local/zephyr-sdk-1.0.1/gnu/arm-zephyr-eabi/bin/arm-zephyr-eabi-"
 ```
+
+Use `--indexed` instead of `--memory` with the extracted pre-v6 baseline
+to compare matched fixed v5 images, then run the v6 replacement in fixed
+original/revised layouts and with planned backing. The output retains
+ELFs, maps, stack-usage files, packages and canary measurements.
 
 For `lizp_lsp` and `lizp_lsp_composition`, configure with
 `-DBVM_LSP_PYTHON=/path/to/venv/bin/python3`, using an environment with the

@@ -7,6 +7,9 @@ machine uses the [v3 location contract](lizp-machine-contract-v3.md), with
 path, preload, C struct/member spelling, C function, offsets, storage
 addresses or byte sizes. It is data, not a macro program.
 
+For explicit indexed array grants and selection limits, see
+[contract v5](lizp-machine-contract-v5.md).
+
 Select this profile in firmware by adding `:package-version 5` to the
 `vm-trait`, alongside its typed `:args` and at least one `native-struct`.
 The behavior can state the version explicitly or inherit it from the trait.

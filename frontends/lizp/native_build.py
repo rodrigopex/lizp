@@ -881,6 +881,8 @@ def _report_json(compiled) -> bytes:
     if report.location_slots is not None:
         data["location_slots"] = report.location_slots
         data["object_arguments"] = report.object_arguments
+    if report.selection_slots is not None:
+        data["selection_slots"] = report.selection_slots
     if report.scope_depth is not None:
         data["native_lifetimes"] = {
             "registers": [{"type_id": typ, "local": local, "persistent": persistent}

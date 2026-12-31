@@ -42,6 +42,7 @@ class ResourceReport:
     enter_plans: int = 0
     object_call_sites: int = 0
     persistent_defaults: int = 0
+    selection_slots: int | None = None
 
 
 @dataclass(frozen=True)
@@ -198,12 +199,13 @@ def emit_package(behavior: Behavior, *, package_version: int = 1,
     """Emit deterministic bytes and resources; v1 remains the unchanged default."""
     if type(behavior) is not Behavior:
         raise TypeError("behavior must be an ir.Behavior")
-    lifetime = package_version == bvm_package.LIFETIME_PACKAGE_VERSION
+    indexed = package_version == bvm_package.INDEXED_PACKAGE_VERSION
+    lifetime = package_version == bvm_package.LIFETIME_PACKAGE_VERSION or indexed
     mapped = package_version == bvm_package.LOCATION_PACKAGE_VERSION or lifetime
     typed = package_version == bvm_package.TYPED_PACKAGE_VERSION or mapped
     if type(package_version) is not int or package_version not in (
             1, 2, bvm_package.TYPED_PACKAGE_VERSION, bvm_package.LOCATION_PACKAGE_VERSION,
-            bvm_package.LIFETIME_PACKAGE_VERSION):
+            bvm_package.LIFETIME_PACKAGE_VERSION, bvm_package.INDEXED_PACKAGE_VERSION):
         raise ValueError("unsupported package version")
     if not lifetime and mapped != bool(objects):
         raise ValueError("object signature is required for v4 and forbidden in older packages")
@@ -290,12 +292,13 @@ def emit_package(behavior: Behavior, *, package_version: int = 1,
                 right = bvm_package.READ if instruction.op is Op.LOAD else bvm_package.WRITE
                 add(place, right)
             if lifetime and isinstance(place, Enter):
-                add(place.destination, bvm_package.WRITE)
+                add(place.destination, 0 if place.destination.selection else bvm_package.WRITE)
                 if place.source is not None:
                     add(place.source, bvm_package.READ)
                 root = place.destination
-                local_counts[root.authority_id] = max(local_counts.get(root.authority_id, 0),
-                                                       root.index + 1)
+                if not root.selection:
+                    local_counts[root.authority_id] = max(local_counts.get(root.authority_id, 0),
+                                                           root.index + 1)
             if lifetime and isinstance(place, ObjectCall):
                 for obj, arg in zip(place.places, place.native.object_args):
                     add(obj, arg.rights)
@@ -322,10 +325,10 @@ def emit_package(behavior: Behavior, *, package_version: int = 1,
         defaults = tuple(sorted((ordinals[place] - len(slots), cell.bits)
                                 for place, cell in behavior.native_defaults))
         plans = bvm_package.LifetimePlans(tuple(enter_rows), defaults, call_rows)
-    section = bvm_package.location_section(objects, places, lifetime=plans) if mapped else b""
+    section = bvm_package.location_section(objects, places, lifetime=plans, indexed=indexed) if mapped else b""
     if mapped:
         framed_objects, _, _ = bvm_package.location_records(section, len(slots), argument_cells,
-                                                             lifetime=lifetime)
+                                                             lifetime=lifetime, indexed=indexed)
         root_ids = {p.authority_id for p in framed_objects}
         if (any(p.position >= argument_cells + len(objects) for p in framed_objects) or
                 len(root_ids) != len(objects) or
@@ -348,6 +351,7 @@ def emit_package(behavior: Behavior, *, package_version: int = 1,
                 code, slot_types, tuple(native_contracts), entry.id, profile, signature,
                 sleep=sleep if package_version == 2 else None, typed=typed,
                 location_rights=tuple(places[p] if p.representation else 0 for p in ordered_places),
+                places=tuple(ordered_places),
                 lifetime=plans)
         except bvm_package.AnalysisError as exc:
             if package_version != 1 and exc.offset is not None:
@@ -402,5 +406,6 @@ def emit_package(behavior: Behavior, *, package_version: int = 1,
         sleep_calls * sleep.max_call_ms if package_version == 2 else 0,
         argument_cells if typed else None, len(places) if mapped else None, len(objects),
         register_counts, behavior.scope_depth if lifetime else None,
-        len(enter_rows), len(call_rows), len(behavior.native_defaults))
+        len(enter_rows), len(call_rows), len(behavior.native_defaults),
+        behavior.selection_slots if indexed else None)
     return CompiledPackage(data, report)
