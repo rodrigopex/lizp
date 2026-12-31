@@ -2,6 +2,8 @@
 from dataclasses import dataclass
 from enum import Enum, IntEnum, auto
 
+from tools.bvm_package import Place
+
 from .reader import Diagnostic, Span
 from .scalar import Cell as Cell, Scalar as Scalar
 
@@ -48,7 +50,7 @@ class Op(Enum):
 @dataclass(frozen=True)
 class Instruction:
     op: Op
-    operand: Cell | Native | int | None
+    operand: Cell | Native | Place | int | None
     span: Span
     inlined_from: tuple[Span, ...] = ()
 

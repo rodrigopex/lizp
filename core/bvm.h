@@ -29,7 +29,9 @@ enum bvm_status {
     BVM_ERR_NO_RESULT,
     BVM_ERR_RESULT_TYPE,
     BVM_ERR_INPUT_TYPE,
-    BVM_ERR_INPUT_COUNT
+    BVM_ERR_INPUT_COUNT,
+    BVM_ERR_LOAN_OVERLAP,
+    BVM_ERR_LOCATION_RANGE
 };
 
 struct bvm_native_stack;

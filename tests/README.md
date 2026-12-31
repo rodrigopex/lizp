@@ -44,6 +44,17 @@ cmake --build build/host --target bvm_typed_machine_sample bvm_typed_tick_test
 ctest --test-dir build/host --output-on-failure -R 'typed_machine'
 ```
 
+The [native location sample](../samples/host/native_locations/README.md)
+compiles one independent package v4 replacement and runs it on two C
+layouts with different offsets. It tests C/Python admission parity,
+permission and type mismatches, failed replacement preserving live state,
+borrow preflight, fault recovery, and C witness type/alignment diagnostics:
+
+```sh
+cmake --build build/host --target bvm_native_locations_0 bvm_native_locations_1
+ctest --test-dir build/host --output-on-failure -R 'native_location'
+```
+
 For `lizp_lsp` and `lizp_lsp_composition`, configure with
 `-DBVM_LSP_PYTHON=/path/to/venv/bin/python3`, using an environment with the
 [server dependencies](../frontends/lizp/lsp/requirements.txt). Without

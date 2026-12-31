@@ -12,6 +12,18 @@ static bool has_fallthrough(uint8_t op)
     return op != BVM_OP_JMP && op != BVM_OP_HALT;
 }
 
+static bool slot_permitted(const struct bvm_verified_package *view, size_t slot,
+                           size_t read_only, bool store)
+{
+    if (slot < view->private_slot_count) {
+        return !store || slot >= read_only;
+    }
+    const size_t ordinal = slot - view->private_slot_count;
+    const uint8_t right = store ? BVM_LOCATION_WRITE : BVM_LOCATION_READ;
+    return ordinal < view->private_location_count &&
+           (view->private_locations[ordinal].private_rights & right) != 0u;
+}
+
 static enum bvm_package_admission decode_all(const struct bvm_verified_package *view,
                                               size_t scratch_size)
 {
@@ -30,8 +42,7 @@ static enum bvm_package_admission decode_all(const struct bvm_verified_package *
             const uint8_t *operand = entry.code + pc + 1u;
             if ((op == BVM_OP_PUSH && !bvm_cell_valid(operand[0], bvm_read_u32(operand + 1))) ||
                 ((op == BVM_OP_LOAD || op == BVM_OP_STORE) &&
-                 bvm_read_u16(operand) >= view->private_slot_count) ||
-                (op == BVM_OP_STORE && bvm_read_u16(operand) < read_only) ||
+                 !slot_permitted(view, bvm_read_u16(operand), read_only, op == BVM_OP_STORE)) ||
                 (op == BVM_OP_NATIVE && bvm_read_u16(operand) >= view->private_import_count)) {
                 return BVM_PACKAGE_CODE;
             }
@@ -206,14 +217,14 @@ static enum bvm_package_admission transfer(const struct bvm_verified_package *vi
             return BVM_PACKAGE_STACK_CLAIM;
         }
         pushed_type = insn[0] == BVM_OP_PUSH ? insn[1] :
-                      view->private_slots[(size_t)bvm_read_u16(insn + 1) * BVM_PACKAGE_SLOT_SIZE];
+                      bvm_package_slot_type(view, bvm_read_u16(insn + 1));
         work->top[(*depth)++] = pushed_type;
         break;
     case BVM_OP_STORE:
     case BVM_OP_JZ:
     case BVM_OP_DROP: {
         const uint8_t popped_type = insn[0] == (uint8_t)BVM_OP_STORE ?
-            view->private_slots[(size_t)bvm_read_u16(insn + 1) * BVM_PACKAGE_SLOT_SIZE] :
+            bvm_package_slot_type(view, bvm_read_u16(insn + 1)) :
             (uint8_t)BVM_LITERAL_BOOL;
         if (*depth == 0u || (insn[0] != BVM_OP_DROP && work->top[*depth - 1u] != popped_type)) {
             return BVM_PACKAGE_STACK_SHAPE;

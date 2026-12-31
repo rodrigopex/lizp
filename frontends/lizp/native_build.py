@@ -484,7 +484,7 @@ def parse_binding_forms(text, forms, *, infer_default=False, infer_native_ids=Fa
 
 def _source_signatures(manifest: Manifest[NativeGrant], source: str, tier: str,
                        source_name: str = "source.lizp", *, forms=None, sleep_native=None,
-                       argument_slots=False):
+                       argument_slots=False, locations=None, object_names=()):
     if (recorder := _facts.active()) is not None:
         for descriptor in manifest.natives:
             recorder.native(descriptor)
@@ -495,7 +495,8 @@ def _source_signatures(manifest: Manifest[NativeGrant], source: str, tier: str,
     interface = FixtureInterface(
         manifest.behavior, manifest.interface_id,
         tuple(EntryBinding(e.name, e.id, e.profile) for e in manifest.entries)
-        or (EntryBinding(None, 0, Profile.THREAD),), sleep_native, argument_slots)
+        or (EntryBinding(None, 0, Profile.THREAD),), sleep_native, argument_slots,
+        locations, object_names)
     try:
         lower = lower_sources if forms is None else lower_forms
         lowered = lower({source_name: source if forms is None else forms},
@@ -852,6 +853,9 @@ def _report_json(compiled) -> bytes:
     }
     if report.argument_cells is not None:
         data["argument_cells"] = report.argument_cells
+    if report.location_slots is not None:
+        data["location_slots"] = report.location_slots
+        data["object_arguments"] = report.object_arguments
     if report.sleep is not None:
         data["msleep"] = {
             "sleep_native_id": report.sleep.sleep_native_id,

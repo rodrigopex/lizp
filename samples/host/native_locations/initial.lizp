@@ -1,0 +1,13 @@
+(import std)
+
+(behavior factory :requires native-measurements
+  :args ((src (const measurement)) (delta u32) (dst measurement) (mirror (const metrics)) (flag bool))
+  (defvar visits 0 :type u32)
+  (setf visits (+ visits 1))
+  (let ((from (field src current))
+        (out (field dst current)))
+    (setf (field out enabled) flag)
+    (setf (field out offset) (field from offset))
+    (setf (field out sequence) visits)
+    (setf (field out count) (+ (field from count) delta))
+    (probe.check (+ (field mirror count) (field out count)))))

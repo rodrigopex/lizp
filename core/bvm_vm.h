@@ -2,6 +2,7 @@
 #define BVM_VM_H
 
 #include "bvm_package.h"
+#include "bvm_locations.h"
 
 /* Borrowed package bytes, not an execution instance or update transport. */
 struct bvm_behavior_image {
@@ -34,6 +35,8 @@ struct bvm_vm_config {
      * and platform qualification before calling init, even without a preload.
      * The resolved descriptor's user must be this exact immutable object. */
     const struct bvm_msleep_config *msleep;
+    /* v4 only; config.signature is the scalar projection of the call. */
+    const struct bvm_location_config *locations;
 };
 
 struct bvm_vm;
@@ -82,6 +85,9 @@ struct bvm_vm_load_result bvm_vm_init(struct bvm_vm *vm, const struct bvm_vm_con
  * lifecycle rules as bvm_vm_init. Use bvm_init for generated objects. */
 struct bvm_vm_load_result bvm_vm_init_typed(struct bvm_vm *vm, const struct bvm_vm_config *config,
                                             const struct bvm_behavior_image *initial);
+/* Caller-provisioned v4 only. Requires .locations and no .msleep. */
+struct bvm_vm_load_result bvm_vm_init_locations(
+    struct bvm_vm *vm, const struct bvm_vm_config *config, const struct bvm_behavior_image *initial);
 /* Generated objects only. Selects the generated provisioning, including its mode.
  * Call deinit before reinitializing. Provisioning survives deinit; runtime
  * state does not. Caller serializes this call with all other VM operations. */
@@ -135,5 +141,30 @@ enum bvm_status bvm_vm_pop_u32(struct bvm_vm *vm, uint32_t *value);
 enum bvm_status bvm_vm_invoke(struct bvm_vm *vm, enum bvm_call_context context,
                               struct bvm_signature signature, const uint32_t *args,
                               uint32_t *result);
+
+/* v4 only. The scalar projection follows bvm_vm_invoke. Objects appear in
+ * increasing parameter position, with exact type ID and rights. Loaned C
+ * objects must be initialized, aligned, live, of the declared effective type,
+ * and stable through return. Writable loans must be disjoint from all other
+ * loans; read-only loans may coincide. The caller serializes access, including
+ * from other VMs/native code. Object spans must be disjoint from VM backing,
+ * provisioning, retained package bytes and call frame/result storage.
+ * These overlaps are rejected with BVM_ERR_LOAN_OVERLAP before execution.
+ * The caller remains responsible for effective types, extents and any
+ * storage behind opaque native user pointers. No object
+ * pointer is kept in the instance, plan or a cell. On fault, no result is
+ * published; preceding writes are not undone. */
+enum bvm_status bvm_vm_invoke_locations(
+    struct bvm_vm *vm, enum bvm_call_context context, struct bvm_signature signature,
+    const uint32_t *args, const struct bvm_object_loan *objects, uint8_t object_count,
+    uint32_t *result);
+
+/* Generated wrappers pass the caller's actual output for overlap preflight.
+ * As above, but result must point to bool, int32_t or uint32_t according
+ * to the exact signature, or be NULL for void, rather than a raw cell. */
+enum bvm_status bvm_vm_invoke_locations_typed(
+    struct bvm_vm *vm, enum bvm_call_context context, struct bvm_signature signature,
+    const uint32_t *args, const struct bvm_object_loan *objects, uint8_t object_count,
+    void *result);
 
 #endif

@@ -4,6 +4,8 @@ from dataclasses import dataclass, replace
 from enum import Enum, auto
 from typing import Mapping
 
+from tools.bvm_package import MAX_LOCATION_DEPTH, Place, READ, Representation, WRITE
+
 from . import facts as _facts
 from . import static_eval
 from .ir import (
@@ -113,6 +115,19 @@ class _Binding:
     type: _Type
     span: Span
     read_only: bool = False
+
+
+@dataclass(frozen=True)
+class _Selection:
+    place: Place
+    child: str | None
+    rights: int
+
+
+@dataclass(frozen=True)
+class _Borrow:
+    selection: _Selection
+    span: Span
 
 
 @dataclass
@@ -264,7 +279,8 @@ class _Compiler:
     def __init__(self, scope, interface, warnings, constants):
         self.scope = scope
         self.interface = interface
-        self.package_label = "package v3" if interface.argument_slots else "package v1"
+        self.package_label = ("package v4" if interface.locations else
+                              "package v3" if interface.argument_slots else "package v1")
         self.warnings = warnings
         self.constants: Mapping[str, static_eval.ConstantExport] = constants
         self.state: dict[str, _Binding] = {}
@@ -289,6 +305,8 @@ class _Compiler:
                 if len(decl.items) < 3:
                     raise Diagnostic(f"malformed {op} declaration", decl.span)
                 name = _decl_name(decl.items[1], decl.span)
+                if self.interface.locations and op == "defun" and name == "field":
+                    raise Diagnostic("field is a reserved native location form", decl.items[1].span)
                 if name in names:
                     raise Diagnostic(f"duplicate behavior declaration: {name}",
                                      _span(decl.items[1], decl.span))
@@ -339,9 +357,13 @@ class _Compiler:
         for routine in self.functions.values():
             self._check_routine(routine, routine.span)
         entries, imports = [], {}
+        roots = {node.name: _Borrow(
+            _Selection(Place(param.wire.authority_id, (), Representation.OBJECT),
+                       param.type_name, param.wire.rights), node.span)
+                 for node, param in self.interface.object_names}
         for binding in sorted(self.interface.entries, key=lambda e: e.id):
             routine = routines[binding.name]
-            self._check_routine(routine, routine.span)
+            self._check_routine(routine, routine.span, roots)
             emitter = _Emitter(self, binding)
             entries.append(emitter.entry(routine))
             imports.update(emitter.imports)
@@ -373,13 +395,13 @@ class _Compiler:
         self.slots.append(Slot(cell, name, span))
         return len(self.slots) - 1
 
-    def _check_routine(self, routine, span):
+    def _check_routine(self, routine, span, roots=None):
         if routine.body is not None:
             return
         if routine.active:
             raise Diagnostic("recursive defun calls are not supported", span)
         routine.active = True
-        env = ChainMap({b.name: b for b in routine.params}, self.state)
+        env = ChainMap({**(roots or {}), **{b.name: b for b in routine.params}}, self.state)
         expr = self._seq(routine.forms, env, routine.span, routine.annotation is None, False)
         if routine.annotation is not _INFER:
             expr.type.require(frozenset((routine.annotation,)), expr.span)
@@ -409,6 +431,52 @@ class _Compiler:
             return _Expr("discard", _fixed(None), expr.span, (expr,))
         return expr
 
+    def _select(self, node, env, span, *, required=False):
+        if self.interface.locations is None:
+            return None
+        members, origin = [], node
+        while head(origin) == "field":
+            if len(origin.items) != 3:
+                raise Diagnostic("expected (field object member)", _span(origin, span))
+            members.append(origin.items[2])
+            if len(members) > MAX_LOCATION_DEPTH:
+                raise Diagnostic(f"field path exceeds depth {MAX_LOCATION_DEPTH}", _span(node, span))
+            origin = origin.items[1]
+        name = (origin.name if isinstance(origin, Symbol) else
+                origin.identity if isinstance(origin, Fresh) else None)
+        borrow = env.get(name)
+        if not isinstance(borrow, _Borrow):
+            if required or members:
+                raise Diagnostic("field origin must be a borrowed object or lexical alias",
+                                 _span(origin, span))
+            return None
+        _record_local(origin, borrow)
+        selection = borrow.selection
+        for member_node in reversed(members):
+            where = _span(member_node, span)
+            if selection.child is None:
+                raise Diagnostic("scalar field cannot have a member", where)
+            typ = self.interface.locations.types[selection.child]
+            member = typ.members.get(member_node.name) if isinstance(member_node, Symbol) else None
+            if member is None:
+                raise Diagnostic(f"unknown member of {selection.child}", where)
+            path = selection.place.path
+            if len(path) == MAX_LOCATION_DEPTH:
+                raise Diagnostic(f"field path exceeds depth {MAX_LOCATION_DEPTH}", where)
+            child_id = self.interface.locations.types[member.child].id if member.child else 0
+            place = Place(selection.place.authority_id, (*path, (member.id, child_id)),
+                          member.representation)
+            selection = _Selection(place, member.child, selection.rights & member.rights)
+        return selection
+
+    @staticmethod
+    def _read_place(selection, span):
+        if selection.child is not None:
+            raise Diagnostic("borrowed objects are not scalar values; select a field", span)
+        assert selection.rights & READ
+        typ = Scalar[selection.place.representation.scalar_type.name]
+        return _Expr("load-place", _fixed(typ), span, data=selection.place)
+
     def _expression(self, node, env, discard, initializer, span):
         if isinstance(node, Literal):
             choices = literal_types(node.value)
@@ -422,8 +490,11 @@ class _Compiler:
             if initializer and name in self.state_names and name not in env:
                 raise Diagnostic("state reads are not allowed in a persistent initializer", span)
             if name in env:
-                _record_local(node, env[name])
-                return _Expr("load", env[name].type, span, data=env[name])
+                binding = env[name]
+                _record_local(node, binding)
+                if isinstance(binding, _Borrow):
+                    raise Diagnostic("borrowed objects are not scalar values; select a field", span)
+                return _Expr("load", binding.type, span, data=binding)
             if isinstance(name, FreshIdentity):
                 raise Diagnostic("unbound fresh identifier", span)
             key = builtin(name)
@@ -451,12 +522,16 @@ class _Compiler:
 
         if op is None:
             raise Diagnostic("expected scalar expression or named call", span)
+        if op == "field" and self.interface.locations is not None:
+            if initializer:
+                raise Diagnostic("field access is not allowed in a persistent initializer", span)
+            return self._read_place(self._select(node, env, span, required=True), span)
         if op == "progn":
             return self._seq(args, env, span, discard, initializer)
         if op == "let":
             if not args or not isinstance(args[0], ListNode):
                 raise Diagnostic("expected (let ((name initializer) ...) body ...)", span)
-            bindings, values = {}, []
+            bindings, stored, values = {}, [], []
             for row in args[0].items:
                 row_span = _span(row, span)
                 if not isinstance(row, ListNode) or len(row.items) != 2:
@@ -465,17 +540,35 @@ class _Compiler:
                 name_span = _span(row.items[0], row_span)
                 if name in bindings:
                     raise Diagnostic("duplicate let binding", name_span)
-                value = child(row.items[1])
+                selection = (None if initializer else self._select(row.items[1], env, row_span))
+                if selection is not None and selection.child is not None:
+                    bindings[name] = _Borrow(selection, name_span)
+                    continue
+                value = (self._read_place(selection, _span(row.items[1], row_span))
+                         if selection is not None else child(row.items[1]))
                 value.type.require(_SCALARS, value.span)
                 value.type.default()  # fixed at declaration, not by subsequent reads
-                bindings[name] = _Binding(name, value.type, name_span)
+                binding = _Binding(name, value.type, name_span)
+                bindings[name] = binding
+                stored.append(binding)
                 values.append(value)
             body = self._seq(args[1:], env.new_child(bindings), span, discard, initializer)
-            return _Expr("let", body.type, span, (*values, body), tuple(bindings.values()))
+            return _Expr("let", body.type, span, (*values, body), tuple(stored))
         if op == "setf":
             arity(2)
             if initializer:
                 raise Diagnostic("assignment is not allowed in a persistent initializer", span)
+            if self.interface.locations is not None and head(args[0]) == "field":
+                target = _span(args[0], span)
+                selection = self._select(args[0], env, span, required=True)
+                if selection.child is not None:
+                    raise Diagnostic("cannot assign to a borrowed aggregate", target)
+                if not selection.rights & WRITE:
+                    raise Diagnostic("cannot store through a read-only native field path", target)
+                typ = Scalar[selection.place.representation.scalar_type.name]
+                value = child(args[1])
+                value.type.require(frozenset((typ,)), value.span)
+                return _Expr("store-place", _fixed(typ), span, (value,), (selection.place, target))
             name = _local_name(args[0], span)
             target_span = _span(args[0], span)
             if name not in env:
@@ -484,6 +577,8 @@ class _Compiler:
                 raise Diagnostic("unknown assignment target", target_span)
             binding = env[name]
             _record_local(args[0], binding)
+            if isinstance(binding, _Borrow):
+                raise Diagnostic("cannot rebind a borrowed object", target_span)
             if binding.read_only:
                 raise Diagnostic(f"cannot assign to read-only machine argument: {name}", target_span)
             value = child(args[1])
@@ -562,7 +657,8 @@ class _Compiler:
             self._finish(child)
         expr.concrete = typ = expr.type.concrete(expr.span)
         op, args = expr.op, expr.args
-        expr.pure = op not in ("load", "setf", "native", "inline") and all(a.pure for a in args)
+        expr.pure = op not in ("load", "setf", "load-place", "store-place", "native", "inline") and all(
+            a.pure for a in args)
         if op == "literal":
             expr.known = literal(expr.data, expr.span, expected=typ).value
         elif op == "constant":
@@ -680,6 +776,13 @@ class _Emitter:
                 self._emit(Op.DROP, span)
         elif op == "load":
             self._emit(Op.LOAD, span, self._index(expr.data, locals_))
+        elif op == "load-place":
+            self._emit(Op.LOAD, span, expr.data)
+        elif op == "store-place":
+            self._expr(args[0], locals_)
+            place, target = expr.data
+            self._emit(Op.STORE, target, place)
+            self._emit(Op.LOAD, target, place)
         elif op == "setf":
             self._expr(args[0], locals_)
             binding, target_span = expr.data
@@ -831,8 +934,9 @@ def _lower_files(files, fixtures, interfaces, tier, limits):
             ids.add(entry.id)
             names.add(entry.name)
     behaviors, warnings, defined = [], [], set()
+    reserved = RESERVED_NAMES | {"field"} if any(row.locations for row in interfaces) else RESERVED_NAMES
     for filename, source_forms in files:
-        expander = Expander(tier, limits, reserved=RESERVED_NAMES, allow_qualified_macros=False)
+        expander = Expander(tier, limits, reserved=reserved, allow_qualified_macros=False)
         # Keep the original syntax and placement: expansion can neither turn
         # an initializer into a valid scalar nor produce a shared declaration.
         declarations, forms = split_behavior_constants(

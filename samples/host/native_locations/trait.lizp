@@ -1,0 +1,13 @@
+(vm-trait native-measurements :id 9401
+  :args ((const measurement :id 100) u32 (mut measurement :id 200) (const metrics :id 300) bool)
+  :result u32 :libraries (std)
+  (native-struct measurement :id 10 :c-struct measurement
+    (member current :id 1 :type metrics :rights read-write :c-member current)
+    (member reference :id 2 :type metrics :rights read :c-member reference))
+  (native-struct metrics :id 20 :c-struct metrics
+    (member count :id 1 :type u16 :rights read-write :c-member count)
+    (member enabled :id 2 :type bool :rights read-write :c-member enabled)
+    (member offset :id 3 :type i32 :rights read-write :c-member offset)
+    (member sequence :id 4 :type u32 :rights read-write :c-member sequence))
+  (defnative probe.check :id 17 :args (u32) :returns u32
+    :c-function probe_check :binding frame :effects nonblocking))

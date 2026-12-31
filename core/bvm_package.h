@@ -22,7 +22,8 @@ enum bvm_package_admission {
     BVM_PACKAGE_PROFILE,
     BVM_PACKAGE_STACK_SHAPE,
     BVM_PACKAGE_STACK_CLAIM,
-    BVM_PACKAGE_FUEL_CLAIM
+    BVM_PACKAGE_FUEL_CLAIM,
+    BVM_PACKAGE_LOCATION_CAPACITY
 };
 
 enum bvm_package_profile {
@@ -114,6 +115,8 @@ struct bvm_verified_package {
     uint16_t private_entry_count;
     uint16_t private_slot_count;
     uint16_t private_import_count;
+    uint16_t private_location_count;
+    const struct bvm_location_plan *private_locations;
 };
 
 struct bvm_package_instance {

@@ -409,6 +409,51 @@ if(BUILD_TESTING)
              frontends.lizp.tests.test_typed_machine)
     set_tests_properties(lizp_typed_machine PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
 
+    set(location_source "${PROJECT_SOURCE_DIR}/samples/host/native_locations")
+    set(location_generated "${PROJECT_BINARY_DIR}/generated/native_locations")
+    set(location_c "${location_generated}/bvm_machine_native_sample.c")
+    set(location_h "${location_generated}/bvm_machine_native_sample.h")
+    set(location_contract "${location_generated}/machine-contract.lizp")
+    set(location_access "${location_generated}/lz_vms.h")
+    add_custom_command(
+        OUTPUT "${location_c}" "${location_h}" "${location_contract}" "${location_access}"
+               "${location_generated}/vm_resources.json"
+        COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tools/lizpc"
+                "${location_source}/machine.lizp" --emit vm --declarations board_api.h
+                --trait "${location_source}/trait.lizp" --behavior-source "${location_source}/initial.lizp"
+                --export-machine-contract --out-dir "${location_generated}"
+        COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tools/lizpc"
+                "${location_source}/machine.lizp" --emit vm-access --out-dir "${location_generated}"
+        DEPENDS "${location_source}/machine.lizp" "${location_source}/trait.lizp"
+                "${location_source}/initial.lizp" ${BVM_LIZPC_DEPENDS}
+        VERBATIM)
+    add_custom_target(bvm_native_locations_codegen DEPENDS
+                      "${location_c}" "${location_h}" "${location_contract}" "${location_access}")
+    foreach(layout IN ITEMS 0 1)
+        set(target "bvm_native_locations_${layout}")
+        add_executable(${target} "${location_source}/main.c" "${location_c}")
+        add_dependencies(${target} bvm_native_locations_codegen)
+        target_include_directories(${target} PRIVATE libraries/std "${location_source}" "${location_generated}")
+        target_compile_definitions(${target} PRIVATE BOARD_LAYOUT_B=${layout})
+        target_link_libraries(${target} PRIVATE bvm)
+        target_compile_options(${target} PRIVATE ${bvm_strict_prototype_flags} ${bvm_sanitizer_flags})
+    endforeach()
+    add_test(NAME native_locations_replacement COMMAND "${Python3_EXECUTABLE}" -B -m
+             samples.host.native_locations.run "$<TARGET_FILE:bvm_native_locations_0>"
+             "$<TARGET_FILE:bvm_native_locations_1>" "${location_contract}"
+             "${PROJECT_BINARY_DIR}/native-locations-sample")
+    set_tests_properties(native_locations_replacement PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+    add_test(NAME lizp_native_locations COMMAND "${Python3_EXECUTABLE}" -B -m unittest
+             frontends.lizp.tests.test_native_locations)
+    set_tests_properties(lizp_native_locations PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        add_test(NAME native_location_witnesses COMMAND "${Python3_EXECUTABLE}" -B
+                 "${PROJECT_SOURCE_DIR}/tests/test_location_witnesses.py" "${CMAKE_C_COMPILER}"
+                 "${location_c}" "${location_generated}" "${location_source}/board_api.h"
+                 "${PROJECT_SOURCE_DIR}/core" "${PROJECT_SOURCE_DIR}/libraries/std"
+                 "${PROJECT_BINARY_DIR}/native-locations-sample")
+    endif()
+
     set(tick_source "${PROJECT_SOURCE_DIR}/tests/fixtures/typed_machine")
     set(tick_generated "${typed_generated}/tick")
     set(tick_c "${tick_generated}/bvm_machine_tick.c")

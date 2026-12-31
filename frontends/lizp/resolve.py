@@ -1,12 +1,15 @@
 """File scopes and explicitly supplied scalar bindings."""
 from dataclasses import dataclass
-from typing import Iterable
+from typing import Iterable, TYPE_CHECKING
 
 from . import facts as _facts
 from .ir import Cell, Effects, Native, Profile, Scalar
 from .macros import head
 from .reader import Diagnostic, ListNode, Span, Symbol, SYMBOL, read
 from .scalar import ARITHMETIC, COMPARISONS, INTEGER_TYPES, LIMIT_VALUES, SCALAR_NAMES
+
+if TYPE_CHECKING:
+    from .native_locations import LocationSchema, LoanParameter
 
 
 @dataclass(frozen=True)
@@ -29,6 +32,8 @@ class FixtureInterface:
     entries: tuple[EntryBinding, ...]
     sleep_native: Native | None = None
     argument_slots: bool = False
+    locations: "LocationSchema | None" = None
+    object_names: "tuple[tuple[Symbol, LoanParameter], ...]" = ()
 
 
 INTRINSIC_PREFIX = "lizp.scalar."
