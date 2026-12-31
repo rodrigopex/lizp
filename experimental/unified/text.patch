@@ -1,0 +1,16 @@
+--- a/core/bvm_package.c
++++ b/core/bvm_package.c
+@@ -110,1 +110,1 @@
+-    static const uint8_t magic[] = {0x42, 0x56, 0x4d, 0x47};
++    static const uint8_t magic[] = {0x42, 0x56, 0x4d, 0x46};
+@@ -160,1 +160,4 @@
+-    *imports = bytes + pos;
++    if (pos == metadata_end || bytes[pos] >= metadata_end - pos ||
++        !validate_text(bytes + pos)) return BVM_PACKAGE_FORMAT;
++    pos += 1u + bytes[pos];
++    *imports = bytes + pos;
+@@ -297,1 +300,3 @@
+-    bvm_sha256_update(&hash, view->private_slots, view->private_slot_count * PLACE_WIDTH);
++    const size_t places = view->private_slot_count * PLACE_WIDTH;
++    bvm_sha256_update(&hash, view->private_slots, places);
++    bvm_sha256_update(&hash, view->private_slots + places, 1u + view->private_slots[places]);

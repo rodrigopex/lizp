@@ -1,0 +1,8 @@
+(vm-trait transfer
+  :args ((source (const sensor-sample))
+         (destination sensor-sample)
+         (increment u32))
+  :returns u32
+  :libraries (std)
+  (import "sensor.h"
+    (:struct (sensor-sample sensor_sample))))

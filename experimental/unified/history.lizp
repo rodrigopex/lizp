@@ -1,0 +1,7 @@
+(behavior adjust-history ((src (const sensor-sample))
+                          (dst sensor-sample)
+                          (index u32))
+  :requires transfer
+  (setf (aref (sensor-sample-history dst) (probe.index index))
+        (+ (aref (sensor-sample-history src) index)
+           (sensor-sample-id src))))

@@ -1,0 +1,2 @@
+(behavior alarm :requires monitoring :input raw
+  (progn (alarm.activate 25) 0))

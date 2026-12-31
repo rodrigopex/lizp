@@ -1,0 +1,21 @@
+;; Experimental source. Each behavior ends in a C status (zero means success).
+(behavior pair
+  (let ((first (make-sample 20))
+        (second (make-sample 40))
+        (config (make-calibration 3)))
+    (sensor.calibrate first config input)
+    (sensor.calibrate second config input)))
+
+(behavior select
+  (sensor.calibrate (aref samples input) factory-calibration 2))
+
+(behavior alias
+  (let ((chosen (aref samples (probe.index input))))
+    (sensor.calibrate chosen factory-calibration 1)
+    (sensor.calibrate chosen factory-calibration 2)))
+
+(behavior mixed
+  (let ((local (make-sample 10))
+        (config (make-calibration 1)))
+    (sensor.calibrate (aref samples (probe.index input)) factory-calibration 2)
+    (sensor.calibrate local config 3)))

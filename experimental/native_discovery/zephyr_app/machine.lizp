@@ -1,0 +1,1 @@
+(vm board :implements board :preload inspect)

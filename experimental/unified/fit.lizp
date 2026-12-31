@@ -1,0 +1,8 @@
+(behavior fit ((sample (const sensor-sample))
+               (dst sensor-sample)
+               (input u32))
+  :requires transfer
+  (let ((message (make-string-buffer 8)))
+    (if (format message "%u:%d" input (sensor-sample-temperature sample))
+        (display.text message)
+        0)))

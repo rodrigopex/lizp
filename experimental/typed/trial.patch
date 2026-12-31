@@ -1,0 +1,76 @@
+--- a/core/bvm_internal.h
++++ b/core/bvm_internal.h
+@@ -31,1 +31,2 @@
+-           type == (uint8_t)BVM_LITERAL_U32;
++           type == (uint8_t)BVM_LITERAL_U32 || type == BVM_LITERAL_F32 ||
++           type == BVM_LITERAL_U16;
+@@ -36,1 +37,2 @@
+-    return bvm_type_valid(type) && (type != (uint8_t)BVM_LITERAL_BOOL || bits <= 1u);
++    return bvm_type_valid(type) && (type != BVM_LITERAL_BOOL || bits <= 1u) &&
++           (type != BVM_LITERAL_U16 || bits <= UINT16_MAX);
+--- a/core/bvm_package.c
++++ b/core/bvm_package.c
+@@ -110,1 +110,1 @@
+-    static const uint8_t magic[] = {0x42, 0x56, 0x4d, 0x50};
++    static const uint8_t magic[] = {0x42, 0x56, 0x4d, 0x54};
+@@ -117,1 +117,1 @@
+-    if ((bytes[4] != 1u && !(allow_v2 && bytes[4] == 2u)) || bytes[5] != 0u) {
++    if (allow_v2 || bytes[4] != 1u || bytes[5] != 0u) {
+@@ -240,1 +240,1 @@
+-        0x42, 0x56, 0x4d, 0x2d, 0x49, 0x46, 0x41, 0x43, 0x45, 0x2d, 0x76, 0x31, 0x00,
++        0x42, 0x56, 0x4d, 0x2d, 0x49, 0x46, 0x41, 0x43, 0x45, 0x2d, 0x74, 0x31, 0x00,
+@@ -258,1 +258,2 @@
+-            if (!signature_matches(*machine_signature, wire.signature)) {
++            if (wire.id != 1u || wire.profile != BVM_PROFILE_THREAD ||
++                !signature_matches(*machine_signature, wire.signature)) {
+--- a/core/bvm_vm.c
++++ b/core/bvm_vm.c
+@@ -79,4 +79,3 @@
+-        config->signature.argc != 1u || config->signature.resultc != 1u ||
+-        config->signature.types == NULL ||
+-        config->signature.types[0] != BVM_LITERAL_U32 ||
+-        config->signature.types[1] != BVM_LITERAL_U32 ||
++        config->signature.resultc > 1u || config->msleep != NULL ||
++        (bvm_signature_size(config->signature) && !config->signature.types) ||
++        config->signature.argc > config->stack_capacity ||
+@@ -94,1 +93,4 @@
+-    const struct bvm_package_authority authority = vm_authority(config);
++    for (size_t i = 0; i < bvm_signature_size(config->signature); ++i) {
++        if (!bvm_type_valid(config->signature.types[i])) return false;
++    }
++    const struct bvm_package_authority authority = vm_authority(config);
+@@ -258,1 +260,1 @@
+-    if (type != BVM_LITERAL_U32) {
++    if (type != BVM_LITERAL_U32 || vm->private_config->signature.argc != 1u || vm->private_config->signature.types[0] != type) {
+@@ -315,1 +317,1 @@
+-    if (type != BVM_LITERAL_U32) {
++    if (type != BVM_LITERAL_U32 || vm->private_config->signature.resultc != 1u || vm->private_config->signature.types[vm->private_config->signature.argc] != type) {
+--- a/tools/bvm_package.py
++++ b/tools/bvm_package.py
+@@ -16,1 +16,4 @@
+-class Type(IntEnum):
++MAGIC = b"BVMT"
++
++
++class Type(IntEnum):
+@@ -19,1 +19,3 @@
+-    U32 = 2
++    U32 = 2
++    F32 = 3
++    U16 = 4
+@@ -329,1 +331,1 @@
+-    preimage = bytearray(f"BVM-IFACE-v{package_version}\0".encode("ascii"))
++    preimage = bytearray(f"BVM-IFACE-t{package_version}\0".encode("ascii"))
+@@ -426,1 +428,3 @@
+-            if typ == Type.BOOL and bits > 1:
++            if typ == Type.U16 and bits > 65535:
++                _fail(Outcome.CODE, "noncanonical u16 literal", entry_id, pc)
++            if typ == Type.BOOL and bits > 1:
+@@ -566,1 +570,1 @@
+-    if len(package) < 50 or package[:4] != b"BVMP":
++    if len(package) < 50 or package[:4] != MAGIC:
+@@ -610,1 +614,3 @@
+-        if typ == Type.BOOL and bits > 1:
++        if typ == Type.U16 and bits > 65535:
++            _fail(Outcome.FORMAT, "noncanonical u16 slot initializer")
++        if typ == Type.BOOL and bits > 1:

@@ -1,0 +1,18 @@
+(vm-trait calibration
+  :args ((raw u16) (scale f32) (offset f32))
+  :returns f32
+  :libraries (std std.float))
+
+(vm calibration-vm :implements calibration :preload calibrate
+  :stack-cells 4 :data-cells 3 :binding-slots 4
+  :package-bytes 192 :scratch-bytes 256 :fuel 24)
+
+(vm-trait narrow :args ((value u32)) :returns u16 :libraries (std))
+(vm limiter :implements narrow :preload checked
+  :stack-cells 1 :data-cells 1 :binding-slots 1
+  :package-bytes 128 :scratch-bytes 96 :fuel 8)
+
+(vm-trait guard :args ((enabled bool) (value i32)) :returns void :libraries (trial))
+(vm check :implements guard :preload validate
+  :stack-cells 2 :data-cells 2 :binding-slots 1
+  :package-bytes 128 :scratch-bytes 96 :fuel 8)

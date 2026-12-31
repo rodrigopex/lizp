@@ -1,0 +1,8 @@
+(import "sensor.h"
+  (:function
+    (alarm.activate alarm_activate :effects nonblocking)
+    (sensor.fetch sensor_read :renamed-from sensor.read :effects nonblocking)))
+
+(import std)
+(behavior monitor :requires monitoring :input raw
+  (if (and (sample.valid) (> (sensor.fetch raw) 20)) 1 0))

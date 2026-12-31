@@ -1,0 +1,7 @@
+(import std)
+(behavior accumulate :requires counter :input n
+  (defvar total 0 :type u32)
+  (setf total (+ total n))
+  (trace.value total))
+(behavior replace :requires counter :input n
+  (trace.value (+ n 1)))

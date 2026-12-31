@@ -1,0 +1,22 @@
+{
+  "types": {
+    "struct device": ["opaque"],
+    "enum sensor_status": ["enum", ["SENSOR_OFF", 0], ["SENSOR_READY", 1], ["SENSOR_ERROR", 100]],
+    "struct calibration": ["struct", ["offset", "i16"], ["scale", "u16"]],
+    "struct sensor_sample": ["struct",
+      ["id", "u16"], ["temperature", "i32"], ["humidity", "f32"], ["valid", "bool"],
+      ["status", "enum sensor_status"], ["calibration", "struct calibration"],
+      ["history", ["array", "u16", 8]],
+      ["payload", ["union", ["raw", "u32"], ["coordinates", ["struct", ["x", "u16"], ["y", "u16"]]]]]
+    ]
+  },
+  "symbols": {
+    "alarm_activate": ["function", ["i32"], "void"],
+    "sensor_read": ["function", [["*", "struct sensor_sample"], "u32"], "i32"],
+    "sensor_calibrate": ["function", [["*", "struct sensor_sample"], ["*", ["const", "struct calibration"]], "i32"], "i32"],
+    "sensor_ready": ["function", [["*", ["const", "struct device"]]], "bool"],
+    "current_sample": "struct sensor_sample",
+    "factory_calibration": ["const", "struct calibration"]
+  },
+  "constants": {"SENSOR_COUNT": 8, "SENSOR_LIMIT": 80}
+}

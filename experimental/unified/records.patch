@@ -1,0 +1,42 @@
+--- a/core/bvm.c
++++ b/core/bvm.c
+@@ -235,2 +235,10 @@
+-            if (!vm->args || !vm->code_validated ||
+-                !scope_step(vm->args, op == BVM_OP_ENTER ? plan_id(*operand) : LZ_LEAVE_ID)) {
++            if (!vm->args || !vm->code_validated) return BVM_ERR_DATA;
++            if (op == BVM_OP_ENTER && record_plan(*operand)) {
++                if (!depth) return BVM_ERR_STACK;
++                if (!bind_record(vm->args, *operand, vm->stack[depth - 1u])) {
++                    return BVM_ERR_DATA;
++                }
++                --depth;
++                break;
++            }
++            if (!scope_step(vm->args, op == BVM_OP_ENTER ? plan_id(*operand) : LZ_LEAVE_ID)) {
+--- a/core/bvm_package_flow.c
++++ b/core/bvm_package_flow.c
+@@ -268,1 +268,7 @@
+-    case BVM_OP_ENTER:
++    case BVM_OP_ENTER:
++        if (record_plan(insn[1])) {
++            if (!*depth || work->top[*depth - 1u] != BVM_LITERAL_U32)
++                return BVM_PACKAGE_STACK_SHAPE;
++            --*depth;
++        }
++        break;
+--- a/tools/bvm_package.py
++++ b/tools/bvm_package.py
+@@ -14,1 +14,1 @@
+-from tools.bvm_asm import BY_CODE, BY_NAME
++from tools.bvm_asm import BY_CODE, BY_NAME, SPEC
+@@ -438,1 +438,3 @@
+-        elif op in (2, 3, 5, 6, 7, 10, 11):
++        elif op == 8:
++            arg = code[pc + 1]
++        elif op in (2, 3, 5, 6, 7, 10, 11):
+@@ -504,1 +506,4 @@
+-        if item.op == 1:
++        if item.op == 8 and item.arg in SPEC["record_plans"]:
++            if not stack or stack.pop() != Type.U32:
++                _fail(Outcome.STACK_SHAPE, "invalid record index", entry.id, pc)
++        elif item.op == 1:

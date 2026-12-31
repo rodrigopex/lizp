@@ -1,0 +1,5 @@
+(behavior transfer-id (src dst delta)
+  :requires transfer
+  (let ((out dst))
+    (setf (sensor-sample-id out)
+          (+ (sensor-sample-id src) delta))))

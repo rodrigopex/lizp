@@ -1,0 +1,5 @@
+(vm-trait arithmetic :id 9100 :input u32 :result u32
+  (defnative math.add :id 1 :args (u32 u32) :returns u32
+    :effects inline-safe :binding frame :c-function bvm_std_u32_add)
+  (defnative math.mul :id 2 :args (u32 u32) :returns u32
+    :effects inline-safe :binding frame :c-function bvm_std_u32_mul))

@@ -1,0 +1,3 @@
+(behavior adjusted ((sample u16) (gain f32) (bias f32))
+  :requires calibration
+  (* (+ (f32 sample) bias) gain))

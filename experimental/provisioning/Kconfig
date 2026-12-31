@@ -1,0 +1,16 @@
+mainmenu "Lizp machine provisioning trial"
+
+source "Kconfig.zephyr"
+
+config LIZP_AUTO_INIT
+	bool "Initialize machines at APPLICATION unless explicitly deferred"
+
+config LIZP_INIT_PRIORITY
+	int "Default machine initialization priority"
+	range 0 999
+	default 70
+	depends on LIZP_AUTO_INIT
+
+config LIZP_TEST_BAD_PRELOAD
+	bool "Inject an incompatible initial package on the probe"
+	depends on LIZP_AUTO_INIT

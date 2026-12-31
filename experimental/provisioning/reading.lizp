@@ -1,0 +1,3 @@
+(vm-trait reading :id 9102 :input u32 :result u32
+  (defnative sample.id :id 1 :args () :returns u32
+    :effects nonblocking :binding frame :c-function sample_id))

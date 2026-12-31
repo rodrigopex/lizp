@@ -28,6 +28,8 @@ share/python-wheels/
 .installed.cfg
 *.egg
 MANIFEST
+# On case-insensitive filesystems the packaging rule also matches this study.
+!/experimental/manifest/
 
 # PyInstaller
 #   Usually these files are written by a python script from a template

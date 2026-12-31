@@ -1,0 +1,36 @@
+;; Research input, not lizpc syntax. Only the "reserved" build honors overrides.
+(defctype sample (struct :c-name "struct sample" (humidity u32)))
+(defctype calibration (struct :c-name "struct calibration" (offset u32)))
+(defctype packet (struct :c-name "struct packet" (sequence u32) (bytes (array 1020 u8))))
+(vm reserved :registers ((sample 3)))
+
+;; Each constructor initializes the first field and zeroes the rest.
+(behavior measure
+  (let ((a (make-sample input)) (b (make-sample 4)) (c (make-calibration 3)))
+    (+ (sample-humidity a) (+ (sample-humidity b) (calibration-offset c)))))
+
+(behavior tune
+  (let ((base (make-calibration input)) (delta (make-calibration 5)))
+    (let ((s (make-sample 7)))
+      (+ (sample-humidity s) (+ (calibration-offset base) (calibration-offset delta))))))
+
+(behavior transmit
+  (let ((p (make-packet input)) (s (make-sample 8)))
+    (+ (packet-sequence p) (sample-humidity s))))
+
+;; Disjoint scopes reuse one slot, even across types in a union bank.
+(behavior reuse
+  (let ((s (make-sample 1))) (sample-humidity s))
+  (let ((c (make-calibration 2))) (calibration-offset c))
+  (let ((s (make-sample input))) (sample-humidity s)))
+
+;; Compile these after freezing the machine. Never count them when sizing it.
+(replacement three
+  (let ((a (make-sample input)) (b (make-sample 10)) (c (make-sample 20)))
+    (+ (sample-humidity a) (+ (sample-humidity b) (sample-humidity c)))))
+
+(replacement four
+  (let ((a (make-sample input)) (b (make-sample 10))
+        (c (make-sample 20)) (d (make-sample 30)))
+    (+ (+ (sample-humidity a) (sample-humidity b))
+       (+ (sample-humidity c) (sample-humidity d)))))

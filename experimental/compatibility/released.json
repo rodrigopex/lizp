@@ -1,0 +1,10 @@
+{
+  "interface": 9801,
+  "contracts": {
+    "10": ["sample.valid:read:bool", "", "bool", "nonblocking"],
+    "15": ["sample.id:read:u16", "", "u32", "nonblocking"],
+    "20": ["sensor.read:celsius", "u32", "u32", "nonblocking"],
+    "30": ["sample.history:read:u16[8]", "u32", "u32", "nonblocking"],
+    "40": ["sample.history:write-first:u16", "u32", "u32", "nonblocking"]
+  }
+}

@@ -1,0 +1,5 @@
+(behavior notice ((sample (const sensor-sample))
+                  (dst sensor-sample)
+                  (input u32))
+  :requires transfer
+  (display.text "Alarme: 100% ~a C"))

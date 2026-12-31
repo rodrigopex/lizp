@@ -1,0 +1,78 @@
+--- a/core/bvm_package.c
++++ b/core/bvm_package.c
+@@ -110,1 +110,1 @@
+-    static const uint8_t magic[] = {0x42, 0x56, 0x4d, 0x54};
++    static const uint8_t magic[] = {0x42, 0x56, 0x4d, 0x41};
+@@ -240,1 +240,1 @@
+-        0x42, 0x56, 0x4d, 0x2d, 0x49, 0x46, 0x41, 0x43, 0x45, 0x2d, 0x74, 0x31, 0x00,
++        0x42, 0x56, 0x4d, 0x2d, 0x49, 0x46, 0x41, 0x43, 0x45, 0x2d, 0x61, 0x31, 0x00,
+@@ -504,2 +504,3 @@
+-    if (argc != 0u && !staged) {
+-        memcpy(execution.stack, args, argc * sizeof(*args));
++    (void)staged;
++    if (argc != 0u) {
++        memcpy(execution.data, args, argc * sizeof(*args));
+@@ -510,1 +511,1 @@
+-    const enum bvm_status status = bvm_run(&execution, argc, entry->fuel, &result_count);
++    const enum bvm_status status = bvm_run(&execution, 0u, entry->fuel, &result_count);
+--- a/core/bvm_vm.c
++++ b/core/bvm_vm.c
+@@ -81,1 +81,2 @@
+-        config->signature.argc > config->stack_capacity ||
++        config->stack_capacity == 0u ||
++        config->signature.argc > config->data_capacity ||
+--- a/core/bvm_package_flow.c
++++ b/core/bvm_package_flow.c
+@@ -22,1 +22,9 @@
+-        uint16_t count = 0u;
++        /* Argument slots are a read-only prefix, never supplied by code. */
++        if (view->private_slot_count < entry.signature.argc) return BVM_PACKAGE_CODE;
++        for (size_t arg = 0; arg < entry.signature.argc; ++arg) {
++            const uint8_t *slot = view->private_slots + arg * BVM_PACKAGE_SLOT_SIZE;
++            if (slot[0] != entry.signature.types[arg] || bvm_read_u32(slot + 1) != 0u) {
++                return BVM_PACKAGE_CODE;
++            }
++        }
++        uint16_t count = 0u;
+@@ -30,1 +38,2 @@
+-            if ((op == BVM_OP_PUSH && !bvm_cell_valid(operand[0], bvm_read_u32(operand + 1))) ||
++            if ((op == BVM_OP_STORE && bvm_read_u16(operand) < entry.signature.argc) ||
++                (op == BVM_OP_PUSH && !bvm_cell_valid(operand[0], bvm_read_u32(operand + 1))) ||
+@@ -255,3 +264,0 @@
+-    if (argc > entry->stack) {
+-        return BVM_PACKAGE_STACK_CLAIM;
+-    }
+@@ -271,6 +277,2 @@
+-    if (argc != 0u) {
+-        memcpy(work.top, entry->signature.types, argc);
+-    }
+-    (void)propagate(&work, 0u, argc, 0u);
+-
+-    size_t peak = argc;
++    (void)propagate(&work, 0u, 0u, 0u);
++    size_t peak = 0u;
+--- a/tools/bvm_package.py
++++ b/tools/bvm_package.py
+@@ -16,1 +16,1 @@
+-MAGIC = b"BVMT"
++MAGIC = b"BVMA"
+@@ -334,1 +334,1 @@
+-    preimage = bytearray(f"BVM-IFACE-t{package_version}\0".encode("ascii"))
++    preimage = bytearray(f"BVM-IFACE-a{package_version}\0".encode("ascii"))
+@@ -485,4 +485,7 @@
+-    shapes: dict[int, tuple[Type, ...]] = {0: entry.signature.args}
+-    if len(entry.signature.args) > entry.stack_claim:
+-        _fail(Outcome.STACK_CLAIM, "arguments exceed stack claim", entry.id, 0)
+-    peak = len(entry.signature.args)
++    args = entry.signature.args
++    if slots[:len(args)] != args:
++        _fail(Outcome.CODE, "argument slots disagree with signature", entry.id)
++    if any(op.op == 3 and op.arg < len(args) for op in ins.values()):
++        _fail(Outcome.CODE, "read-only argument slot", entry.id)
++    shapes: dict[int, tuple[Type, ...]] = {0: ()}
++    peak = 0
+@@ -621,1 +624,3 @@
+-        slot_types.append(typ)
++        if len(slot_types) < len(entries[0].signature.args) and bits != 0:
++            _fail(Outcome.CODE, "argument slot initializer must be zero")
++        slot_types.append(typ)

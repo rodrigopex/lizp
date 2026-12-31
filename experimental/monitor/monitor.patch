@@ -1,0 +1,16 @@
+--- a/core/bvm_package.h
++++ b/core/bvm_package.h
+@@ -124,1 +124,2 @@
+-    struct calibration local[LZ_LOCALS];
++    struct calibration local[LZ_LOCALS];
++    uint32_t counter;
+--- a/core/bvm_package.c
++++ b/core/bvm_package.c
+@@ -463,1 +463,2 @@
+-    *instance = (struct bvm_package_instance){.private_instance = instance, .private_view = view};
++    *instance = (struct bvm_package_instance){.private_instance = instance, .private_view = view};
++    instance->counter = bvm_read_u32(view->private_slots + 3u * PLACE_WIDTH + 2u);
+@@ -512,2 +513,1 @@
+-    if (!instance->args.source || !instance->args.destination ||
+-        instance->args.source == instance->args.destination) return BVM_ERR_DATA;
++    if (!instance->args.source || instance->args.counter != &instance->counter) return BVM_ERR_DATA;

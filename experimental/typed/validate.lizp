@@ -1,0 +1,2 @@
+(behavior validate ((enabled bool) (value i32)) :requires guard
+  (trial.require enabled value))

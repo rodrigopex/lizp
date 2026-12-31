@@ -1,0 +1,5 @@
+(behavior read-history ((src (const sensor-sample))
+                        (dst sensor-sample)
+                        (index u32))
+  :requires transfer
+  (aref (sensor-sample-history src) index))

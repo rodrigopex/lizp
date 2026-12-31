@@ -1,0 +1,3 @@
+;; Released against revision one. The operation returns a Celsius reading.
+(behavior monitor :requires sensor :input raw
+  (if (sample.valid) (sample.read raw) 0))

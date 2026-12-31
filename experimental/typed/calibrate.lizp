@@ -1,0 +1,3 @@
+(behavior calibrate ((raw u16) (scale f32) (offset f32))
+  :requires calibration
+  (+ (* (f32 raw) scale) offset))

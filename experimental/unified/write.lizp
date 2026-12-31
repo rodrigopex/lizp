@@ -1,0 +1,6 @@
+(behavior write-history ((src (const sensor-sample))
+                         (dst sensor-sample)
+                         (index u32))
+  :requires transfer
+  (setf (aref (sensor-sample-history dst) index)
+        (sensor-sample-id src)))

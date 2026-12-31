@@ -1,0 +1,7 @@
+(behavior update-scale ((reading (const sensor-sample))
+                        (target sensor-sample)
+                        (increment u32))
+  :requires transfer
+  (let ((out (sensor-sample-calibration target)))
+    (setf (calibration-scale out)
+          (+ (calibration-scale (sensor-sample-calibration reading)) increment))))

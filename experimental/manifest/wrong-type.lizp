@@ -1,0 +1,2 @@
+(behavior invalid :requires monitoring :input raw
+  (if (sensor.read raw) 1 0))
