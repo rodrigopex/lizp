@@ -1,7 +1,9 @@
 """Host-only portable behavior selection over the existing package pipeline."""
 
 from dataclasses import dataclass, replace
-from tools.bvm_package import SleepContract, TYPED_PACKAGE_VERSION, validate_sleep_contract
+from tools.bvm_package import (
+    LOCATION_PACKAGE_VERSION, SleepContract, TYPED_PACKAGE_VERSION, validate_sleep_contract,
+)
 
 from . import facts as _facts
 from .lower import split_behavior_constants
@@ -11,6 +13,7 @@ from .native_build import (
     Output, parse_binding_forms, read_source, scalar_type, _source_signatures, write_outputs,
 )
 from .native_libraries import LIBRARIES
+from .native_locations import LoanParameter, LocationSchema, parse_schema
 from .options import (
     BEHAVIOR_OPTIONS, BEHAVIOR_REQUIRED, MSLEEP_OPTIONS, PACKAGE_VERSIONS, TRAIT_OPTIONS,
     TRAIT_REQUIRED,
@@ -27,6 +30,11 @@ class Trait:
     manifest: Manifest[NativeGrant]
     sleep: SleepContract | None = None
     typed: bool = False
+    locations: LocationSchema | None = None
+
+    @property
+    def package_version(self):
+        return LOCATION_PACKAGE_VERSION if self.locations else TYPED_PACKAGE_VERSION if self.typed else 1
 
 
 MACHINE_ENTRY_ID = 1
@@ -133,11 +141,19 @@ def read_trait(path):
     typed = parameters == ":args"
     if typed and ":msleep" in fields:
         raise Diagnostic("typed machine traits do not support :msleep", fields[":msleep"].span)
-    contract = trait_binding_forms(form.span, fields[":id"], fields[parameters], fields[":result"],
+    structures = [node for node in natives if head(node) == "native-struct"]
+    natives = [node for node in natives if head(node) != "native-struct"]
+    locations, scalar_args = None, fields[parameters]
+    if structures:
+        if not typed:
+            raise Diagnostic("native structures require :args", structures[0].span)
+        locations, scalar_args = parse_schema(structures, scalar_args, public=False)
+    contract = trait_binding_forms(form.span, fields[":id"], scalar_args, fields[":result"],
                                    typed=typed)
     for native in natives:
         if head(native) != "defnative":
-            raise Diagnostic("vm-trait permits only keyword defnative declarations", native.span)
+            forms_label = "keyword defnative and native-struct" if locations else "keyword defnative"
+            raise Diagnostic(f"vm-trait permits only {forms_label} declarations", native.span)
     # Attribute legacy declaration validation errors to the original native,
     # including C spelling and intrinsic validation, before collective checks.
     for native in natives:
@@ -180,7 +196,7 @@ def read_trait(path):
     if (recorder := _facts.active()) is not None:
         for descriptor in manifest.natives:
             recorder.native(descriptor)
-    return Trait(name, manifest, sleep, typed)
+    return Trait(name, manifest, sleep, typed, locations)
 
 
 def _parameter_option(form, fields):
@@ -211,6 +227,34 @@ def _typed_behavior_args(node, expected):
     return node
 
 
+def _location_behavior_args(node, expected):
+    if not isinstance(node, ListNode) or len(node.items) != len(expected):
+        raise Diagnostic(f"behavior requires {len(expected)} ordered (name type) parameters", node.span)
+    names, scalars, objects = set(), [], []
+    for row, typ in zip(node.items, expected):
+        if not isinstance(row, ListNode) or len(row.items) != 2:
+            raise Diagnostic("expected (name type) machine parameter", row.span)
+        name, annotation = row.items
+        ident = _name(name, "machine parameter name")
+        if ident in names:
+            raise Diagnostic(f"duplicate machine parameter: {ident}", name.span)
+        names.add(ident)
+        if isinstance(typ, LoanParameter):
+            expected_type = typ.annotation()
+            actual = (annotation.name if isinstance(annotation, Symbol) else
+                      f"(const {annotation.items[1].name})"
+                      if isinstance(annotation, ListNode) and head(annotation) == "const" and
+                      len(annotation.items) == 2 and isinstance(annotation.items[1], Symbol)
+                      else None)
+            if actual != expected_type:
+                raise Diagnostic(f"machine parameter {ident} requires {expected_type}", annotation.span)
+            objects.append((name, typ))
+        else:
+            _typed_behavior_args(ListNode((row,), row.span), (typ,))
+            scalars.append(row)
+    return ListNode(tuple(scalars), node.span), tuple(objects)
+
+
 def compile_trait_behavior(source, trait, *, behavior_name=None, tier="builtins",
                            required_package_version=None):
     """Compile selected source once, shared by standalone and VM preload builds."""
@@ -234,7 +278,7 @@ def compile_trait_behavior(source, trait, *, behavior_name=None, tier="builtins"
             version = fields[":package-version"]
             if (not isinstance(version, Literal) or type(version.value) is not int or
                     version.value not in PACKAGE_VERSIONS):
-                raise Diagnostic(":package-version requires integer literal 1, 2 or 3", version.span)
+                raise Diagnostic(":package-version requires integer literal 1, 2, 3 or 4", version.span)
         _name(fields[":requires"], "required trait")
         if parameters == ":input":
             _name(fields[":input"], "input binding")
@@ -253,13 +297,17 @@ def compile_trait_behavior(source, trait, *, behavior_name=None, tier="builtins"
         raise Diagnostic(f"unknown behavior: {behavior_name}", location)
     form, fields, body, parameters = behaviors[behavior_name]
     version = fields[":package-version"].value if ":package-version" in fields else (
-        TYPED_PACKAGE_VERSION if parameters == ":args" else 1)
+        trait.package_version if parameters == ":args" else 1)
     if required_package_version is not None and version != required_package_version:
         raise Diagnostic(f"machine contract requires package v{required_package_version}",
                          fields.get(":package-version", form).span)
     if version == 2 and trait.sleep is None:
         raise Diagnostic("package v2 requires an msleep-enabled trait", form.span)
-    if trait.typed != (parameters == ":args") or trait.typed != (version == TYPED_PACKAGE_VERSION):
+    if trait.locations is not None or version == LOCATION_PACKAGE_VERSION:
+        if trait.locations is None or version != LOCATION_PACKAGE_VERSION or parameters != ":args":
+            raise Diagnostic("package v4 requires a native-location trait and matching :args",
+                             fields[parameters].span)
+    elif trait.typed != (parameters == ":args") or trait.typed != (version == TYPED_PACKAGE_VERSION):
         raise Diagnostic("package v3 requires :args in both behavior and trait; "
                          "legacy machines use :input and package v1/v2", fields[parameters].span)
     # Namespace directives are file-wide, but the normal expander registers
@@ -302,8 +350,12 @@ def compile_trait_behavior(source, trait, *, behavior_name=None, tier="builtins"
         entry_name = f"machine_run_{suffix}"
     param, span = fields[parameters], form.span
     descriptor, = trait.manifest.entries
-    args = (_typed_behavior_args(param, descriptor.args) if trait.typed else
-            ListNode((ListNode((param, Symbol("u32", param.span)), param.span),), param.span))
+    object_names = ()
+    if trait.locations:
+        args, object_names = _location_behavior_args(param, trait.locations.signature(descriptor.args))
+    else:
+        args = (_typed_behavior_args(param, descriptor.args) if trait.typed else
+                ListNode((ListNode((param, Symbol("u32", param.span)), param.span),), param.span))
     result_name = descriptor.results[0].value if descriptor.results else "void"
     if not trait.typed:
         result_name = "u32"
@@ -317,9 +369,11 @@ def compile_trait_behavior(source, trait, *, behavior_name=None, tier="builtins"
         forms=(*constants, *imports, *prelude, behavior, *trailing),
         sleep_native=next((row.native for row in manifest.natives if row.library == "zephyr"),
                           None) if version == 2 else None,
-        argument_slots=trait.typed)
+        argument_slots=trait.typed, locations=trait.locations, object_names=object_names)
     try:
-        compiled = emit_package(lowered, package_version=version, sleep=trait.sleep)
+        compiled = emit_package(lowered, package_version=version, sleep=trait.sleep,
+                                objects=tuple(p.wire for p in trait.locations.objects)
+                                if trait.locations else ())
     except ValueError as exc:
         if (required_package_version is None and not trait.typed) or isinstance(exc, Diagnostic):
             raise

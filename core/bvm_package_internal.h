@@ -20,10 +20,12 @@ enum bvm_status bvm_exec_machine(struct bvm_package_instance *instance,
 /* Only for a verified v3 view after the wrapper has checked readiness,
  * context and the entire call frame. No argument cells enter the stack. */
 enum bvm_status bvm_exec_typed_machine(struct bvm_package_instance *instance,
-                                       const uint32_t *args, uint32_t *result);
+                                       const uint32_t *args, uint32_t *result,
+                                       const struct bvm_object_loan *objects);
 
 enum {
     BVM_PACKAGE_TYPED_VERSION = 3,
+    BVM_PACKAGE_LOCATIONS_VERSION = 4,
     BVM_PACKAGE_MACHINE_ENTRY_ID = 1,
     BVM_PACKAGE_HEADER_SIZE = 50,
     BVM_PACKAGE_ENTRY_PREFIX = 13,
@@ -89,6 +91,15 @@ enum bvm_package_admission bvm_package_verify_typed_machine(
     const struct bvm_package_storage *storage, uint8_t *scratch, size_t scratch_size,
     uint16_t fuel_ceiling, struct bvm_signature signature);
 
+enum bvm_package_admission bvm_package_verify_location_machine(
+    struct bvm_verified_package *out, const uint8_t *bytes, size_t size,
+    const struct bvm_package_authority *authority,
+    const struct bvm_package_storage *storage, uint8_t *scratch, size_t scratch_size,
+    uint16_t fuel_ceiling, struct bvm_signature signature,
+    const struct bvm_location_config *locations, unsigned int bank);
+const struct bvm_location_type *bvm_location_find_type(const struct bvm_location_config *config,
+                                                       uint32_t id);
+
 static inline size_t bvm_signature_size(struct bvm_signature sig)
 {
     return (size_t)sig.argc + sig.resultc;
@@ -96,7 +107,19 @@ static inline size_t bvm_signature_size(struct bvm_signature sig)
 
 static inline bool bvm_package_is_typed(const struct bvm_verified_package *view)
 {
-    return view->private_bytes[4] == BVM_PACKAGE_TYPED_VERSION;
+    return view->private_bytes[4] == BVM_PACKAGE_TYPED_VERSION ||
+           view->private_bytes[4] == BVM_PACKAGE_LOCATIONS_VERSION;
+}
+
+static inline uint8_t bvm_package_slot_type(const struct bvm_verified_package *view, size_t slot)
+{
+    if (slot < view->private_slot_count) {
+        return view->private_slots[slot * BVM_PACKAGE_SLOT_SIZE];
+    }
+    const struct bvm_location_plan *place = &view->private_locations[slot - view->private_slot_count];
+    const uint8_t repr = place->private_path[place->private_depth - 1u]->representation;
+    return repr == BVM_LOCATION_BOOL ? BVM_LITERAL_BOOL :
+           repr == BVM_LOCATION_I32 ? BVM_LITERAL_I32 : BVM_LITERAL_U32;
 }
 
 static inline struct bvm_entry_cursor bvm_package_entries(const struct bvm_verified_package *view)

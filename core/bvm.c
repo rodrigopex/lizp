@@ -130,6 +130,45 @@ static inline bool advance(const uint8_t **pc, const uint8_t *end, size_t width)
     return true;
 }
 
+/* Admission fixed the path, witness types and permissions; invocation
+ * preflight fixed the root type and borrow mode. Narrow before mutation. */
+static uint32_t location_load(const struct bvm_execution *vm, size_t ordinal)
+{
+    const struct bvm_location_plan *place = &vm->locations[ordinal];
+    const struct bvm_object_loan *loan = &vm->objects[place->private_object];
+    const void *p = loan->rights == BVM_LOCATION_RW ? loan->object.write : loan->object.read;
+    for (size_t i = 0; i < place->private_depth; ++i) {
+        p = place->private_path[i]->read(p);
+    }
+    switch (place->private_path[place->private_depth - 1u]->representation) {
+    case BVM_LOCATION_BOOL: return *(const bool *)p ? 1u : 0u;
+    case BVM_LOCATION_I32: return (uint32_t)*(const int32_t *)p;
+    case BVM_LOCATION_U16: return *(const uint16_t *)p;
+    default: return *(const uint32_t *)p;
+    }
+}
+
+static bool location_store(const struct bvm_execution *vm, size_t ordinal, uint32_t cell)
+{
+    const struct bvm_location_plan *place = &vm->locations[ordinal];
+    const uint8_t repr = place->private_path[place->private_depth - 1u]->representation;
+    if ((repr == BVM_LOCATION_U16 && cell > UINT16_MAX) ||
+        (repr == BVM_LOCATION_BOOL && cell > 1u)) {
+        return false;
+    }
+    void *p = vm->objects[place->private_object].object.write;
+    for (size_t i = 0; i < place->private_depth; ++i) {
+        p = place->private_path[i]->write(p);
+    }
+    switch (repr) {
+    case BVM_LOCATION_BOOL: *(bool *)p = cell != 0u; break;
+    case BVM_LOCATION_I32: *(int32_t *)p = bvm_cell_as_i32(cell); break;
+    case BVM_LOCATION_U16: *(uint16_t *)p = (uint16_t)cell; break;
+    default: *(uint32_t *)p = cell; break;
+    }
+    return true;
+}
+
 enum bvm_status bvm_run(const struct bvm_execution *vm, size_t depth,
                          uint16_t fuel, size_t *result_count)
 {
@@ -185,21 +224,29 @@ enum bvm_status bvm_run(const struct bvm_execution *vm, size_t depth,
                 return BVM_ERR_OPERAND;
             }
             const size_t slot = bvm_read_u16(operand);
-            if (slot >= vm->data_capacity) {
+            const bool mapped = slot >= vm->data_capacity;
+            const size_t place = mapped ? slot - vm->data_capacity : 0u;
+            if (mapped && place >= vm->location_count) {
                 return BVM_ERR_DATA;
             }
             if (op == (uint8_t)BVM_OP_LOAD) {
                 if (depth == vm->stack_capacity) {
                     return BVM_ERR_STACK;
                 }
-                vm->stack[depth] = vm->data[slot];
+                vm->stack[depth] = mapped ? location_load(vm, place) : vm->data[slot];
                 ++depth;
             } else {
                 if (depth == 0u) {
                     return BVM_ERR_STACK;
                 }
                 --depth;
-                vm->data[slot] = vm->stack[depth];
+                if (mapped) {
+                    if (!location_store(vm, place, vm->stack[depth])) {
+                        return BVM_ERR_LOCATION_RANGE;
+                    }
+                } else {
+                    vm->data[slot] = vm->stack[depth];
+                }
             }
             break;
         }

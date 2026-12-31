@@ -129,6 +129,28 @@ parameter omitted for `void`. Use `bvm_init()` on the generated machine.
 The [host example](../../samples/host/typed_machine/README.md) covers this
 API and package replacement.
 
+### Borrow native fields
+
+An explicitly declared `native-struct` trait selects
+[package v4](../../spec/package-v4.md) for bounded native locations.
+The trait assigns stable numeric IDs to the public types, their members
+and the object parameters. In firmware declarations, include the C struct
+tag (`:c-struct`) and direct member names (`:c-member`). Source parameters
+use `(const TYPE)` for a read-only borrow and bare `TYPE` for a mutable one.
+
+Use `(field object member)` to read a scalar or select a nested object;
+e.g. `(setf (field (field dst current) count) value)`. Object aliases in
+`let` retain the root and the permissions of the entire path. `u16` is a
+field representation, not a separate operand type: reads widen to `u32`,
+and writes fault on narrowing overflow. No objects can be created, copied,
+stored, returned or passed to native calls.
+
+The generated C caller uses typed pointer parameters, and the two
+resolved plan banks use `:location-slots` (a per-bank count separate from
+`:data-cells`). See the [two-layout sample](../../samples/host/native_locations/README.md)
+and [contract v3](../../spec/lizp-machine-contract-v3.md) for complete
+declarations, invocation and independent compilation.
+
 ## Compile a replacement against a public machine contract
 
 The trait path already compiles without C headers, but it does not constrain

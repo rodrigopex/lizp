@@ -1,4 +1,4 @@
-"""Independent host analysis for v1 and opted-in fixed-machine v2/v3.
+"""Independent host analysis for v1 and opted-in fixed-machine v2/v3/v4.
 
 This is analysis only. It does not execute packages, provision firmware
 bindings, or make a deployment admission decision. The caller supplies the
@@ -30,6 +30,22 @@ class Effect(IntEnum):
     INLINE_SAFE = 2
 
 
+class Representation(IntEnum):
+    OBJECT = 0
+    BOOL = 1
+    I32 = 2
+    U32 = 3
+    U16 = 4
+
+    @property
+    def scalar_type(self) -> Type:
+        return Type.U32 if self is Representation.U16 else Type(self - 1)
+
+
+READ, WRITE, RW = 1, 2, 3
+MAX_LOCATION_DEPTH = 4
+
+
 class Outcome(IntEnum):
     ACCEPT = 0
     PACKAGE_CAPACITY = 1
@@ -48,6 +64,7 @@ class Outcome(IntEnum):
     STACK_SHAPE = 14
     STACK_CLAIM = 15
     FUEL_CLAIM = 16
+    LOCATION_CAPACITY = 17
 
 
 class AnalysisError(ValueError):
@@ -89,7 +106,37 @@ class NativeContract:
 
 MSLEEP_NATIVE_ID = 0x5A4D0001
 TYPED_PACKAGE_VERSION = 3
+LOCATION_PACKAGE_VERSION = 4
 TYPED_ENTRY_ID = 1
+
+
+@dataclass(frozen=True)
+class ObjectParameter:
+    position: int
+    rights: int
+    authority_id: int
+    type_id: int
+
+
+@dataclass(frozen=True, order=True)
+class Place:
+    authority_id: int
+    path: tuple[tuple[int, int], ...]  # (member ID, child type ID or zero on the leaf)
+    representation: Representation
+
+
+@dataclass(frozen=True)
+class MemberGrant:
+    rights: int
+    representation: Representation
+    child_type_id: int = 0
+
+
+@dataclass(frozen=True)
+class LocationPolicy:
+    objects: tuple[ObjectParameter, ...]
+    types: Mapping[int, Mapping[int, MemberGrant]]
+    capacity: int
 
 
 @dataclass(frozen=True)
@@ -155,6 +202,7 @@ class Analysis:
     fingerprint: bytes
     sleep_calls: int = 0
     sleep_reservation_ms: int = 0
+    location_slots: int = 0
 
 
 @dataclass(frozen=True)
@@ -284,10 +332,28 @@ def _signature_bytes(sig: Signature) -> bytes:
     return bytes((len(sig.args), len(sig.results), *(int(t) for t in sig.args + sig.results)))
 
 
+def location_section(objects: tuple[ObjectParameter, ...],
+                     places: Mapping[Place, int]) -> bytes:
+    """Encode the bounded v4 section; policy validation is separate."""
+    result = bytearray((len(objects),))
+    for obj in objects:
+        result.extend((obj.position, obj.rights))
+        result.extend(obj.authority_id.to_bytes(4, "little"))
+        result.extend(obj.type_id.to_bytes(4, "little"))
+    result.extend(len(places).to_bytes(2, "little"))
+    for place in sorted(places):
+        result.extend(place.authority_id.to_bytes(4, "little"))
+        result.extend((place.representation, places[place], len(place.path)))
+        for member, child in place.path:
+            result.extend(member.to_bytes(4, "little"))
+            result.extend(child.to_bytes(4, "little"))
+    return bytes(result)
+
+
 def interface_fingerprint(interface_id: int, entries: tuple[EntryContract, ...],
                           imports: tuple[NativeContract, ...], *,
                           package_version: int = 1,
-                          sleep: SleepContract | None = None) -> bytes:
+                          sleep: SleepContract | None = None, locations: bytes = b"") -> bytes:
     """Return the canonical versioned interface fingerprint (v1 by default).
 
     Descriptor rows are validated and sorted by stable ID before encoding.
@@ -325,12 +391,18 @@ def interface_fingerprint(interface_id: int, entries: tuple[EntryContract, ...],
         raise ValueError("duplicate entry ID")
     if len({native.id for native in checked_imports}) != len(checked_imports):
         raise ValueError("duplicate native ID")
-    if type(package_version) is not int or package_version not in (1, 2, TYPED_PACKAGE_VERSION):
+    if type(package_version) is not int or package_version not in (
+            1, 2, TYPED_PACKAGE_VERSION, LOCATION_PACKAGE_VERSION):
         raise ValueError("unsupported package version")
     if package_version == 2:
         validate_sleep_contract(sleep)
     if package_version == TYPED_PACKAGE_VERSION and sleep is not None:
         raise ValueError("package v3 does not support sleep")
+    if package_version == LOCATION_PACKAGE_VERSION:
+        if not locations or sleep is not None:
+            raise ValueError("package v4 requires a location section and no sleep")
+    elif locations:
+        raise ValueError("only package v4 has a location section")
     preimage = bytearray(f"BVM-IFACE-v{package_version}\0".encode("ascii"))
     preimage.extend((0).to_bytes(1, "little"))
     preimage.extend(interface_id.to_bytes(4, "little"))
@@ -347,6 +419,7 @@ def interface_fingerprint(interface_id: int, entries: tuple[EntryContract, ...],
     if package_version == 2:
         for value in (sleep.sleep_native_id, sleep.max_call_ms, sleep.max_invocation_ms):
             preimage.extend(value.to_bytes(4, "little"))
+    preimage.extend(locations)
     return hashlib.sha256(preimage).digest()
 
 
@@ -382,7 +455,8 @@ def _sleep_profile(imports, entry_id, profile, signature, decoded, sleep):
 def analyze_code_resources(code: bytes, slots: tuple[Type, ...],
                            imports: tuple[NativeContract, ...], entry_id: int,
                            profile: Profile, signature: Signature, *,
-                           sleep: SleepContract | None = None, typed: bool = False) -> CodeResources:
+                           sleep: SleepContract | None = None, typed: bool = False,
+                           location_rights: tuple[int, ...] = ()) -> CodeResources:
     """Analyze one trusted-host code slice using the package verifier's rules."""
     if type(code) is not bytes or not 1 <= len(code) <= 0xFFFF:
         raise ValueError("code slice length must be in 1..65535 bytes")
@@ -393,7 +467,7 @@ def analyze_code_resources(code: bytes, slots: tuple[Type, ...],
         raise AnalysisError(Outcome.PROFILE, "MAY_BLOCK import is disallowed", entry_id)
     internal_imports = tuple(_Native(n.id, n.effects, n.signature) for n in imports)
     read_only = len(signature.args) if typed else 0
-    decoded = _decode(code, slots, internal_imports, entry_id, read_only)
+    decoded = _decode(code, slots, internal_imports, entry_id, read_only, location_rights)
     edges = _edges(decoded, entry_id)
     _reachable(decoded, edges, entry_id)
     count = _sleep_profile(internal_imports, entry_id, profile, signature, decoded, sleep)
@@ -411,7 +485,8 @@ def analyze_code_resources(code: bytes, slots: tuple[Type, ...],
 
 
 def _decode(code: bytes, slots: tuple[Type, ...], imports: tuple[_Native, ...],
-            entry_id: int, read_only: int = 0) -> dict[int, _Instruction]:
+            entry_id: int, read_only: int = 0,
+            location_rights: tuple[int, ...] = ()) -> dict[int, _Instruction]:
     ins: dict[int, _Instruction] = {}
     pc = 0
     while pc < len(code):
@@ -436,6 +511,10 @@ def _decode(code: bytes, slots: tuple[Type, ...], imports: tuple[_Native, ...],
                 _fail(Outcome.CODE, "slot ordinal out of range", entry_id, pc)
             if op == 3 and arg < read_only:
                 _fail(Outcome.CODE, "STORE to read-only argument slot", entry_id, pc)
+            location = arg - (len(slots) - len(location_rights))
+            if op in (2, 3) and location >= 0 and not (
+                    location_rights[location] & (READ if op == 2 else WRITE)):
+                _fail(Outcome.CODE, "location lacks instruction permission", entry_id, pc)
             if op == 7 and arg >= len(imports):
                 _fail(Outcome.CODE, "import ordinal out of range", entry_id, pc)
         ins[pc] = _Instruction(pc, op, end, arg, typ)
@@ -550,15 +629,46 @@ def analyze(package: bytes, provisioning: Provisioning) -> Analysis:
     return _analyze(package, provisioning)
 
 
+def _validate_location_policy(policy: LocationPolicy, scalar_count: int) -> None:
+    _config(type(policy) is LocationPolicy and isinstance(policy.objects, tuple) and
+            isinstance(policy.types, Mapping), "invalid location policy")
+    argc = scalar_count + len(policy.objects)
+    _config(0 < len(policy.objects) <= argc <= 255 and _uint(policy.capacity, 65535) and
+            0 < len(policy.types) <= 65535, "invalid location counts/capacity")
+    for type_id, members in policy.types.items():
+        _config(_uint(type_id, 0xFFFFFFFF) and type_id != 0 and
+                isinstance(members, Mapping) and 0 < len(members) <= 65535,
+                "invalid location type descriptor")
+        for member_id, member in members.items():
+            _config(_uint(member_id, 0xFFFFFFFF) and member_id != 0 and type(member) is MemberGrant
+                    and type(member.rights) is int and member.rights in (READ, RW)
+                    and type(member.representation) is Representation
+                    and _uint(member.child_type_id, 0xFFFFFFFF), "invalid location member grant")
+            _config(member.child_type_id in policy.types if member.representation is Representation.OBJECT
+                    else member.child_type_id == 0, "invalid location member child type")
+    previous, authorities = -1, set()
+    for obj in policy.objects:
+        _config(type(obj) is ObjectParameter and _uint(obj.position, argc - 1)
+                and obj.position > previous and type(obj.rights) is int and obj.rights in (READ, RW)
+                and _uint(obj.authority_id, 0xFFFFFFFF) and obj.authority_id != 0
+                and obj.authority_id not in authorities and _uint(obj.type_id, 0xFFFFFFFF)
+                and obj.type_id in policy.types, "invalid object parameter")
+        previous = obj.position
+        authorities.add(obj.authority_id)
+
+
 def analyze_fixed(package: bytes, provisioning: Provisioning, *,
-                  sleep: SleepContract | None = None, typed: bool = False) -> Analysis:
+                  sleep: SleepContract | None = None, typed: bool = False,
+                  locations: LocationPolicy | None = None) -> Analysis:
     """Host fixed-machine analysis; does not validate C wrapper/user identity."""
     entries = _validate_provisioning(provisioning)
-    if typed:
+    if typed or locations is not None:
         _config(sleep is None and len(entries) == 1 and entries[0].id == TYPED_ENTRY_ID
                 and entries[0].profile == Profile.THREAD and len(entries[0].signature.results) <= 1,
                 "typed machine requires thread body 1 with at most one result and no sleep")
-        return _analyze(package, provisioning, fixed=True, typed=True)
+        if locations is not None:
+            _validate_location_policy(locations, len(entries[0].signature.args))
+        return _analyze(package, provisioning, fixed=True, typed=True, locations=locations)
     _config(len(entries) == 1 and
             entries[0].signature == Signature((Type.U32,), (Type.U32,)),
             "fixed machine requires one u32 -> u32 signature")
@@ -572,14 +682,74 @@ def analyze_fixed(package: bytes, provisioning: Provisioning, *,
     return _analyze(package, provisioning, fixed=True, sleep=sleep)
 
 
-def _analyze(package, provisioning, *, fixed=False, sleep=None, typed=False):
+def _location_records(data: bytes, slot_count: int, scalar_count: int):
+    if len(data) < 3 or not 0 < data[0] <= 255 - scalar_count or 3 + 10 * data[0] > len(data):
+        _fail(Outcome.FORMAT, "invalid object parameter count")
+    objects = []
+    pos = 1
+    for _ in range(data[0]):
+        obj = ObjectParameter(*data[pos:pos + 2], _u32(data, pos + 2), _u32(data, pos + 6))
+        if ((objects and obj.position <= objects[-1].position) or obj.rights not in (READ, RW)
+                or not obj.authority_id or not obj.type_id):
+            _fail(Outcome.FORMAT, "invalid object parameter record")
+        objects.append(obj)
+        pos += 10
+    count = _u16(data, pos)
+    if count + slot_count > 65535:
+        _fail(Outcome.FORMAT, "location ordinals overflow")
+    pos += 2
+    places = {}
+    previous = None
+    for _ in range(count):
+        if pos + 7 > len(data):
+            _fail(Outcome.FORMAT, "truncated location descriptor")
+        root = _u32(data, pos)
+        repr_id, rights, depth = data[pos + 4:pos + 7]
+        pos += 7
+        if (not root or not 1 <= repr_id <= Representation.U16 or not 1 <= rights <= RW or
+                not 1 <= depth <= MAX_LOCATION_DEPTH or pos + 8 * depth > len(data)):
+            _fail(Outcome.FORMAT, "invalid location descriptor")
+        path = tuple((_u32(data, pos + 8 * j), _u32(data, pos + 8 * j + 4)) for j in range(depth))
+        key = root, tuple(member for member, _ in path)
+        if (any(not member or (child == 0) != (j + 1 == depth)
+                for j, (member, child) in enumerate(path)) or
+                (previous is not None and key <= previous)):
+            _fail(Outcome.FORMAT, "invalid or duplicate location path")
+        previous = key
+        places[Place(root, path, Representation(repr_id))] = rights
+        pos += 8 * depth
+    if pos != len(data):
+        _fail(Outcome.FORMAT, "trailing location bytes")
+    return tuple(objects), places
+
+
+def _bind_places(places: Mapping[Place, int], locations: LocationPolicy):
+    objects = {obj.authority_id: obj for obj in locations.objects}
+    for place, rights in places.items():
+        root = objects.get(place.authority_id)
+        if root is None:
+            _fail(Outcome.CAPABILITY, "unknown location root")
+        type_id, effective = root.type_id, root.rights
+        for i, (member_id, child_id) in enumerate(place.path):
+            member = locations.types.get(type_id, {}).get(member_id)
+            expected = place.representation if i + 1 == len(place.path) else Representation.OBJECT
+            if member is None or member.representation != expected or member.child_type_id != child_id:
+                _fail(Outcome.CAPABILITY, "location path or representation mismatch")
+            type_id = member.child_type_id
+            effective &= member.rights
+        if rights & effective != rights:
+            _fail(Outcome.CAPABILITY, "location exceeds effective rights")
+
+
+def _analyze(package, provisioning, *, fixed=False, sleep=None, typed=False, locations=None):
     expected_entries = _validate_provisioning(provisioning)
     if len(package) > provisioning.package_bytes:
         _fail(Outcome.PACKAGE_CAPACITY, "package exceeds provisioned byte limit")
     if len(package) < 50 or package[:4] != b"BVMP":
         _fail(Outcome.FORMAT, "short header or wrong magic")
     version = package[4]
-    versions = (TYPED_PACKAGE_VERSION,) if typed else ((1, 2) if sleep is not None else (1,))
+    versions = ((LOCATION_PACKAGE_VERSION,) if locations is not None else
+                (TYPED_PACKAGE_VERSION,) if typed else ((1, 2) if sleep is not None else (1,)))
     if version not in versions or package[5] != 0:
         _fail(Outcome.VERSION, "unsupported package or ISA version")
     entry_count, slot_count, import_count, code_bytes = (
@@ -642,7 +812,13 @@ def _analyze(package, provisioning, *, fixed=False, sleep=None, typed=False):
         imports.append(_Native(ident, Effect(effects),
                                Signature(all_types[:argc], all_types[argc:])))
         previous_id, pos = ident, pos + 7 + argc + resultc
-    if pos != metadata_end or sum(e.length for e in entries) != code_bytes:
+    if sum(e.length for e in entries) != code_bytes:
+        _fail(Outcome.FORMAT, "metadata or code slices do not partition package")
+    section, places = b"", {}
+    if locations is not None:
+        section = package[pos:metadata_end]
+        objects, places = _location_records(section, slot_count, len(entries[0].signature.args))
+    elif pos != metadata_end:
         _fail(Outcome.FORMAT, "metadata or code slices do not partition package")
 
     if fixed and len(entries) == 1 and len(expected_entries) == 1:
@@ -661,7 +837,7 @@ def _analyze(package, provisioning, *, fixed=False, sleep=None, typed=False):
             _fail(Outcome.INTERFACE, f"native {native.id} does not match callable firmware descriptor")
         trusted_imports.append(desc)
     if interface_fingerprint(interface_id, expected_entries, tuple(trusted_imports),
-                             package_version=version, sleep=sleep) != fingerprint:
+                             package_version=version, sleep=sleep, locations=section) != fingerprint:
         _fail(Outcome.INTERFACE, "compatibility fingerprint mismatch")
     if not fixed and any(n.id not in provisioning.grants for n in imports):
         _fail(Outcome.CAPABILITY, "native import is not granted")
@@ -678,13 +854,21 @@ def _analyze(package, provisioning, *, fixed=False, sleep=None, typed=False):
     limits = {e.id: e.fuel_limit for e in expected_entries}
     if any(e.fuel_claim > limits[e.id] for e in entries):
         _fail(Outcome.FUEL_CAPACITY, "entry fuel claim exceeds firmware ceiling")
+    if locations is not None:
+        if objects != locations.objects:
+            _fail(Outcome.INTERFACE, "object signature mismatch")
+        if len(places) > locations.capacity:
+            _fail(Outcome.LOCATION_CAPACITY, "insufficient resolved location slots")
+        _bind_places(places, locations)
+    all_slots = (*slot_types, *(p.representation.scalar_type for p in places))
+    location_rights = tuple(places.values())
 
     slices: list[tuple[_Entry, int, bytes, dict[int, _Instruction], dict[int, tuple[int, ...]], int]] = []
     code_start = metadata_end
     offset = code_start
     for entry in entries:
         code = package[offset:offset + entry.length]
-        decoded = _decode(code, tuple(slot_types), tuple(imports), entry.id, read_only)
+        decoded = _decode(code, all_slots, tuple(imports), entry.id, read_only, location_rights)
         # Quota is checked before structural analysis and using arbitrary precision.
         quota = 2 * entry.length + len(decoded) * (4 + entry.stack_claim) + entry.stack_claim
         slices.append((entry, offset, code, decoded, {}, quota))
@@ -712,7 +896,7 @@ def _analyze(package, provisioning, *, fixed=False, sleep=None, typed=False):
                       entry.id)
     reports: list[EntryAnalysis] = []
     for entry, start, _code, decoded, edges, quota in slices:
-        peak, fuel = _flow(entry, decoded, edges, tuple(slot_types), tuple(imports), typed=typed)
+        peak, fuel = _flow(entry, decoded, edges, all_slots, tuple(imports), typed=typed)
         if entry.stack_claim != peak:
             _fail(Outcome.STACK_CLAIM, "stack claim differs from computed peak", entry.id)
         if entry.fuel_claim != fuel:
@@ -721,4 +905,4 @@ def _analyze(package, provisioning, *, fixed=False, sleep=None, typed=False):
                                      peak, fuel, quota))
     return Analysis(interface_id, tuple(reports), tuple(slot_types),
                     tuple(n.id for n in imports), fingerprint, sleep_calls,
-                    sleep_calls * sleep.max_call_ms if version == 2 else 0)
+                    sleep_calls * sleep.max_call_ms if version == 2 else 0, len(places))

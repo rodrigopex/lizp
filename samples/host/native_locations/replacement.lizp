@@ -1,0 +1,17 @@
+(import std)
+
+(behavior updated :requires native-measurements
+  :args ((source (const measurement)) (amount u32) (destination measurement) (mirror (const metrics)) (flag bool))
+  (defvar visits 100 :type u32)
+  (setf visits (+ visits 1))
+  (let ((alias destination)
+        (input (field source current))
+        (seen (field mirror count)))
+    (let ((out (field alias current))
+          (reference (field alias reference)))
+      (setf (field out enabled) flag)
+      (setf (field out offset) (field input offset))
+      (setf (field out sequence) visits)
+      (probe.check (+ seen (setf (field out count)
+                                 (+ (+ (field input count) amount)
+                                    (field reference count))))))))

@@ -24,7 +24,8 @@ MSLEEP_OPTIONS = frozenset((":id", ":max-call-ms", ":max-invocation-ms"))
 
 BEHAVIOR_OPTIONS = frozenset((":requires", ":input", ":args", ":package-version"))
 BEHAVIOR_REQUIRED = frozenset((":requires",))
-PACKAGE_VERSIONS = (1, 2, 3)
+PACKAGE_VERSIONS = (1, 2, 3, 4)
+LOCATION_LIMIT = ":location-slots"
 
 # Units match bvm_vm_config, including scratch bytes and per-bank binding slots.
 # A minimal u32 echo package is a 50-byte header, 15-byte entry and HALT;
@@ -36,15 +37,19 @@ VM_LIMITS = {
 }
 
 
-def vm_limits(typed, argc=0):
+def vm_limits(typed, argc=0, object_count=0):
     if not typed:
         return VM_LIMITS
     # A zero-argument void body can be HALT alone with no operand/data cells.
-    return {
+    limits = {
         **VM_LIMITS, ":stack-cells": (65534, 0), ":data-cells": (65535, argc),
         ":scratch-bytes": (0xFFFFFFFF, 6), ":package-bytes": (0xFFFFFFFF, 64),
     }
+    if object_count:
+        limits[LOCATION_LIMIT] = (65535, 0)
+        limits[":package-bytes"] = (0xFFFFFFFF, 67 + 10 * object_count)
+    return limits
 
 
 VM_FLAGS = frozenset((":sealed", ":implements", ":preload", ":allow-msleep"))
-VM_OPTIONS = frozenset(VM_LIMITS) | VM_FLAGS
+VM_OPTIONS = frozenset(VM_LIMITS) | VM_FLAGS | {LOCATION_LIMIT}

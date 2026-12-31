@@ -3,17 +3,20 @@
 from dataclasses import dataclass
 import json
 import re
-from tools.bvm_package import SleepContract, TYPED_PACKAGE_VERSION
+from tools.bvm_package import (
+    LOCATION_PACKAGE_VERSION, MAX_LOCATION_DEPTH, READ, SleepContract, TYPED_PACKAGE_VERSION,
+)
 
 from .macros import head
 from .native_build import (
     Manifest, ManifestError, NativeDescriptor, Output, _c_literal_types, _c_type, _declaration_include, _symbol,
     _uint, generate_c, read_source, write_outputs,
 )
-from .options import VM_LIMITS as LIMITS, VM_OPTIONS, vm_limits
+from .options import LOCATION_LIMIT, VM_LIMITS as LIMITS, VM_OPTIONS, vm_limits
 from .ir import Scalar
 from .package import CompiledPackage
 from .reader import Diagnostic, ListNode, Literal, Span, Symbol, read
+from .native_locations import LoanParameter, LocationSchema, location_c
 
 def machine_name(node):
     name = _symbol(node, "a machine name")
@@ -68,7 +71,7 @@ def analyze_access(sources) -> tuple[Output, ...]:
 
 def machine_requirements(compiled: CompiledPackage) -> dict[str, int]:
     report = compiled.report
-    return {
+    requirements = {
         ":stack-cells": report.stack_cells,
         ":data-cells": report.data_cells,
         ":binding-slots": report.binding_slots,
@@ -76,6 +79,9 @@ def machine_requirements(compiled: CompiledPackage) -> dict[str, int]:
         ":package-bytes": report.package_bytes,
         ":fuel": report.entries[0].fuel,
     }
+    if report.location_slots is not None:
+        requirements[LOCATION_LIMIT] = report.location_slots
+    return requirements
 
 
 @dataclass(frozen=True)
@@ -90,6 +96,11 @@ class Machine:
     span: Span
     sleep: SleepContract | None = None
     typed: bool = False
+    locations: LocationSchema | None = None
+
+    @property
+    def package_version(self):
+        return LOCATION_PACKAGE_VERSION if self.locations else TYPED_PACKAGE_VERSION if self.typed else 1
 
 
 def _form(span, name, *items):
@@ -161,7 +172,11 @@ def read_machine(path, tier="builtins", *, trait_path=None, behavior_source=None
         raise Diagnostic("sealed VM requires a preload", vm.span)
     inferred = machine_requirements(preload) if preload is not None else {}
     limits = {}
-    for key, (maximum, minimum) in vm_limits(trait.typed, len(manifest.entries[0].args)).items():
+    if LOCATION_LIMIT in fields and trait.locations is None:
+        raise Diagnostic(f"{LOCATION_LIMIT} requires a native-location trait", fields[LOCATION_LIMIT].span)
+    for key, (maximum, minimum) in vm_limits(
+            trait.typed, len(manifest.entries[0].args),
+            len(trait.locations.objects) if trait.locations else 0).items():
         if key in fields:
             limits[key] = _uint(fields[key], maximum, key, minimum)
         elif key in inferred:
@@ -171,7 +186,7 @@ def read_machine(path, tier="builtins", *, trait_path=None, behavior_source=None
         if limits[key] < inferred.get(key, 0):
             raise Diagnostic(f"{key} does not fit preload requirement {inferred[key]}", vm.span)
     return Machine(name, manifest, limits, sealed, preload, warnings,
-                   trait.name, vm.span, trait.sleep, trait.typed)
+                   trait.name, vm.span, trait.sleep, trait.typed, trait.locations)
 
 
 def machine_resources(machine):
@@ -192,9 +207,20 @@ def machine_resources(machine):
     }
     if machine.typed:
         entry, = machine.manifest.entries
-        data["package_version"] = TYPED_PACKAGE_VERSION
-        data["signature"] = {"input": [t.value for t in entry.args],
+        data["package_version"] = machine.package_version
+        ordered = machine.locations.signature(entry.args) if machine.locations else entry.args
+        data["signature"] = {"input": [
+            {"type_id": t.wire.type_id, "authority_id": t.wire.authority_id,
+             "rights": "read" if t.wire.rights == READ else "read-write"}
+            if isinstance(t, LoanParameter) else t.value for t in ordered],
                              "result": [t.value for t in entry.results]}
+    if machine.locations:
+        data["native_locations"] = {
+            "banks": 2, "slots_per_bank": machine.limits[LOCATION_LIMIT],
+            "max_path_depth": MAX_LOCATION_DEPTH, "object_loan_records": len(machine.locations.objects),
+            "type_count": len(machine.locations.types),
+            "member_count": sum(len(t.members) for t in machine.locations.types.values()),
+        }
     if machine.sleep is not None:
         data["msleep"] = {
             "sleep_native_id": machine.sleep.sleep_native_id,
@@ -208,11 +234,23 @@ def machine_resources(machine):
     return data
 
 
-def _typed_invoke(prefix, object_symbol, entry):
+def _typed_invoke(prefix, object_symbol, entry, locations=None):
     """Generate a normal C prototype, plus packing/unpacking at the call site."""
     result = entry.results[0] if entry.results else None
     params = ["enum bvm_call_context context"]
-    params.extend(f"{_c_type(typ)} arg{i}" for i, typ in enumerate(entry.args))
+    ordered = locations.signature(entry.args) if locations else entry.args
+    scalar_values, loan_values = [], []
+    for i, typ in enumerate(ordered):
+        if isinstance(typ, LoanParameter):
+            tag = locations.types[typ.type_name].c_struct
+            const = typ.wire.rights == READ
+            params.append(f"{'const ' if const else ''}struct {tag} *arg{i}")
+            arm = "read" if const else "write"
+            loan_values.append(f"        {{UINT32_C({typ.wire.type_id}), {typ.wire.rights}, "
+                               f"{{.{arm} = arg{i}}}}},")
+        else:
+            params.append(f"{_c_type(typ)} arg{i}")
+            scalar_values.append(f"(uint32_t)arg{i}")
     if result is not None:
         params.append(f"{_c_type(result)} *result")
     decl = f"enum bvm_status {prefix}_invoke({', '.join(params)})"
@@ -223,12 +261,19 @@ def _typed_invoke(prefix, object_symbol, entry):
             decl, "{"]
     if entry.args:
         # C defines signed -> unsigned conversion modulo 2^32. bool is 0 or 1.
-        values = ", ".join(f"(uint32_t)arg{i}" for i in range(len(entry.args)))
+        values = ", ".join(scalar_values)
         body.append(f"    const uint32_t args[] = {{{values}}};")
     call_args = "args" if entry.args else "NULL"
-    call = f"bvm_vm_invoke(&{object_symbol}, context, {signature}, {call_args},"
+    if locations:
+        body.extend(("    const struct bvm_object_loan objects[] = {", *loan_values, "    };"))
+        call = (f"bvm_vm_invoke_locations_typed(&{object_symbol}, context, {signature}, {call_args}, "
+                f"objects, {len(loan_values)},")
+    else:
+        call = f"bvm_vm_invoke(&{object_symbol}, context, {signature}, {call_args},"
     if result is None:
         body.append(f"    return {call} NULL);")
+    elif locations:
+        body.append(f"    return {call} result);")
     else:
         value = {Scalar.BOOL: "cell != 0u", Scalar.I32: "bvm_cell_as_i32(cell)",
                  Scalar.U32: "cell"}[result]
@@ -237,7 +282,9 @@ def _typed_invoke(prefix, object_symbol, entry):
                      "    if (status == BVM_OK) {", f"        *result = {value};", "    }",
                      "    return status;"))
     body.append("}")
-    return f"extern const struct bvm_signature {signature};\n{decl};", "\n".join(body)
+    tags = sorted({locations.types[obj.type_name].c_struct for obj in locations.objects}) if locations else []
+    return "\n".join((*(f"struct {tag};" for tag in tags),
+                      f"extern const struct bvm_signature {signature};", f"{decl};")), "\n".join(body)
 
 
 def build_vm(source, output_dir, *, declarations=None, tier="builtins",
@@ -304,11 +351,14 @@ enum bvm_status {prefix}_run(void);
     if types:
         lines.append(f"static const uint8_t {prefix}_types[] = {{{_c_literal_types(types)}}};")
     if machine.typed:
-        prototype, implementation = _typed_invoke(prefix, object_symbol, entry)
+        prototype, implementation = _typed_invoke(prefix, object_symbol, entry, machine.locations)
         header = header.replace("/* Call deinit", f"{prototype}\n/* Call deinit")
         lines.append(implementation)
     l = machine.limits
     sleep_field = f",\n    .msleep = &{prefix}_msleep" if machine.sleep else ""
+    if machine.locations:
+        lines.extend(location_c(machine.locations, prefix, l[LOCATION_LIMIT]))
+        sleep_field = f",\n    .locations = &{prefix}_locations"
     lines.append(f"""static const struct bvm_vm_config {prefix}_config = {{
     .interface_id = UINT32_C({machine.manifest.interface_id}),
     .signature = {{{len(entry.args)}, {len(entry.results)}, {types_pointer}}},

@@ -8,11 +8,23 @@ struct span {
     size_t size;
 };
 
-enum { WRITABLE_SPANS = 6 };
+enum { WRITABLE_SPANS = 8 };
 
+#if defined(BVM_FLAT_ADDRESS_SPACE) && BVM_FLAT_ADDRESS_SPACE
+/* The port guarantees byte-linear uintptr_t values. Subtract the smaller
+ * address instead of computing an end address that could wrap. */
+static bool overlaps(struct span a, struct span b)
+{
+    if (a.size == 0u || b.size == 0u) {
+        return false;
+    }
+    const uintptr_t x = (uintptr_t)a.ptr, y = (uintptr_t)b.ptr;
+    return x <= y ? y - x < a.size : x - y < b.size;
+}
+#else
 /* Equality is portable even for pointers into unrelated C objects. Scan for
  * either start within the other live span; no address ordering or cast to an
- * integer is needed. These checks run on setup/load, not on invocation. */
+ * integer is needed. v4 also uses this check on the bounded object extents. */
 static bool contains(struct span span, const void *start)
 {
     const unsigned char *p = span.ptr;
@@ -28,6 +40,7 @@ static bool overlaps(struct span a, struct span b)
 {
     return a.size != 0u && b.size != 0u && (contains(a, b.ptr) || contains(b, a.ptr));
 }
+#endif
 
 static void writable_spans(const struct bvm_vm *vm, const struct bvm_vm_config *config,
                            struct span spans[WRITABLE_SPANS])
@@ -39,6 +52,10 @@ static void writable_spans(const struct bvm_vm *vm, const struct bvm_vm_config *
     spans[3] = (struct span){config->bindings[0], bindings_size};
     spans[4] = (struct span){config->bindings[1], bindings_size};
     spans[5] = (struct span){config->scratch, config->scratch_size};
+    const struct bvm_location_config *locations = config->locations;
+    const size_t place_size = locations == NULL ? 0u : locations->capacity * sizeof(*locations->banks[0]);
+    spans[6] = (struct span){locations == NULL ? NULL : locations->banks[0], place_size};
+    spans[7] = (struct span){locations == NULL ? NULL : locations->banks[1], place_size};
 }
 
 static struct bvm_package_authority vm_authority(const struct bvm_vm_config *config)
@@ -72,10 +89,73 @@ static bool overlaps_authority(struct span span, const struct bvm_vm_config *con
             return true;
         }
     }
+    const struct bvm_location_config *l = config->locations;
+    if (l != NULL) {
+        if (overlaps(span, (struct span){l, sizeof(*l)}) ||
+            overlaps(span, (struct span){l->types, (size_t)l->type_count * sizeof(*l->types)}) ||
+            overlaps(span, (struct span){l->objects, (size_t)l->object_count * sizeof(*l->objects)})) {
+            return true;
+        }
+        for (size_t i = 0; i < l->type_count; ++i) {
+            const struct bvm_location_type *t = &l->types[i];
+            if (overlaps(span, (struct span){t->members, (size_t)t->member_count * sizeof(*t->members)})) {
+                return true;
+            }
+        }
+    }
     return false;
 }
 
-static bool valid_config(const struct bvm_vm *vm, const struct bvm_vm_config *config, bool typed)
+static bool valid_locations(const struct bvm_location_config *l, uint8_t scalar_count)
+{
+    if (l->type_count == 0u || l->types == NULL || l->objects == NULL ||
+        l->object_count == 0u || l->object_count > UINT8_MAX - scalar_count ||
+        SIZE_MAX / (size_t)l->type_count < sizeof(*l->types) ||
+        SIZE_MAX / (size_t)l->object_count < sizeof(*l->objects) ||
+        l->capacity > UINT16_MAX || l->capacity > SIZE_MAX / sizeof(*l->banks[0])) {
+        return false;
+    }
+    for (size_t i = 0; i < l->type_count; ++i) {
+        const struct bvm_location_type *t = &l->types[i];
+        if (t->id == 0u || (i != 0u && t->id <= l->types[i - 1u].id) || t->size == 0u ||
+            t->member_count == 0u || t->members == NULL ||
+            SIZE_MAX / (size_t)t->member_count < sizeof(*t->members)) {
+            return false;
+        }
+    }
+    for (size_t i = 0; i < l->type_count; ++i) {
+        const struct bvm_location_type *t = &l->types[i];
+        for (size_t j = 0; j < t->member_count; ++j) {
+            const struct bvm_location_member *m = &t->members[j];
+            if (m->id == 0u || (j != 0u && m->id <= t->members[j - 1u].id) ||
+                (m->rights != BVM_LOCATION_READ && m->rights != BVM_LOCATION_RW) ||
+                m->read == NULL || ((m->rights == BVM_LOCATION_RW) != (m->write != NULL)) ||
+                m->representation > BVM_LOCATION_U16 ||
+                (m->representation == BVM_LOCATION_OBJECT
+                 ? bvm_location_find_type(l, m->child_type_id) == NULL : m->child_type_id != 0u)) {
+                return false;
+            }
+        }
+    }
+    for (size_t i = 0; i < l->object_count; ++i) {
+        const struct bvm_object_parameter o = l->objects[i];
+        if (o.position >= (size_t)scalar_count + l->object_count ||
+            (i != 0u && o.position <= l->objects[i - 1u].position) ||
+            (o.rights != BVM_LOCATION_READ && o.rights != BVM_LOCATION_RW) ||
+            o.authority_id == 0u || bvm_location_find_type(l, o.type_id) == NULL) {
+            return false;
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if (o.authority_id == l->objects[j].authority_id) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool valid_config(const struct bvm_vm *vm, const struct bvm_vm_config *config,
+                         bool typed, bool locations)
 {
     if (config == NULL || config->interface_id == 0u || config->fuel_ceiling == 0u ||
         config->package_limit < BVM_PACKAGE_HEADER_SIZE ||
@@ -94,6 +174,10 @@ static bool valid_config(const struct bvm_vm *vm, const struct bvm_vm_config *co
                  !bvm_package_typed_signature_valid(sig))
               : (sig.argc != 1u || sig.resultc != 1u || sig.types == NULL ||
                  sig.types[0] != BVM_LITERAL_U32 || sig.types[1] != BVM_LITERAL_U32)) {
+        return false;
+    }
+    if (locations != (config->locations != NULL) ||
+        (locations && (!typed || !valid_locations(config->locations, sig.argc)))) {
         return false;
     }
     const struct bvm_package_authority authority = vm_authority(config);
@@ -122,6 +206,30 @@ static enum bvm_status ready(const struct bvm_vm *vm)
     return vm->private_instance.private_busy ? BVM_ERR_BUSY : BVM_OK;
 }
 
+/* Admission and object invocation borrow external storage. Neither may
+ * alias the machine, its authorities, or an image it still retains. */
+static bool overlaps_machine(struct span bytes, const struct bvm_vm *vm,
+                             const struct bvm_vm_config *config,
+                             struct bvm_behavior_image current)
+{
+    struct span spans[WRITABLE_SPANS];
+    writable_spans(vm, config, spans);
+    for (size_t i = 0; i < WRITABLE_SPANS; ++i) {
+        if (overlaps(bytes, spans[i])) {
+            return true;
+        }
+    }
+    const struct bvm_vm_provision *provision = vm->private_provision;
+    if (provision != NULL &&
+        (overlaps(bytes, (struct span){provision, sizeof(*provision)}) ||
+         (provision->initial != NULL &&
+          overlaps(bytes, (struct span){provision->initial, sizeof(*provision->initial)})))) {
+        return true;
+    }
+    return overlaps(bytes, (struct span){current.bytes, current.size}) ||
+           overlaps_authority(bytes, config);
+}
+
 static struct bvm_vm_load_result check_image(const struct bvm_vm *vm,
                                               const struct bvm_vm_config *config,
                                               struct bvm_behavior_image image,
@@ -133,21 +241,13 @@ static struct bvm_vm_load_result check_image(const struct bvm_vm *vm,
     const struct span bytes = {image.bytes, image.size};
     /* Even a capacity-rejected preload initializes an empty VM. Establish
      * disjointness from that write before returning an admission failure. */
-    if (overlaps(bytes, (struct span){vm, sizeof(*vm)})) {
-        return (struct bvm_vm_load_result){BVM_ERR_ARGUMENT, BVM_PACKAGE_ACCEPT};
-    }
     if (image.size > config->package_limit) {
-        return (struct bvm_vm_load_result){BVM_ERR_ADMISSION, BVM_PACKAGE_CAPACITY};
-    }
-    const struct span active = {current.bytes, current.size};
-    struct span spans[WRITABLE_SPANS];
-    writable_spans(vm, config, spans);
-    for (size_t i = 1; i < WRITABLE_SPANS; ++i) {
-        if (overlaps(bytes, spans[i])) {
+        if (overlaps(bytes, (struct span){vm, sizeof(*vm)})) {
             return (struct bvm_vm_load_result){BVM_ERR_ARGUMENT, BVM_PACKAGE_ACCEPT};
         }
+        return (struct bvm_vm_load_result){BVM_ERR_ADMISSION, BVM_PACKAGE_CAPACITY};
     }
-    if (overlaps(bytes, active) || overlaps_authority(bytes, config)) {
+    if (overlaps_machine(bytes, vm, config, current)) {
         return (struct bvm_vm_load_result){BVM_ERR_ARGUMENT, BVM_PACKAGE_ACCEPT};
     }
     return (struct bvm_vm_load_result){BVM_OK, BVM_PACKAGE_ACCEPT};
@@ -164,14 +264,22 @@ static struct bvm_vm_load_result admit(struct bvm_vm *vm, struct bvm_behavior_im
         .bindings = config->bindings[bank], .binding_capacity = config->binding_capacity,
     };
     struct bvm_verified_package *view = &vm->private_views[bank];
-    const enum bvm_package_admission admission = vm->private_typed
-        ? bvm_package_verify_typed_machine(
+    enum bvm_package_admission admission;
+    if (config->locations != NULL) {
+        admission = bvm_package_verify_location_machine(
             view, image.bytes, image.size, &authority, &storage,
-            config->scratch, config->scratch_size, config->fuel_ceiling, config->signature)
-        : bvm_package_verify_machine_msleep(
+            config->scratch, config->scratch_size, config->fuel_ceiling, config->signature,
+            config->locations, bank);
+    } else if (vm->private_typed) {
+        admission = bvm_package_verify_typed_machine(
+            view, image.bytes, image.size, &authority, &storage,
+            config->scratch, config->scratch_size, config->fuel_ceiling, config->signature);
+    } else {
+        admission = bvm_package_verify_machine_msleep(
             view, image.bytes, image.size, &authority, &storage,
             config->scratch, config->scratch_size, config->fuel_ceiling, config->signature,
             config->msleep);
+    }
     if (admission != BVM_PACKAGE_ACCEPT) {
         return (struct bvm_vm_load_result){BVM_ERR_ADMISSION, admission};
     }
@@ -187,7 +295,8 @@ static struct bvm_vm_load_result admit(struct bvm_vm *vm, struct bvm_behavior_im
 }
 
 static struct bvm_vm_load_result init(struct bvm_vm *vm, const struct bvm_vm_config *config,
-                                      const struct bvm_behavior_image *initial, bool typed)
+                                      const struct bvm_behavior_image *initial, bool typed,
+                                      bool locations)
 {
     if (vm != NULL && vm->private_self == vm && vm->private_instance.private_busy) {
         return (struct bvm_vm_load_result){BVM_ERR_BUSY, BVM_PACKAGE_ACCEPT};
@@ -196,7 +305,7 @@ static struct bvm_vm_load_result init(struct bvm_vm *vm, const struct bvm_vm_con
         (vm->private_provision != NULL &&
          (vm->private_provision->object != vm || vm->private_provision->config != config ||
           vm->private_provision->initial != initial || vm->private_typed != typed)) ||
-        !valid_config(vm, config, typed) ||
+        !valid_config(vm, config, typed, locations) ||
         (config->sealed && initial == NULL)) {
         return (struct bvm_vm_load_result){BVM_ERR_ARGUMENT, BVM_PACKAGE_ACCEPT};
     }
@@ -217,13 +326,19 @@ static struct bvm_vm_load_result init(struct bvm_vm *vm, const struct bvm_vm_con
 struct bvm_vm_load_result bvm_vm_init(struct bvm_vm *vm, const struct bvm_vm_config *config,
                                       const struct bvm_behavior_image *initial)
 {
-    return init(vm, config, initial, false);
+    return init(vm, config, initial, false, false);
 }
 
 struct bvm_vm_load_result bvm_vm_init_typed(struct bvm_vm *vm, const struct bvm_vm_config *config,
                                             const struct bvm_behavior_image *initial)
 {
-    return init(vm, config, initial, true);
+    return init(vm, config, initial, true, false);
+}
+
+struct bvm_vm_load_result bvm_vm_init_locations(
+    struct bvm_vm *vm, const struct bvm_vm_config *config, const struct bvm_behavior_image *initial)
+{
+    return init(vm, config, initial, true, true);
 }
 
 struct bvm_vm_load_result bvm_init(struct bvm_vm *vm)
@@ -232,7 +347,9 @@ struct bvm_vm_load_result bvm_init(struct bvm_vm *vm)
         vm->private_provision->object != vm) {
         return (struct bvm_vm_load_result){BVM_ERR_ARGUMENT, BVM_PACKAGE_ACCEPT};
     }
-    return init(vm, vm->private_provision->config, vm->private_provision->initial, vm->private_typed);
+    const struct bvm_vm_config *config = vm->private_provision->config;
+    return init(vm, config, vm->private_provision->initial, vm->private_typed,
+                config != NULL && config->locations != NULL);
 }
 
 enum bvm_status bvm_vm_deinit(struct bvm_vm *vm)
@@ -378,15 +495,15 @@ enum bvm_status bvm_vm_pop_u32(struct bvm_vm *vm, uint32_t *value)
     return status;
 }
 
-enum bvm_status bvm_vm_invoke(struct bvm_vm *vm, enum bvm_call_context context,
-                              struct bvm_signature signature, const uint32_t *args,
-                              uint32_t *result)
+static enum bvm_status check_call(const struct bvm_vm *vm, enum bvm_call_context context,
+                                  struct bvm_signature signature, const uint32_t *args,
+                                  const void *result, bool locations)
 {
     const enum bvm_status status = runnable(vm);
     if (status != BVM_OK) {
         return status;
     }
-    if (!vm->private_typed) {
+    if (!vm->private_typed || (vm->private_config->locations != NULL) != locations) {
         return BVM_ERR_ARGUMENT;
     }
     if (context != BVM_CALL_THREAD) {
@@ -413,5 +530,95 @@ enum bvm_status bvm_vm_invoke(struct bvm_vm *vm, enum bvm_call_context context,
             return BVM_ERR_INPUT_TYPE;
         }
     }
-    return bvm_exec_typed_machine(&vm->private_instance, args, result);
+    return BVM_OK;
+}
+
+enum bvm_status bvm_vm_invoke(struct bvm_vm *vm, enum bvm_call_context context,
+                              struct bvm_signature signature, const uint32_t *args,
+                              uint32_t *result)
+{
+    const enum bvm_status status = check_call(vm, context, signature, args, result, false);
+    return status == BVM_OK ? bvm_exec_typed_machine(&vm->private_instance, args, result, NULL) : status;
+}
+
+static struct span loan_span(const struct bvm_location_config *config,
+                             const struct bvm_object_loan *loan)
+{
+    return (struct span){
+        loan->rights == BVM_LOCATION_RW ? loan->object.write : loan->object.read,
+        bvm_location_find_type(config, loan->type_id)->size,
+    };
+}
+
+static enum bvm_status invoke_locations(
+    struct bvm_vm *vm, enum bvm_call_context context, struct bvm_signature signature,
+    const uint32_t *args, const struct bvm_object_loan *objects, uint8_t object_count,
+    void *result, bool native_result)
+{
+    const enum bvm_status status = check_call(vm, context, signature, args, result, true);
+    if (status != BVM_OK) {
+        return status;
+    }
+    const struct bvm_location_config *config = vm->private_config->locations;
+    const uint8_t type = result == NULL ? 0u : signature.types[signature.argc];
+    const struct span output = {result, result == NULL ? 0u :
+        (native_result && type == BVM_LITERAL_BOOL ? sizeof(bool) : sizeof(uint32_t))};
+    if (object_count != config->object_count) {
+        return BVM_ERR_INPUT_COUNT;
+    }
+    if (objects == NULL) {
+        return BVM_ERR_ARGUMENT;
+    }
+    for (size_t i = 0; i < object_count; ++i) {
+        if (objects[i].type_id != config->objects[i].type_id ||
+            objects[i].rights != config->objects[i].rights) {
+            return BVM_ERR_INPUT_TYPE;
+        }
+        const struct span a = loan_span(config, &objects[i]);
+        if (a.ptr == NULL) {
+            return BVM_ERR_ARGUMENT;
+        }
+        if (overlaps(a, (struct span){objects, (size_t)object_count * sizeof(*objects)}) ||
+            overlaps(a, (struct span){signature.types, bvm_signature_size(signature)}) ||
+            overlaps(a, (struct span){args, (size_t)signature.argc * sizeof(*args)}) ||
+            overlaps(a, output) ||
+            overlaps_machine(a, vm, vm->private_config, vm->private_image)) {
+            return BVM_ERR_LOAN_OVERLAP;
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if ((objects[i].rights == BVM_LOCATION_RW || objects[j].rights == BVM_LOCATION_RW) &&
+                overlaps(a, loan_span(config, &objects[j]))) {
+                return BVM_ERR_LOAN_OVERLAP;
+            }
+        }
+    }
+    if (!native_result || result == NULL || type == BVM_LITERAL_U32) {
+        return bvm_exec_typed_machine(&vm->private_instance, args, result, objects);
+    }
+    uint32_t cell;
+    const enum bvm_status execution = bvm_exec_typed_machine(&vm->private_instance, args, &cell, objects);
+    if (execution == BVM_OK) {
+        if (type == BVM_LITERAL_BOOL) {
+            *(bool *)result = cell != 0u;
+        } else {
+            *(int32_t *)result = bvm_cell_as_i32(cell);
+        }
+    }
+    return execution;
+}
+
+enum bvm_status bvm_vm_invoke_locations(
+    struct bvm_vm *vm, enum bvm_call_context context, struct bvm_signature signature,
+    const uint32_t *args, const struct bvm_object_loan *objects, uint8_t object_count,
+    uint32_t *result)
+{
+    return invoke_locations(vm, context, signature, args, objects, object_count, result, false);
+}
+
+enum bvm_status bvm_vm_invoke_locations_typed(
+    struct bvm_vm *vm, enum bvm_call_context context, struct bvm_signature signature,
+    const uint32_t *args, const struct bvm_object_loan *objects, uint8_t object_count,
+    void *result)
+{
+    return invoke_locations(vm, context, signature, args, objects, object_count, result, true);
 }

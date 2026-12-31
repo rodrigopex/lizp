@@ -104,13 +104,35 @@ The verified argument prefix uses data cells and is refreshed on every call.
 Bytecode can read it but cannot write it. The operand stack starts empty.
 Preflight failures do not execute code or modify caller output. Execution
 faults preserve prior stores and native effects but publish no result.
-Replacement still verifies before activating the candidate. No sleep,
-structured inputs, object locations or borrowed storage are introduced.
+Replacement still verifies before activating the candidate. The v3 profile
+does not support sleep or object inputs.
 
 [Machine contract v2](spec/lizp-machine-contract-v2.md) exports the signature,
 grants and limits of a replaceable typed machine. See the
 [typed machine sample](samples/host/typed_machine/README.md) for an
 independent replacement build and an example C call.
+
+### Verified native locations
+
+[Package v4](spec/package-v4.md) adds borrowed C structure parameters to the
+typed thread call, including mixed scalar/object signatures. The generated C
+prototype takes ordinary typed pointers, const or mutable. Use `bvm_init()`
+and the generated call as before, or provision with `bvm_vm_init_locations()`
+and call `bvm_vm_invoke_locations()`. Native type, member and authority IDs
+are explicit. Object borrows expire at return or fault, and writable loans
+must not overlap any other loan. No object address lives in the bytecode,
+operand stack or installed plan.
+
+The target independently resolves verified `LOAD`/`STORE` places and checks
+rights at the root and every member. Scalar fields use checked
+representations; for example, a C `uint16_t` reads as `u32`, and a value over
+65535 faults before a store. Runtime field witnesses depend on the linked
+C layout, not the package. [Machine contract v3](spec/lizp-machine-contract-v3.md)
+and the [two-layout host sample](samples/host/native_locations/README.md)
+show how to compile the same independent policy for both layouts. Plan
+slots have a separate per-bank capacity and are not data cells. No
+ownership transfer, arrays, text, structure construction or object
+arguments to behavior-to-native calls are part of this profile.
 
 ## Language, encoding and admission
 
