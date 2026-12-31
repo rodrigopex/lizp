@@ -92,6 +92,17 @@ capacities. Equality fits. The binding limit bounds the behavior's actual
 imports, not the size of the available native catalog. A rejected check
 reports the limit's source location and writes no artifacts.
 
+Across all contract versions, a [compact plan](../frontends/lizp/README.md#planned-machine-memory)
+adds `:arena-cells`. This jointly limits the sum of stack and data cells
+in each package, in addition to their separate limits. The ceiling cannot
+exceed the sum of those limits and must cover the scalar arguments (at
+least one cell for v1). For contracts v4 and v5 this field also requires
+`:scope-slots` (0..65535, at least `:text-scopes` when present), the maximum
+simultaneous depth of owning, selection and text scopes together. No other
+contract may specify `:scope-slots`. The target checks these bounds through
+the actual arena length and scope stack capacity. A reader unaware of
+these fields rejects the contract rather than promising more than fits.
+
 A successful build writes `package.bvmp`, `package.inc` and
 `resources.json`. They match the trait build for the same behavior, grants
 and compiler settings. A contract replaces `--trait` on the package

@@ -28,6 +28,9 @@ BEHAVIOR_REQUIRED = frozenset((":requires",))
 PACKAGE_VERSIONS = (1, 2, 3, 4, 5)
 LOCATION_LIMIT = ":location-slots"
 OWNED_LIMIT = ":owned-registers"
+MEMORY_LIMIT = ":memory"
+ARENA_LIMIT = ":arena-cells"
+SCOPE_LIMIT = ":scope-slots"
 
 # Units match bvm_vm_config, including scratch bytes and per-bank binding slots.
 # A minimal u32 echo package is a 50-byte header, 15-byte entry and HALT;
@@ -53,5 +56,5 @@ def vm_limits(typed, argc=0, object_count=0, lifetime=False):
     return limits
 
 
-VM_FLAGS = frozenset((":sealed", ":implements", ":preload", ":allow-msleep"))
-VM_OPTIONS = frozenset(VM_LIMITS) | VM_FLAGS | {LOCATION_LIMIT, OWNED_LIMIT}
+VM_FLAGS = frozenset((":sealed", ":implements", ":preload", ":allow-msleep", ":compact"))
+VM_OPTIONS = frozenset(VM_LIMITS) | VM_FLAGS | {LOCATION_LIMIT, OWNED_LIMIT, MEMORY_LIMIT}

@@ -13,7 +13,7 @@ from .native_build import (
 from .ir import Effects
 from .native_locations import LoanParameter, parse_schema, public_structure_lines
 from .native_lifetimes import parse_registers, require_registers
-from .options import LOCATION_LIMIT, OWNED_LIMIT, VM_LIMITS, vm_limits
+from .options import ARENA_LIMIT, SCOPE_LIMIT, LOCATION_LIMIT, OWNED_LIMIT, VM_LIMITS, vm_limits
 from .reader import Diagnostic, ListNode, Span, invalid_utf8, read
 from .trait_build import (
     MACHINE_ENTRY_ID, Trait, _name, _options, add_trait_libraries, compile_trait_behavior,
@@ -89,6 +89,9 @@ def export_contract(machine: Machine) -> Output:
              f" :entry-id {entry.id}",
              f"  :profile {entry.profile.name.lower()} {args} :result {result}"]
     lines.extend(f"  {key} {machine.limits[key]}" for key in VM_LIMITS)
+    for key in (ARENA_LIMIT, SCOPE_LIMIT):
+        if key in machine.limits:
+            lines.append(f"  {key} {machine.limits[key]}")
     if machine.locations:
         lines.append(f"  {LOCATION_LIMIT} {machine.limits[LOCATION_LIMIT]}")
         if machine.locations.lifetime:
@@ -160,7 +163,7 @@ def read_contract(path) -> MachineContract:
         raise Diagnostic("expected only one machine-contract form", forms[1].span)
     form = forms[0]
     machine_name(form.items[1])
-    fields, children = _options(form.items[2:], _FIELDS | {":input", ":args", LOCATION_LIMIT, OWNED_LIMIT},
+    fields, children = _options(form.items[2:], _FIELDS | {":input", ":args", ARENA_LIMIT, SCOPE_LIMIT, LOCATION_LIMIT, OWNED_LIMIT},
                                 _FIELDS, form)
     version = _uint(fields[":version"], 4, ":version", 1)
     typed = version >= 2
@@ -196,6 +199,17 @@ def read_contract(path) -> MachineContract:
               for key, (maximum, minimum) in vm_limits(
                   typed, len(manifest.entries[0].args),
                   len(location_schema.objects) if location_schema else 0, lifetime).items()}
+    if ARENA_LIMIT in fields:
+        stack, data = limits[":stack-cells"][0], limits[":data-cells"][0]
+        node = fields[ARENA_LIMIT]
+        minimum = len(manifest.entries[0].args) if typed else 1
+        limits[ARENA_LIMIT] = (_uint(node, stack + data, ARENA_LIMIT, minimum), node.span)
+    if (SCOPE_LIMIT in fields) != (lifetime and ARENA_LIMIT in fields):
+        raise Diagnostic(":scope-slots must accompany :arena-cells exactly for lifetime contracts", form.span)
+    if SCOPE_LIMIT in fields:
+        node = fields[SCOPE_LIMIT]
+        minimum = 0
+        limits[SCOPE_LIMIT] = (_uint(node, 65535, SCOPE_LIMIT, minimum), node.span)
 
     libraries, custom = [], []
     for child in children:
@@ -246,7 +260,7 @@ def analyze_contract(source, *, contract_path, behavior_name=None, tier="builtin
     compiled, warnings = compile_trait_behavior(
         source, contract.trait, behavior_name=behavior_name, tier=tier,
         required_package_version=contract.trait.package_version)
-    for key, required in machine_requirements(compiled).items():
+    for key, required in machine_requirements(compiled, compact=ARENA_LIMIT in contract.limits).items():
         limit, span = contract.limits[key]
         if required > limit:
             raise Diagnostic(f"{key}: behavior requires {required}, machine limit is {limit}", span)

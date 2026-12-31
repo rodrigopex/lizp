@@ -1,0 +1,1 @@
+(vm sealed :implements arithmetic :sealed t :preload accumulate)

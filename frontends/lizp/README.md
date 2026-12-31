@@ -89,7 +89,7 @@ Compile `bvm_machine_counter.c` with the generated headers, `core/` and
 `LZ_VM_GET(counter)`. Repeat `--vm-source FILE` on the access command for
 additional machines. There is no runtime name lookup.
 
-An empty machine needs explicit `:stack-cells`, `:data-cells`,
+An empty fixed machine needs explicit `:stack-cells`, `:data-cells`,
 `:binding-slots` (per bank), `:scratch-bytes`, `:package-bytes` and
 `:fuel`. A preload supplies omitted minima. Reserve extra capacity for
 larger replacement behaviors. `:sealed t` requires a preload and prevents
@@ -99,6 +99,80 @@ replacement. See [machine lifetimes](../../PROJECT.md#trait-backed-machine).
 selects the library; `(import std)` makes it available in the source.
 The [Zephyr sleep binding](../../samples/zephyr/msleep/README.md) requires
 an explicit sleep contract, package v2 and dedicated init/run functions.
+
+### Planned machine memory
+
+Use `--plan-memory` for a preload-only plan. Repeat `--known-behavior-source FILE`
+to include all matching declarations from explicit source files. This option
+also selects planning. A separate `--behavior-source` is still required for
+the selected `:preload`; list that same file as a known source if you want its
+other behaviors considered. For a replaceable machine the compiler excludes
+other traits, wire profiles and packages over the explicit fuel ceiling.
+A sealed machine plans for its preload alone. Without an eligible workload or
+preload, provide `:memory N` and a `:fuel` ceiling. The dedicated sleep
+integration continues to use fixed provisioning.
+
+```lisp
+(vm automatic :implements arithmetic :preload accumulate)
+(vm bounded :implements arithmetic :preload accumulate :memory 568 :fuel 160)
+(vm vacant :implements arithmetic :memory 568 :fuel 160)
+```
+
+`N` caps **private** static RAM on the target. By default the plan uses the maximum
+required stack and maximum required data together as its minimum arena,
+so the unchanged public machine contract can describe a conservatively
+guaranteed rectangle. Typed C storage, binding/plan banks, metadata, and
+padding in the private allocation count against the cap. C checks the
+actual ABI with `sizeof`, `offsetof`, `_Alignof` and `_Static_assert`;
+a budget that cannot fit is not rounded up. A cap reserves at least one
+scalar cell and spends remaining aligned space on that arena. Old resource
+options still work as explicit bounds; none are required for a known
+workload. Capped replaceable machines reserve binding slots for the trait's
+grants unless explicitly limited. Place plans and owned registers are
+inferred from known workloads unless explicitly provisioned.
+
+Use `:compact t` on a `vm` to plan for simultaneous peaks instead. This
+selects planning and requires a preload or eligible known workload. For
+example, `(vm monitor :implements arithmetic :preload accumulate :compact t
+:memory 1024)` treats 1024 bytes as a ceiling, not an allocation request.
+It allocates the largest **per-behavior sum** of stack and data cells and
+uses the deepest simultaneous lexical scope stack across the workloads.
+The scope stack also accommodates any explicit `:text-scopes` reservation.
+Binding, scalar and package limits do not grow to consume unused budget.
+Individual limits still apply, but increasing one does not increase the
+joint limit. Include future policies as known sources if they need more
+combined space. Compact exports add `:arena-cells` and, for v5/v6 packages,
+`:scope-slots`; older compilers reject these unknown fields. This changes
+neither package bytes nor default machine declarations.
+
+`vm_resources.json` lists the workload requirements, guaranteed capacities,
+runtime ceilings and private components. The generated header exposes
+`BVM_MACHINE_NAME_SHARED_SCRATCH_BYTES`; the generated size functions
+report target private bytes and scalar arena cells. The group allocates
+one verifier workspace sized to the maximum advertised minimum across its
+machines. This includes enough scratch for the preload even when every private
+cell is in use. The workspace descriptor, lock and scratch are separate from
+each machine's cap. The cap does not include code, immutable descriptors and
+package bytes (place in read-only memory for flash targets), unrelated linker
+section gaps, caller/native stacks or caller-owned objects.
+
+`--export-machine-contract` advertises the safe capacities
+in `vm_resources.json`, not spare target-dependent scalar cells or unused
+group scratch. Any package satisfying those resource limits can fully
+verify using the shared reserve regardless of which package is active;
+the target still checks code and grants independently. For a capped
+noncompact replaceable VM with no explicit stack and data ceilings, a package built
+against the trait can use the real combined arena up to wire limits.
+Without explicit `:package-bytes`, the capped runtime also accepts framing
+up to at least 65,535 bytes; this is a size check on borrowed bytes, not
+private RAM provisioning. No build-time promise is made for held-out
+packages outside the exported contract: private capacity, package framing,
+grants or the currently available verifier span can limit them.
+
+Use `bvm_init_with_workspace(LZ_VM_GET(name), &group)` with planned output;
+the invocation interface does not change. See the
+[C example](../../samples/host/memory/README.md) for group ownership and
+transaction outcomes.
 
 ### Typed thread machine signatures
 

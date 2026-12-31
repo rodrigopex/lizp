@@ -58,7 +58,7 @@ preloads a behavior. All files are explicit build inputs.
 | Compiler output | Use |
 |---|---|
 | `--emit package --trait …` | `package.bvmp`, C initializer `package.inc` and `resources.json` for a selected behavior, independent of any one machine. |
-| `--emit vm --trait …` | `bvm_machine_NAME.c`, `.h` and `vm_resources.json`, including the fixed capacities and optional preload requirements. |
+| `--emit vm --trait …` | `bvm_machine_NAME.c`, `.h` and `vm_resources.json`, including capacities and optional preload requirements. |
 | `--emit vm … --export-machine-contract` | Also write `machine-contract.lizp` for a replaceable package v1 machine without sleep. It contains only public grants and resolved limits. |
 | `--emit package --machine-contract …` | Same portable package outputs as the trait path, with the requirements checked against the exported machine limits. |
 | `--emit vm-access` | `lz_vms.h` with `LZ_VM_GET(name)` for the explicitly listed machines. No runtime registry. |
@@ -69,7 +69,7 @@ For a normal generated machine, call `bvm_init(LZ_VM_GET(name))`, then
 shows this sequence. The [C API](core/bvm_vm.h) also supports caller
 provisioning via `bvm_vm_init()`.
 
-- An empty machine requires six bounds: stack cells, data cells, binding
+- An empty **fixed** machine requires six bounds: stack cells, data cells, binding
   slots **per bank**, verifier scratch bytes, package bytes and fuel.
   A preload can supply omitted minima. A sealed machine requires a
   preload and refuses replacement. Preloads are independently verified.
@@ -89,6 +89,32 @@ The [machine contract specification](spec/lizp-machine-contract-v1.md) and
 independent package compilation for an already-linked machine. No update
 transport, package authentication, durable storage, rollback or state
 migration is provided.
+
+### Planned machine memory
+
+Opt in with `--plan-memory`, `--known-behavior-source FILE` or a `:memory N`
+declaration. The compiler can size private storage from the selected preload
+and explicit, compatible workload files, or enforce a private byte cap in the
+target C build. The scalar stack and data share a real `uint32_t` arena; the
+two binding/plan banks, lifetime scope indices and real typed register
+arrays stay private. Existing declarations default to fixed storage and
+existing package and machine contract formats are unchanged.
+
+Planned machines initialize with `bvm_init_with_workspace` or
+`bvm_vm_init_planned`. The caller supplies one nonblocking verifier loan per
+group. Transitions serialize on that group; execution on different machines
+does not. The caller still serializes all operations on each machine.
+Initialization independently verifies the immutable preload using shared
+scratch alone. On later rejection, an ordinary load preserves active state,
+bindings and I/O. Explicit `bvm_vm_force_load` may reclaim private scalar
+storage only if releasing active state would meet the decoded scratch
+requirement. A failed forced admission recovers a fresh preload or leaves
+an empty machine. `bvm_vm_restore` safely reinstalls that immutable preload.
+Neither operation invokes behavior or rolls back native effects.
+
+The [compiler reference](frontends/lizp/README.md#planned-machine-memory)
+defines sizing and contract limits. The [runnable sample](samples/host/memory/README.md)
+exercises safe, forced, recovered, empty and busy transitions.
 
 ### Typed thread machines
 

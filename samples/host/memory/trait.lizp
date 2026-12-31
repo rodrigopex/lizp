@@ -1,0 +1,5 @@
+(vm-trait arithmetic :id 9601 :input u32 :result u32
+  (defnative math.add :id 17 :args (u32 u32) :returns u32
+    :c-function board_add :effects nonblocking :binding adapter)
+  (defnative math.scale :id 18 :args (u32) :returns u32
+    :c-function board_scale :effects nonblocking :binding adapter))

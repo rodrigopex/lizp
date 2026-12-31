@@ -184,7 +184,7 @@ def public_structure_lines(schema):
         yield "  )"
 
 
-def location_c(schema, prefix, capacity, *, registers=None, natives=()):
+def location_c(schema, prefix, capacity, *, storage, scope_slots, registers=None, natives=()):
     """Generate projections using address-of (no layout in the public contract)."""
     lines, types = [], []
     for _, typ in sorted(schema.types.items(), key=lambda pair: pair[1].id):
@@ -236,14 +236,13 @@ def location_c(schema, prefix, capacity, *, registers=None, natives=()):
             lines.append(f"    {{UINT32_C({obj.authority_id}), UINT32_C({obj.type_id}), "
                          f"{obj.position}, {obj.rights}}},")
         lines.append("};")
-    banks = [f"{prefix}_locations_{i}" if capacity else "NULL" for i in range(2)]
-    if capacity:
-        lines.extend(f"static struct bvm_location_plan {bank}[{capacity}];" for bank in banks)
+    banks = [storage.array(lines, "struct bvm_location_plan", f"{prefix}_locations_{i}", capacity)
+             for i in range(2)]
     lifetime_field = []
     if schema.lifetime:
         from .native_lifetimes import lifetime_c
 
-        lines.extend(lifetime_c(schema, prefix, registers, natives))
+        lines.extend(lifetime_c(schema, prefix, registers, natives, storage, scope_slots))
         lifetime_field = [f"    .lifetimes = &{prefix}_lifetimes,"]
     lines.extend((
         f"static const struct bvm_location_config {prefix}_locations = {{",

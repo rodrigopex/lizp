@@ -487,6 +487,39 @@ if(BUILD_TESTING)
              frontends.lizp.tests.test_native_lifetimes)
     set_tests_properties(lizp_native_lifetimes PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
 
+    add_subdirectory(samples/host/memory)
+
+    # The planned v5 machine and its update use the same public contract
+    # round-trip as the fixed sample, with no declared resource partitions.
+    set(planned_owned "${PROJECT_BINARY_DIR}/generated/planned_owned")
+    set(planned_decl "${PROJECT_SOURCE_DIR}/tests/fixtures/planned_memory/owned.lizp")
+    set(planned_c "${planned_owned}/bvm_machine_planned_owned.c")
+    set(planned_h "${planned_owned}/bvm_machine_planned_owned.h")
+    set(planned_inc "${planned_owned}/replacement/package.inc")
+    add_custom_command(OUTPUT "${planned_c}" "${planned_h}" "${planned_inc}"
+        COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tools/lizpc"
+                "${planned_decl}" --emit vm --declarations board_api.h
+                --trait "${lifetime_source}/trait.lizp" --behavior-source "${lifetime_source}/initial.lizp"
+                --known-behavior-source "${lifetime_source}/replacement.lizp"
+                --export-machine-contract --out-dir "${planned_owned}"
+        COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tools/lizpc"
+                "${lifetime_source}/replacement.lizp" --emit package
+                --machine-contract "${planned_owned}/machine-contract.lizp"
+                --out-dir "${planned_owned}/replacement"
+        DEPENDS "${planned_decl}" "${lifetime_source}/trait.lizp" "${lifetime_source}/initial.lizp"
+                "${lifetime_source}/replacement.lizp" ${BVM_LIZPC_DEPENDS}
+        VERBATIM)
+    add_executable(bvm_planned_lifetimes_test tests/test_bvm_planned_lifetimes.c
+                   "${planned_c}" "${planned_h}" "${planned_inc}")
+    target_include_directories(bvm_planned_lifetimes_test PRIVATE libraries/std
+                               "${lifetime_source}" "${planned_owned}")
+    target_link_libraries(bvm_planned_lifetimes_test PRIVATE bvm)
+    target_compile_options(bvm_planned_lifetimes_test PRIVATE ${bvm_strict_prototype_flags} ${bvm_sanitizer_flags})
+    add_test(NAME planned_memory_native_lifetimes COMMAND bvm_planned_lifetimes_test)
+    add_test(NAME lizp_vm_memory COMMAND "${Python3_EXECUTABLE}" -B -m unittest
+             frontends.lizp.tests.test_vm_memory)
+    set_tests_properties(lizp_vm_memory PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+
     set(tick_source "${PROJECT_SOURCE_DIR}/tests/fixtures/typed_machine")
     set(tick_generated "${typed_generated}/tick")
     set(tick_c "${tick_generated}/bvm_machine_tick.c")

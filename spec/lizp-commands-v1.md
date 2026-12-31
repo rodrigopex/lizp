@@ -43,7 +43,7 @@ UTF-8 JSON, one object:
 | `commands` | Every `lizpc` invocation, in CMake call order. May be empty. |
 | `directory` | Absolute working directory of the invocation. Relative paths in `arguments` resolve against it. |
 | `arguments` | Exactly the argument list `lizpc` receives, without the interpreter or `tools/lizpc` path. |
-| `inputs` | Absolute application `.lizp` paths: the positional source plus any `--trait`, `--machine-contract`, `--behavior-source` and `--vm-source`. Unique, in argument order. |
+| `inputs` | Absolute application `.lizp` paths: the positional source plus any `--trait`, `--machine-contract`, `--behavior-source`, `--known-behavior-source` and `--vm-source`. Unique, in argument order. |
 
 `--declarations` names a C header that generated code includes; `lizpc` does
 not read it, so it is not an input.

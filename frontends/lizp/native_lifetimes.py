@@ -58,9 +58,8 @@ def require_registers(compiled, registers, schema, span):
                              f"{local} local and {persistent} persistent registers", span)
 
 
-def lifetime_c(schema, prefix, registers, natives):
+def lifetime_c(schema, prefix, registers, natives, storage, scopes):
     lines, reg_rows, native_rows = [], [], []
-    scope_capacity = sum(local for local, _ in registers.values())
     types = {t.id: t for t in schema.types.values()}
     for ident, (local, persistent) in sorted(registers.items()):
         if not local and not persistent:
@@ -79,7 +78,7 @@ def lifetime_c(schema, prefix, registers, natives):
             if not count:
                 continue
             array = f"{name}_{'persistent' if kind else 'local'}"
-            lines.append(f"static {tag} {array}[{count}];")
+            array = storage.array(lines, tag, array, count)
             for i in range(count):
                 reg_rows.append(f"    {{UINT32_C({ident}), {i}, {str(kind).lower()}, "
                                 f"&{array}[{i}], {name}_zero, {op}}},")
@@ -95,16 +94,15 @@ def lifetime_c(schema, prefix, registers, natives):
     if reg_rows:
         register_array = f"{prefix}_registers"
         lines.extend((f"static const struct bvm_owned_register {register_array}[] = {{", *reg_rows, "};"))
-    if scope_capacity:
-        scope_array = f"{prefix}_scopes"
-        lines.append(f"static uint16_t {scope_array}[{scope_capacity}];")
+    if scopes:
+        scope_array = storage.array(lines, "uint16_t", f"{prefix}_scopes", scopes)
     if native_rows:
         native_array = f"{prefix}_object_natives"
         lines.extend((f"static const struct bvm_object_native {native_array}[] = {{", *native_rows, "};"))
     lines.extend((
         f"static const struct bvm_lifetime_config {prefix}_lifetimes = {{",
         f"    .registers = {register_array}, .register_count = {len(reg_rows)},",
-        f"    .scopes = {scope_array}, .scope_capacity = {scope_capacity},",
+        f"    .scopes = {scope_array}, .scope_capacity = {scopes},",
         f"    .natives = {native_array}, .native_count = {len(native_rows)},",
         "};",
     ))

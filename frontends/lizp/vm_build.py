@@ -12,12 +12,13 @@ from .native_build import (
     Manifest, ManifestError, NativeDescriptor, Output, _c_literal_types, _c_type, _declaration_include, _symbol,
     _uint, generate_c, read_source, write_outputs,
 )
-from .options import LOCATION_LIMIT, OWNED_LIMIT, VM_LIMITS as LIMITS, VM_OPTIONS, vm_limits
+from .options import ARENA_LIMIT, LOCATION_LIMIT, MEMORY_LIMIT, OWNED_LIMIT, SCOPE_LIMIT, VM_LIMITS as LIMITS, VM_OPTIONS, vm_limits
 from .ir import Scalar
 from .package import CompiledPackage
 from .reader import Diagnostic, ListNode, Literal, Span, Symbol, read
 from .native_locations import LoanParameter, LocationSchema, location_c
 from .native_lifetimes import parse_registers, require_registers
+from .vm_memory import MemoryPlan, PrivateArrays, memory_c
 
 def machine_name(node):
     name = _symbol(node, "a machine name")
@@ -70,7 +71,7 @@ def analyze_access(sources) -> tuple[Output, ...]:
     return (("lz_vms.h", "\n".join(lines) + "\n", "ascii"),)
 
 
-def machine_requirements(compiled: CompiledPackage) -> dict[str, int]:
+def machine_requirements(compiled: CompiledPackage, *, compact=False) -> dict[str, int]:
     report = compiled.report
     requirements = {
         ":stack-cells": report.stack_cells,
@@ -80,6 +81,10 @@ def machine_requirements(compiled: CompiledPackage) -> dict[str, int]:
         ":package-bytes": report.package_bytes,
         ":fuel": report.entries[0].fuel,
     }
+    if compact:
+        requirements[ARENA_LIMIT] = report.stack_cells + report.data_cells
+        if report.scope_depth is not None:
+            requirements[SCOPE_LIMIT] = report.scope_depth
     if report.location_slots is not None:
         requirements[LOCATION_LIMIT] = report.location_slots
     return requirements
@@ -99,6 +104,13 @@ class Machine:
     typed: bool = False
     locations: LocationSchema | None = None
     registers: dict[int, tuple[int, int]] = field(default_factory=dict)
+    memory: MemoryPlan | None = None
+
+    @property
+    def scope_slots(self):
+        if SCOPE_LIMIT in self.limits:
+            return self.limits[SCOPE_LIMIT]
+        return sum(local for local, _ in self.registers.values())
 
     @property
     def package_version(self):
@@ -109,7 +121,8 @@ def _form(span, name, *items):
     return ListNode((Symbol(name, span), *items), span)
 
 
-def read_machine(path, tier="builtins", *, trait_path=None, behavior_source=None):
+def read_machine(path, tier="builtins", *, trait_path=None, behavior_source=None,
+                 plan_memory=False, known_behavior_sources=()):
     text = read_source(path)
     vm, name = machine_declaration(path, text=text)
     fields, children = {}, []
@@ -156,11 +169,20 @@ def read_machine(path, tier="builtins", *, trait_path=None, behavior_source=None
             raise Diagnostic(":sealed requires t or nil", fields[":sealed"].span)
         sealed = value.value
     manifest = trait.manifest
+    compact = False
+    if ":compact" in fields:
+        value = fields[":compact"]
+        if not isinstance(value, Literal) or type(value.value) is not bool:
+            raise Diagnostic(":compact requires t or nil", value.span)
+        compact = value.value
+    planned = compact or plan_memory or bool(known_behavior_sources) or MEMORY_LIMIT in fields
+    if planned and trait.sleep is not None:
+        raise Diagnostic("planned memory does not support the dedicated msleep machine", vm.span)
     if any(row.symbol == "bvm_init" or
            row.symbol.startswith(("bvm_machine_", "bvm_init_machine_", "lz_vm_", "LZ_VM_"))
            for row in manifest.natives):
         raise ManifestError("native symbol conflicts with generated machine prefix")
-    preload, warnings = None, ()
+    preload, selected, warnings = None, None, ()
     if ":preload" in fields:
         from .trait_build import compile_trait_behavior, _name
         selected = _name(fields[":preload"], "preload name")
@@ -172,11 +194,39 @@ def read_machine(path, tier="builtins", *, trait_path=None, behavior_source=None
         raise Diagnostic("--behavior-source requires :preload NAME", vm.span)
     if sealed and preload is None:
         raise Diagnostic("sealed VM requires a preload", vm.span)
-    inferred = machine_requirements(preload) if preload is not None else {}
+    cap = _uint(fields[MEMORY_LIMIT], 0xFFFFFFFF, MEMORY_LIMIT, 1) if MEMORY_LIMIT in fields else None
+    workloads = [(selected, preload)] if preload is not None else []
+    if planned and not sealed:
+        from .trait_build import compile_known_behaviors
+        fuel = _uint(fields[":fuel"], 65535, ":fuel", 1) if ":fuel" in fields else 65535
+        for source in dict.fromkeys(known_behavior_sources):
+            for known, package, notes in compile_known_behaviors(
+                    source, trait, tier=tier, exclude=selected if source == behavior_source else None):
+                if package.report.entries[0].fuel <= fuel:
+                    workloads.append((known, package))
+                    warnings += notes
+    if compact and not workloads:
+        raise Diagnostic(":compact requires a compatible known workload or preload", vm.span)
+    if planned and not workloads and cap is None:
+        raise Diagnostic("automatic VM memory requires a compatible known workload or preload; "
+                         "use :memory otherwise", vm.span)
+    requirements = tuple((name, machine_requirements(pkg, compact=compact)) for name, pkg in workloads)
+    inferred = {}
+    for _, needs in requirements:
+        for key, value in needs.items():
+            inferred[key] = max(inferred.get(key, 0), value)
     registers = parse_registers(fields.get(OWNED_LIMIT), trait.locations)
     lifetime = trait.locations is not None and trait.locations.lifetime
-    if lifetime and preload is not None:
-        require_registers(preload, registers, trait.locations, fields.get(OWNED_LIMIT, vm).span)
+    if lifetime:
+        if planned and OWNED_LIMIT not in fields:
+            for _, package in workloads:
+                for ident, local, persistent in package.report.owned_registers:
+                    old_local, old_persistent = registers.get(ident, (0, 0))
+                    registers[ident] = max(local, old_local), max(persistent, old_persistent)
+            if sum(map(sum, registers.values())) + len(trait.locations.objects) > 65535:
+                raise Diagnostic("inferred owned registers plus borrowed roots must fit 65535", vm.span)
+        for _, package in workloads:
+            require_registers(package, registers, trait.locations, fields.get(OWNED_LIMIT, vm).span)
     limits = {}
     if LOCATION_LIMIT in fields and trait.locations is None:
         raise Diagnostic(f"{LOCATION_LIMIT} requires a native-location trait", fields[LOCATION_LIMIT].span)
@@ -185,14 +235,34 @@ def read_machine(path, tier="builtins", *, trait_path=None, behavior_source=None
             len(trait.locations.objects) if trait.locations else 0, lifetime).items():
         if key in fields:
             limits[key] = _uint(fields[key], maximum, key, minimum)
+        elif planned and cap is not None and not sealed and not compact and key == ":binding-slots":
+            limits[key] = len(manifest.natives)
         elif key in inferred:
             limits[key] = inferred[key]
+        elif planned and key != ":fuel":
+            limits[key] = minimum
         else:
             raise Diagnostic(f"empty VM requires explicit {key}", vm.span)
         if limits[key] < inferred.get(key, 0):
-            raise Diagnostic(f"{key} does not fit preload requirement {inferred[key]}", vm.span)
+            scope = "known workload" if planned else "preload"
+            raise Diagnostic(f"{key} does not fit {scope} requirement {inferred[key]}", vm.span)
+    if compact:
+        limits[ARENA_LIMIT] = inferred[ARENA_LIMIT]
+        if lifetime:
+            limits[SCOPE_LIMIT] = inferred[SCOPE_LIMIT]
+    memory = None
+    if planned:
+        runtime_limits = limits.copy()
+        if cap is not None and not sealed and not compact:
+            for key, ceiling in ((":stack-cells", 65534), (":data-cells", 65535),
+                                 (":package-bytes", max(65535, limits[":package-bytes"]))):
+                if key not in fields:
+                    runtime_limits[key] = ceiling
+        minimum_cells = limits.get(ARENA_LIMIT, max(int(cap is not None),
+                                                   limits[":stack-cells"] + limits[":data-cells"]))
+        memory = MemoryPlan(cap, minimum_cells, requirements, runtime_limits)
     return Machine(name, manifest, limits, sealed, preload, warnings,
-                   trait.name, vm.span, trait.sleep, trait.typed, trait.locations, registers)
+                   trait.name, vm.span, trait.sleep, trait.typed, trait.locations, registers, memory)
 
 
 def machine_resources(machine):
@@ -213,7 +283,8 @@ def machine_resources(machine):
                 if row.native.object_args else {})}
             for row in sorted(machine.manifest.natives, key=lambda row: row.native.id)],
         "capacities": machine.limits,
-        "preload_requirements": machine_requirements(machine.preload) if machine.preload else None,
+        "preload_requirements": machine_requirements(
+            machine.preload, compact=ARENA_LIMIT in machine.limits) if machine.preload else None,
     }
     if machine.typed:
         entry, = machine.manifest.entries
@@ -235,7 +306,7 @@ def machine_resources(machine):
             data["native_lifetimes"] = {
                 "registers": [{"type_id": typ, "local": local, "persistent": persistent}
                               for typ, (local, persistent) in sorted(machine.registers.items())],
-                "scope_slots": sum(local for local, _ in machine.registers.values()),
+                "scope_slots": machine.scope_slots,
                 "scope_index_bytes": 2,
                 "typed_object_bytes": "target sizeof per provisioned object",
                 "object_native_count": sum(bool(row.native.object_args) for row in machine.manifest.natives),
@@ -256,6 +327,26 @@ def machine_resources(machine):
             data["msleep"].update(
                 sleep_calls=machine.preload.report.sleep_calls,
                 reservation_ms=machine.preload.report.sleep_reservation_ms)
+    if machine.memory is not None:
+        l = machine.limits
+        data["memory"] = {
+            "private_cap_bytes": machine.memory.cap,
+            "private_components": {
+                "metadata": "sizeof(struct bvm_vm)",
+                "arena_minimum_uint32_cells": machine.memory.minimum_cells,
+                "binding_pointers": 2 * l[":binding-slots"],
+                "location_plans": 2 * l.get(LOCATION_LIMIT, 0),
+                "scope_uint16_indices": machine.scope_slots,
+                "owned_objects": sum(map(sum, machine.registers.values())),
+                "typed_sizes_and_padding": "target sizeof backing and metadata alignment",
+            },
+            "shared_minimum_bytes": l[":scratch-bytes"],
+            "shared_accounting": "one workspace descriptor and lock plus max scratch bytes across members",
+            "runtime_ceilings": {key: value for key, value in machine.memory.runtime_limits.items()
+                                 if key != ":scratch-bytes"},
+            "known_workloads": [{"behavior": name, "requirements": needs}
+                                for name, needs in machine.memory.workloads],
+        }
     return data
 
 
@@ -314,18 +405,21 @@ def _typed_invoke(prefix, object_symbol, entry, locations=None):
 
 
 def build_vm(source, output_dir, *, declarations=None, tier="builtins",
-             trait_path=None, behavior_source=None):
+             trait_path=None, behavior_source=None, plan_memory=False, known_behavior_sources=()):
     outputs, warnings = analyze_vm(source, declarations=declarations, tier=tier,
-                                   trait_path=trait_path, behavior_source=behavior_source)
+                                   trait_path=trait_path, behavior_source=behavior_source,
+                                   plan_memory=plan_memory, known_behavior_sources=known_behavior_sources)
     write_outputs(output_dir, outputs)
     return warnings
 
 
 def analyze_vm(source, *, declarations=None, tier="builtins", trait_path=None,
-               behavior_source=None, export_machine_contract=False) -> tuple[tuple[Output, ...], tuple]:
+               behavior_source=None, plan_memory=False, known_behavior_sources=(),
+               export_machine_contract=False) -> tuple[tuple[Output, ...], tuple]:
     """Run every check of build_vm() and return its files without writing them."""
     machine = read_machine(source, tier, trait_path=trait_path,
-                           behavior_source=behavior_source)
+                           behavior_source=behavior_source, plan_memory=plan_memory,
+                           known_behavior_sources=known_behavior_sources)
     declarations = _declaration_include(declarations)
     contract = ()
     if export_machine_contract:
@@ -361,16 +455,15 @@ enum bvm_status {prefix}_run(void);
         lines.append('#include "bvm_std.h"')
     lines.append(native_source)
     pointers = {}
+    storage = PrivateArrays(prefix, machine.memory is not None)
     arrays = (("stack", "uint32_t", ":stack-cells"),
               ("data", "uint32_t", ":data-cells"),
               ("bindings0", "const struct bvm_native_authority *", ":binding-slots"),
               ("bindings1", "const struct bvm_native_authority *", ":binding-slots"),
               ("scratch", "uint8_t", ":scratch-bytes"))
     for name, typ, key in arrays:
-        size = machine.limits[key]
-        pointers[name] = f"{prefix}_{name}" if size else "NULL"
-        if size:
-            lines.append(f"static {typ} {prefix}_{name}[{size}];")
+        size = 0 if machine.memory is not None and name in ("stack", "data", "scratch") else machine.limits[key]
+        pointers[name] = storage.array(lines, typ, f"{prefix}_{name}", size)
     entry, = machine.manifest.entries
     types = entry.args + entry.results
     types_pointer = f"{prefix}_types" if types else "NULL"
@@ -382,23 +475,39 @@ enum bvm_status {prefix}_run(void);
         lines.append(implementation)
     l = machine.limits
     sleep_field = f",\n    .msleep = &{prefix}_msleep" if machine.sleep else ""
+    location_lines = []
     if machine.locations:
-        lines.extend(location_c(machine.locations, prefix, l[LOCATION_LIMIT],
-                                registers=machine.registers, natives=tuple(
-                                    row.native for row in machine.manifest.natives)))
+        location_lines = location_c(machine.locations, prefix, l[LOCATION_LIMIT], storage=storage,
+                                    scope_slots=machine.scope_slots, registers=machine.registers, natives=tuple(
+                                        row.native for row in machine.manifest.natives))
         sleep_field = f",\n    .locations = &{prefix}_locations"
+    alignment = ""
+    actual = l
+    scratch_size = l[":scratch-bytes"]
+    if machine.memory is not None:
+        layout, declarations_api, alignment = memory_c(
+            prefix, storage, machine.memory.minimum_cells, scratch_size, machine.memory.cap,
+            compact=ARENA_LIMIT in l)
+        lines.extend(layout)
+        header = header.replace("/* Call deinit", f"{declarations_api}\n/* Call deinit")
+        actual = machine.memory.runtime_limits
+        lines.append(f'_Static_assert(UINT32_C({actual[":package-bytes"]}) <= SIZE_MAX, '
+                     '"VM package limit does not fit target size_t");')
+        sleep_field += f",\n    .arena = &{prefix}_arena"
+        scratch_size = 0
+    lines.extend(location_lines)
     lines.append(f"""static const struct bvm_vm_config {prefix}_config = {{
     .interface_id = UINT32_C({machine.manifest.interface_id}),
     .signature = {{{len(entry.args)}, {len(entry.results)}, {types_pointer}}},
     .natives = {"bvm_manifest_natives" if machine.manifest.natives else "NULL"},
     .native_count = {len(machine.manifest.natives)},
     .fuel_ceiling = {l[":fuel"]},
-    .package_limit = {l[":package-bytes"]},
-    .stack = {pointers["stack"]}, .stack_capacity = {l[":stack-cells"]},
-    .data = {pointers["data"]}, .data_capacity = {l[":data-cells"]},
+    .package_limit = {actual[":package-bytes"]},
+    .stack = {pointers["stack"]}, .stack_capacity = {actual[":stack-cells"]},
+    .data = {pointers["data"]}, .data_capacity = {actual[":data-cells"]},
     .bindings = {{{pointers["bindings0"]}, {pointers["bindings1"]}}},
     .binding_capacity = {l[":binding-slots"]},
-    .scratch = {pointers["scratch"]}, .scratch_size = {l[":scratch-bytes"]},
+    .scratch = {pointers["scratch"]}, .scratch_size = {scratch_size},
     .sealed = {"true" if machine.sealed else "false"}{sleep_field}
 }};""")
     initial = "NULL"
@@ -451,7 +560,7 @@ enum bvm_status {prefix}_run(void)
         lines.append(f"""static const struct bvm_vm_provision {prefix}_provision = {{
     &{object_symbol}, &{prefix}_config, {initial}
 }};
-struct bvm_vm {object_symbol} = {{.private_provision = &{prefix}_provision{mode}}};
+{alignment}struct bvm_vm {object_symbol} = {{.private_provision = &{prefix}_provision{mode}}};
 """)
     return ((
         (f"{prefix}.h", header, "ascii"),

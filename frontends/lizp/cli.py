@@ -132,7 +132,7 @@ def make_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParser
     parser.add_argument("source", type=Path)
     parser.add_argument("--emit", choices=("instance", "package", "raw", "static", "vm", "vm-access"), default="instance",
                         help="output a firmware-linked instance (default), a standalone package, "
-                             "raw test bytecode, a static configuration header, or a fixed machine")
+                             "raw test bytecode, a static configuration header, or a machine")
     parser.add_argument("--out-dir", required=True, type=Path)
     parser.add_argument("--kconfig", type=Path, action="append", default=[],
                         help="resolved Kconfig snapshot for --emit static")
@@ -155,6 +155,10 @@ def make_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParser
     parser.add_argument("--behavior", help="named portable behavior to compile")
     parser.add_argument("--behavior-source", type=Path,
                         help="explicit named preload source for --emit vm")
+    parser.add_argument("--plan-memory", action="store_true",
+                        help="provision a VM using a caller-owned verifier workspace")
+    parser.add_argument("--known-behavior-source", type=Path, action="append", default=[],
+                        help="include compatible workloads from this file in VM memory planning")
     parser.add_argument("--vm-source", type=Path, action="append", default=[],
                         help="additional explicit VM source for --emit vm-access")
     return parser
@@ -164,6 +168,8 @@ def analyze(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Analys
     """Validate options and compile without writing; usage errors go to parser.error."""
     if args.export_machine_contract and args.emit != "vm":
         parser.error("--export-machine-contract requires --emit vm")
+    if (args.plan_memory or args.known_behavior_source) and (args.emit != "vm" or args.trait is None):
+        parser.error("--plan-memory and --known-behavior-source require --emit vm and --trait")
     if args.machine_contract:
         if args.emit != "package":
             parser.error("--machine-contract requires --emit package")
@@ -231,9 +237,11 @@ def analyze(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Analys
         outputs, warnings = analyze_vm(args.source, declarations=args.declarations,
                                        tier=args.tier or "builtins",
                                        trait_path=args.trait, behavior_source=args.behavior_source,
+                                       plan_memory=args.plan_memory,
+                                       known_behavior_sources=args.known_behavior_source,
                                        export_machine_contract=args.export_machine_contract)
-        if args.export_machine_contract:
-            check_contract_paths(args.out_dir, outputs, args.source, args.trait, args.behavior_source)
+        check_contract_paths(args.out_dir, outputs, args.source, args.trait, args.behavior_source,
+                             *args.known_behavior_source)
     elif args.emit == "raw":
         if (args.declarations is not None or args.tier is not None
                 or args.embedded_instance is not None or args.grant or args.trusted_embedded):

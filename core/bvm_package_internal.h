@@ -86,20 +86,26 @@ enum bvm_package_admission bvm_package_verify_machine(
     uint16_t fuel_ceiling, struct bvm_signature signature);
 
 bool bvm_package_typed_signature_valid(struct bvm_signature signature);
-enum bvm_package_admission bvm_package_verify_typed_machine(
-    struct bvm_verified_package *out, const uint8_t *bytes, size_t size,
-    const struct bvm_package_authority *authority,
-    const struct bvm_package_storage *storage, uint8_t *scratch, size_t scratch_size,
-    uint16_t fuel_ceiling, struct bvm_signature signature);
-
-enum bvm_package_admission bvm_package_verify_location_machine(
-    struct bvm_verified_package *out, const uint8_t *bytes, size_t size,
-    const struct bvm_package_authority *authority,
-    const struct bvm_package_storage *storage, uint8_t *scratch, size_t scratch_size,
-    uint16_t fuel_ceiling, struct bvm_signature signature,
-    const struct bvm_location_config *locations, unsigned int bank);
 const struct bvm_location_type *bvm_location_find_type(const struct bvm_location_config *config,
                                                        uint32_t id);
+
+/* VM-only admission: scratch may borrow idle cells, never active state.
+ * The verifier does not access the candidate execution spans before activation. */
+struct bvm_vm_verify_space {
+    unsigned char *scratch;
+    size_t scratch_size;
+    uint_least64_t scratch_needed;
+    uint32_t *cells;
+    size_t cell_count;
+    bool pooled;
+};
+
+enum bvm_package_admission bvm_package_verify_vm(
+    struct bvm_verified_package *out, const uint8_t *bytes, size_t size,
+    const struct bvm_package_authority *authority, const struct bvm_package_storage *storage,
+    uint16_t fuel_ceiling, struct bvm_signature signature, const struct bvm_msleep_config *msleep,
+    uint8_t version, const struct bvm_location_config *locations, unsigned int bank,
+    struct bvm_vm_verify_space *space);
 
 static inline size_t bvm_signature_size(struct bvm_signature sig)
 {
@@ -153,18 +159,22 @@ static inline struct bvm_package_entry bvm_package_next_entry(struct bvm_entry_c
     return entry;
 }
 
+static inline uint_least64_t bvm_package_workspace_bytes(uint16_t length, uint16_t count,
+                                                        uint16_t stack)
+{
+    /* All wire factors fit 16 bits, and the mathematical total fits 64. */
+    return 2u * (uint_least64_t)length + (uint_least64_t)count * (4u + (uint_least64_t)stack) +
+           stack;
+}
+
 static inline bool bvm_package_workspace_fits(size_t capacity, uint16_t length,
                                                uint16_t count, uint16_t stack)
 {
-    /* All wire factors fit 16 bits, and the mathematical total fits 64. */
-    const uint_least64_t quota = 2u * (uint_least64_t)length +
-                                 (uint_least64_t)count * (4u + (uint_least64_t)stack) +
-                                 stack;
-    return quota <= capacity;
+    return bvm_package_workspace_bytes(length, count, stack) <= capacity;
 }
 
 enum bvm_package_admission bvm_package_verify_code(const struct bvm_verified_package *view,
-                                                    uint8_t *scratch, size_t scratch_size,
+                                                    struct bvm_vm_verify_space *space,
                                                     bool thread_only,
                                                     const struct bvm_msleep_config *msleep);
 

@@ -284,6 +284,7 @@ def _run(arguments: Sequence[str], directory: Path,
         args.trait = _absolute(directory, args.trait)
         args.machine_contract = [_absolute(directory, path) for path in args.machine_contract]
         args.behavior_source = _absolute(directory, args.behavior_source)
+        args.known_behavior_source = [_absolute(directory, path) for path in args.known_behavior_source]
         args.vm_source = [_absolute(directory, path) for path in args.vm_source]
         args.kconfig = [_absolute(directory, path) for path in args.kconfig]
         with source_overrides(_absolute_overrides(directory, overrides)):

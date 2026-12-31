@@ -65,6 +65,28 @@ cmake --build build/host --target bvm_native_lifetimes_sample
 ctest --test-dir build/host --output-on-failure -R 'native_lifetime'
 ```
 
+The [planned memory sample](../samples/host/memory/README.md) checks the public
+transition API, shared scratch ownership, safe rejection, destructive
+admission and preload recovery. The focused tests also run a typed v5
+replacement built against the exported contract and check the generated C
+budget assertion.
+
+```sh
+cmake --build build/host --target bvm_memory_sample bvm_planned_lifetimes_test
+ctest --test-dir build/host --output-on-failure -R 'planned_memory|lizp_vm_memory'
+```
+
+With a Zephyr SDK Arm compiler prefix and `qemu-system-arm`, the freestanding
+probe compares the same v5 preload, replacement and invocation before and
+after planning. It also links a fixed v1 machine for Cortex-M0 without an
+atomic adapter. Give it an extracted source tree before planned memory, and
+a new output directory:
+
+```sh
+python3 -B tests/cortex_m3_lifetimes/run.py build/baseline build/memory-m3 \
+  --memory --prefix "$HOME/.local/zephyr-sdk-1.0.1/gnu/arm-zephyr-eabi/bin/arm-zephyr-eabi-"
+```
+
 For `lizp_lsp` and `lizp_lsp_composition`, configure with
 `-DBVM_LSP_PYTHON=/path/to/venv/bin/python3`, using an environment with the
 [server dependencies](../frontends/lizp/lsp/requirements.txt). Without

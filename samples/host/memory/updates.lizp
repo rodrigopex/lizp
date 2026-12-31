@@ -1,0 +1,27 @@
+;; Keep old state live in the high end of the arena during replacement.
+;; Reset values are deliberate; unused state still occupies private data cells.
+(behavior dense :requires arithmetic :input x
+  (defvar total (u32 0))
+  (defvar a01 (u32 0)) (defvar a02 (u32 0)) (defvar a03 (u32 0)) (defvar a04 (u32 0))
+  (defvar a05 (u32 0)) (defvar a06 (u32 0)) (defvar a07 (u32 0)) (defvar a08 (u32 0))
+  (defvar a09 (u32 0)) (defvar a10 (u32 0)) (defvar a11 (u32 0)) (defvar a12 (u32 0))
+  (defvar a13 (u32 0)) (defvar a14 (u32 0)) (defvar a15 (u32 0)) (defvar a16 (u32 0))
+  (defvar a17 (u32 0)) (defvar a18 (u32 0)) (defvar a19 (u32 0)) (defvar a20 (u32 0))
+  (defvar a21 (u32 0)) (defvar a22 (u32 0)) (defvar a23 (u32 0)) (defvar a24 (u32 0))
+  (defvar a25 (u32 0)) (defvar a26 (u32 0)) (defvar a27 (u32 0)) (defvar a28 (u32 0))
+  (defvar a29 (u32 0)) (defvar a30 (u32 0)) (defvar a31 (u32 0)) (defvar a32 (u32 0))
+  (defvar a33 (u32 0)) (defvar a34 (u32 0)) (defvar a35 (u32 0)) (defvar a36 (u32 0))
+  (defvar a37 (u32 0)) (defvar a38 (u32 0)) (defvar a39 (u32 0)) (defvar a40 (u32 0))
+  (defvar a41 (u32 0)) (defvar a42 (u32 0)) (defvar a43 (u32 0)) (defvar a44 (u32 0))
+  (defvar a45 (u32 0)) (defvar a46 (u32 0)) (defvar a47 (u32 0)) (defvar a48 (u32 0))
+  (setf total (math.add total (math.scale x))))
+
+(behavior deep :requires arithmetic :input x
+  (math.add (u32 1) (math.add (u32 2) (math.add (u32 3)
+    (math.add (u32 4) (math.add (u32 5) x))))))
+
+(behavior huge :requires arithmetic :input x
+  (defun work ((n u32)) :returns u32
+    (math.add (u32 1) (math.add (u32 2) (math.add (u32 3) (math.add (u32 4)
+      (math.add (u32 5) (math.add (u32 6) (math.add (u32 7) n))))))))
+  (work (work (work x))))
