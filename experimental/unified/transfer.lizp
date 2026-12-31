@@ -1,0 +1,6 @@
+(behavior transfer-id ((src (const sensor-sample))
+                       (dst sensor-sample)
+                       (delta u32))
+  :requires transfer
+  (setf (sensor-sample-id dst)
+        (+ (sensor-sample-id src) delta)))

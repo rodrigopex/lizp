@@ -1,0 +1,17 @@
+;; Bare name, or (local-name C_name), as in with-slots.
+(import "zephyr/device.h"
+  (:opaque device)
+  (:function (device.ready device_is_ready)))
+
+(import "zephyr/drivers/gpio.h"
+  (:struct (pin-spec gpio_dt_spec))
+  (:function (gpio.ready gpio_is_ready_dt))
+  (:constant (active-low GPIO_ACTIVE_LOW)))
+
+(import "zephyr/zbus/zbus.h"
+  (:opaque (channel zbus_channel))
+  (:function (bus.size zbus_chan_msg_size)))
+
+(import "board_api.h"
+  (:variable (status-pin board_pin) (events event_chan))
+  (:constant (board.baud BOARD_BAUD)))

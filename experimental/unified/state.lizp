@@ -1,0 +1,11 @@
+(behavior count-events ((src (const sensor-sample))
+                        (dst sensor-sample)
+                        (delta u32))
+  :requires transfer
+  (defvar config (make-calibration :scale 10))
+  (let ((adjusted (copy-structure (sensor-sample-calibration src))))
+    (let ((event (make-alarm :code delta)))
+      (setf (calibration-scale config)
+            (+ (calibration-scale config) (alarm-code event))))
+    (setf (calibration-scale adjusted) (calibration-scale config))
+    (sensor.publish adjusted)))

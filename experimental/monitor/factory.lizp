@@ -1,0 +1,14 @@
+(behavior factory ((reading (const sensor-sample)))
+  :requires monitoring
+  (defvar alarm-count 0 :type u32)
+  (when (sensor-sample-valid reading)
+    (let ((adjusted (copy-structure (sensor-sample-calibration reading))))
+      (sensor.calibrate adjusted)
+      (when (> (sensor-sample-temperature reading) (i32 80))
+        (incf alarm-count)
+        (let ((message (make-string-buffer 64)))
+          (when (format message "Alarm ~a: temperature ~a C"
+                        alarm-count (sensor-sample-temperature reading))
+            (display.text message)))
+        (alarm.activate adjusted))))
+  alarm-count)

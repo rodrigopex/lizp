@@ -1,0 +1,87 @@
+--- a/bvm_package.h
++++ b/bvm_package.h
+@@ -3,2 +3,3 @@
+ #include "bvm.h"
++#include "slots.h"
+ #include "bvm_isa_v0.h"
+@@ -107,3 +108,4 @@
+ struct bvm_verified_package {
++    struct slot_plan plan;
+     const struct bvm_verified_package *private_verified;
+     const uint8_t *private_bytes;
+--- a/bvm_vm.h
++++ b/bvm_vm.h
+@@ -12,3 +12,5 @@
+ struct bvm_vm_config {
++    const struct field *fields;
++    uint8_t field_count;
+     uint32_t interface_id;
+     /* Fixed at provisioning, including for an empty VM. The machine
+--- a/bvm_internal.h
++++ b/bvm_internal.h
+@@ -39,3 +39,4 @@
+ struct bvm_execution {
++    const struct slot_plan *plan;
+     const uint8_t *code;
+     size_t code_size;
+--- a/bvm_vm.c
++++ b/bvm_vm.c
+@@ -1,2 +1,3 @@
+ #include "bvm_vm.h"
++#include "resolve.h"
+ #include "bvm_package_internal.h"
+@@ -161,8 +162,16 @@
+     struct bvm_verified_package *view = &vm->private_views[bank];
++    if (image.size < 4 || memcmp(image.bytes, "LS1", 3) ||
++        image.bytes[3] > MAX_FIELDS || image.size < 4u + image.bytes[3]) {
++        return (struct bvm_vm_load_result){BVM_ERR_ADMISSION, BVM_PACKAGE_FORMAT};
++    }
++    const size_t prefix = 4u + image.bytes[3];
+-    const enum bvm_package_admission admission = bvm_package_verify_machine_msleep(
++    enum bvm_package_admission admission = bvm_package_verify_machine_msleep(
+-        view, image.bytes, image.size, &authority, &storage,
++        view, image.bytes + prefix, image.size - prefix, &authority, &storage,
+         config->scratch, config->scratch_size, config->fuel_ceiling, config->signature,
+         config->msleep);
++    if (admission == BVM_PACKAGE_ACCEPT) {
++        admission = resolve_slots(view, config, image.bytes + 4, image.bytes[3]);
++    }
+     if (admission != BVM_PACKAGE_ACCEPT) {
+         return (struct bvm_vm_load_result){BVM_ERR_ADMISSION, admission};
+     }
+--- a/bvm_package.c
++++ b/bvm_package.c
+@@ -492,3 +492,4 @@
+     const struct bvm_execution execution = {
++        .plan = view->plan.catalog ? &view->plan : NULL,
+         .code = entry->code,
+         .code_size = entry->length,
+--- a/bvm.c
++++ b/bvm.c
+@@ -192,14 +192,24 @@
+                 if (depth == vm->stack_capacity) {
+                     return BVM_ERR_STACK;
+                 }
+-                vm->stack[depth] = vm->data[slot];
++                if (vm->plan && slot >= vm->plan->locals) {
++                    if (!load_field(vm->plan, slot, &vm->stack[depth]))
++                        return BVM_ERR_DATA;
++                } else {
++                    vm->stack[depth] = vm->data[slot];
++                }
+                 ++depth;
+             } else {
+                 if (depth == 0u) {
+                     return BVM_ERR_STACK;
+                 }
+                 --depth;
+-                vm->data[slot] = vm->stack[depth];
++                if (vm->plan && slot >= vm->plan->locals) {
++                    if (!store_field(vm->plan, slot, vm->stack[depth]))
++                        return BVM_ERR_DATA;
++                } else {
++                    vm->data[slot] = vm->stack[depth];
++                }
+             }
+             break;
+         }

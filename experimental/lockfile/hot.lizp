@@ -1,0 +1,3 @@
+(import std)
+(behavior stricter :requires monitoring :input raw
+  (if (and (sample.valid) (> (sensor.read raw) 30)) 1 0))

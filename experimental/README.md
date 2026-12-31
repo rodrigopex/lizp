@@ -7,6 +7,19 @@ commands refer to the reconstructed study tree, not the v0.1.0 checkout.
 
 | Archive | What it preserves |
 |---|---|
+| [Integrated monitor](monitor/README.md) | One monitoring contract and firmware preload, typed native calls, persistent counts, ASCII messages and independently compiled replacement. |
+| [Memory planning](memory/README.md) | Automatic sizing, private RAM ceilings, cross-machine verification scratch and safe versus force replacement with preload recovery. |
+| [Unified data addressing](unified/README.md) | Borrowed fields and array elements, `with-slots`, lexical plans, persistent native state, bounded ASCII formatting and replay after C layout changes. |
+| [Typed scalar packages](typed/README.md) | Explicit argument types, direct read-only slots versus stack spills, and independent typed replacement on Cortex-M3/M4F. |
+| [Macro provisioning](provisioning/README.md) | Lizp-only application API, shared trait tables, generated C comparison and Zephyr startup tests. |
+| [Integrated design and borrowed arguments](integrated/README.md) | Typed aggregate parameters, const aliases, checked write-through and target rejection on the stock VM. |
+| [Independent manifest compilation](manifest/README.md) | Canonical S-expression export, standalone behavior compilation and external package replay on prebuilt Cortex-M3 firmware. |
+| [Automatic identities](lockfile/README.md) | Build-local development sessions, hot replacement and tracked `lizp.lock` builds with Cortex-M3 package replay. |
+| [Firmware compatibility](compatibility/README.md) | Frozen behavior packages across changes to C layout, native grants, units and machine limits. |
+| [Extended scalars](scalars/README.md) | Cortex-M3 and M4F grant costs and replacement tests for narrow integers, bit operations and binary32. |
+| [Bounded strings](strings/README.md) | Package literals, a borrowed C string and a writable register: typed appends vs a checked format plan on the host and Cortex-M3 QEMU. |
+| [Native object banks](native_banks/README.md) | Standalone comparison of inferred per-type storage, explicit reserves and shared union banks using verified replacement behaviors. |
+| [Native interface discovery](native_discovery/README.md) | Zephyr SDK Clang AST vs Arm GCC DWARF probes, generated adapters and Cortex-M3 QEMU execution. |
 | [Performance](performance/README.md) | [Board comparison and JIT findings](performance/tests/benchmarks/RESULTS.md), workloads, Lua controls, timing tools, private ISA and compiler experiments. |
 | [Macro prototype](lizp-macro-experiment/README.md) | The original Python expander, 39 migration fixtures and [Python/SBCL comparison](lizp-macro-experiment/REPORT.md). The production compiler does not import it. |
 | [History](history/PLAN.md) | The former [architecture](history/PROJECT.md), phase records, [type design](history/TYPE_SYSTEM.md), [static configuration](history/STATIC_CONFIGURATION.md) and [proposals](history/spec/). Historical statements of status or priority are not release commitments. |

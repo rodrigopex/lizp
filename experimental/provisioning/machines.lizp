@@ -1,0 +1,11 @@
+;; Deliberately not in initialization order.
+(vm primary :implements counter :preload accumulate :init-priority 80)
+(vm secondary :implements counter :preload accumulate :deferred-init t)
+(vm empty :implements counter :init-priority 60
+  :stack-cells 4 :data-cells 4 :binding-slots 4
+  :scratch-bytes 256 :package-bytes 256 :fuel 32)
+(vm fixed :implements echo :preload identity :sealed t :init-priority 90)
+(vm probe :implements reading :preload measure)
+(vm spare :implements echo :deferred-init t
+  :stack-cells 1 :data-cells 0 :binding-slots 0
+  :scratch-bytes 32 :package-bytes 80 :fuel 4)

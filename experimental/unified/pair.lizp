@@ -1,0 +1,8 @@
+(behavior combine-channels ((src (const sensor-sample))
+                            (dst sensor-sample)
+                            (index u32))
+  :requires transfer
+  (let ((input (aref (sensor-sample-channels src) (probe.index index))))
+    (let ((output (aref (sensor-sample-channels dst) (sensor-sample-id src))))
+      (setf (channel-duty output)
+            (+ (channel-duty input) (channel-duty output))))))

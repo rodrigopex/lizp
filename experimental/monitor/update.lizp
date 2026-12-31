@@ -1,0 +1,14 @@
+(behavior early-warning ((sample (const sensor-sample)))
+  :requires monitoring
+  (defvar alerts 10 :type u32)
+  (when (sensor-sample-valid sample)
+    (when (> (sensor-sample-temperature sample) (i32 60))
+      (let ((config (copy-structure (sensor-sample-calibration sample))))
+        (sensor.calibrate config)
+        (incf alerts)
+        (let ((line (make-string-buffer 16)))
+          (when (format line "Early ~a: ~a C"
+                        alerts (sensor-sample-temperature sample))
+            (display.text line)))
+        (alarm.activate config))))
+  alerts)

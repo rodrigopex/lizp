@@ -1,0 +1,7 @@
+;; Even an unused alias must be checked before any body effects.
+(behavior guard-channel ((src (const sensor-sample))
+                         (dst sensor-sample)
+                         (index u32))
+  :requires transfer
+  (let ((channel (aref (sensor-sample-channels dst) index)))
+    (probe.index index)))

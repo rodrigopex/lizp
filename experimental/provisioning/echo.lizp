@@ -1,0 +1,1 @@
+(vm-trait echo :id 9101 :input u32 :result u32)

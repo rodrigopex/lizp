@@ -1,0 +1,11 @@
+(behavior configure-channel ((src (const sensor-sample))
+                             (dst sensor-sample)
+                             (index u32))
+  :requires transfer
+  (let ((channel (aref (sensor-sample-channels dst) (probe.index index))))
+    (with-slots (duty (maximum limit) enabled) channel
+      (if enabled
+          (progn
+            (setf duty (min (sensor-sample-id src) maximum))
+            (channel.apply channel))
+          duty))))

@@ -1,0 +1,9 @@
+;; No memory setting: infer the peak for the embedded set.
+(vm automatic :implements arithmetic :preload accumulate :fuel 64)
+
+;; The sealed machine needs just its own preload and cannot be replaced.
+(vm permanent :implements arithmetic :preload accumulate :sealed t)
+
+;; Explicit total RAM in bytes, not an arena size on top of VM overhead.
+(vm manual :implements arithmetic :preload accumulate :memory 512 :fuel 64)
+(vm waiting :implements arithmetic :memory 512 :fuel 64)

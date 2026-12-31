@@ -1,0 +1,5 @@
+(behavior inspect-id ((src (const sensor-sample))
+                      (dst sensor-sample)
+                      (unused u32))
+  :requires transfer
+  (sensor-sample-id dst))

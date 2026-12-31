@@ -1,0 +1,3 @@
+(behavior inspect-id (first second unused)
+  :requires transfer
+  (sensor-sample-id second))

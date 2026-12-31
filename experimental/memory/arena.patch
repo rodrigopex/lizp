@@ -1,0 +1,36 @@
+--- a/bvm_vm.c
++++ b/bvm_vm.c
+@@ -151,1 +151,3 @@
+-static struct bvm_vm_load_result admit(struct bvm_vm *vm, struct bvm_behavior_image image)
++#include "arena.h"
++
++static struct bvm_vm_load_result admit(struct bvm_vm *vm, struct bvm_behavior_image image)
+@@ -156,13 +158,12 @@
+-    const struct bvm_package_storage storage = {
+-        .stack = config->stack, .stack_capacity = config->stack_capacity,
+-        .data = config->data, .data_capacity = config->data_capacity,
+-        .bindings = config->bindings[bank], .binding_capacity = config->binding_capacity,
+-    };
+     struct bvm_verified_package *view = &vm->private_views[bank];
++    struct arena_plan plan;
++    if (!plan_arena(&plan, vm, image, bank)) {
++        return (struct bvm_vm_load_result){BVM_ERR_ADMISSION, BVM_PACKAGE_DATA_CAPACITY};
++    }
+     const enum bvm_package_admission admission = bvm_package_verify_machine_msleep(
+-        view, image.bytes, image.size, &authority, &storage,
+-        config->scratch, config->scratch_size, config->fuel_ceiling, config->signature,
++        view, image.bytes, image.size, &authority, &plan.execution,
++        plan.scratch, plan.bytes, config->fuel_ceiling, config->signature,
+         config->msleep);
+     if (admission != BVM_PACKAGE_ACCEPT) {
+         return (struct bvm_vm_load_result){BVM_ERR_ADMISSION, admission};
+     }
+--- a/bvm_package_internal.h
++++ b/bvm_package_internal.h
+@@ -56,1 +56,5 @@
+- * Other verification span/lifetime rules still apply. */
++ * In the arena trial only, the future stack and data may overlap verifier
++ * scratch: these pointers are recorded, never dereferenced until activation.
++ * The caller must exclude ALL live state from scratch. The inactive binding
++ * bank remains disjoint from scratch and from the active bank. This exception
++ * is internal to the machine loader, not the public package API. */

@@ -3,7 +3,21 @@
 ## Mission
 Build a minimal, deterministic, heap-free embedded behavior engine (BVM) and a Lisp-inspired host-compiled frontend (Lizp). Compile the components. Program the application. Static firmware, dynamic behavior.
 
-Read [PROJECT.md](PROJECT.md) for the implemented architecture and [tests/README.md](tests/README.md) for validation. Legacy plans and research under `experimental/` are not release requirements or build inputs. Raw ISA v0 streams are for trusted fixtures, not deployment. Do not silently reinterpret the language or expand the instruction set.
+Read [PROJECT.md](PROJECT.md) for implemented behavior and [tests/README.md](tests/README.md) for validation. Raw ISA v0 streams are for trusted fixtures, not deployment. Do not silently reinterpret the language or expand the instruction set.
+
+## Experimental decisions and production conformance
+
+Before changing an experimental capability or its production counterpart:
+
+1. Read the [production design](spec/lizp-production-design.md), [decision register](spec/lizp-design-decisions.md) and [roadmap](spec/lizp-production-roadmap.md). Identify the applicable IDs, status, acceptance checks and exclusions. Consult the referenced evidence in the Git checkout.
+2. Compare the proposed change and current code with the **approved** decisions. Existing code, a prototype or the latest experiment alone cannot override a decision. Reuse the agreed behavior, not a study's shortcuts. If the evidence is missing, contradictory or insufficient, report the gap and pause the affected work.
+3. **Announce any necessary change to the agreed design before implementing it.** State the decision ID, original rule, reason and evidence, alternatives, effects on application code, compatibility, dependencies, memory, performance and maintainability, and your recommendation. Request explicit maintainer agreement on the specific change. This includes changes to syntax, API, ownership, provisioning, code generation, runtime responsibilities or scope.
+4. Wait for that agreement. Silence, passing tests, a reviewer verdict or “continue” is not approval. Record the decision, approval reference, scope, rationale and revised checks in the register before relying on it. Do not implement open, deferred or superseded alternatives.
+5. Preserve the experiments, measurements and historical reports. `experimental/` is evidence, never a production build, test or runtime dependency. Keep it excluded from source archives. Do not delete or overwrite evidence without explicit approval.
+
+For delegated work, the coordinator passes the decision IDs, evidence paths, scope, exclusions, unresolved choices and acceptance checks to every implementer and reviewer. Workers stop and escalate proposed deviations; the coordinator obtains maintainer agreement. No agent can approve an exception on the maintainer's behalf.
+
+Review **functional correctness and design conformance separately**. Report per-ID evidence or blockers, compatibility, resource costs, test effectiveness and unverified assumptions in handoffs and PRs. An unapproved deviation blocks integration even if all tests pass. Follow the [contribution process](CONTRIBUTING.md#design-conformance).
 
 ## Architectural invariants
 - BVM is portable C, frontend-independent and OS-independent. No Zephyr, Zbus, Zephlets, nanopb, Python or Lisp dependency in the core.
@@ -27,11 +41,11 @@ Read [PROJECT.md](PROJECT.md) for the implemented architecture and [tests/README
 8. Do not make commits, push, install global dependencies, or alter unrelated files without authorization. Keep the Python prototype, fixtures and comparison report available as the migration baseline. Do not make the archived SBCL comparison a build dependency.
 
 ## Coding conventions
-- Names: BVM (Behavior Virtual Machine), `bvm.c`, `bvm.h`, `bvm_` prefix, `struct bvm`, `.bvm` bytecode, `.lizp` source, `lizpc` compiler. Avoid `bmv`, `LizpVM`, `BehaviorVM` or `Lizplet`.
+- Interpreter names: BVM (Behavior Virtual Machine), `bvm.c`, `bvm.h`, `bvm_` prefix, `struct bvm`, `.bvm` bytecode, `.lizp` source, `lizpc` compiler. Do not infer the Lizp application API from interpreter names. Avoid `bmv`, `LizpVM`, `BehaviorVM` or `Lizplet`.
 - Use project formatting/build conventions if present; otherwise portable C with explicit-width types and Python with typed dataclasses/enums, clear diagnostics and standard library. Use static assertions for layout and range assumptions. Avoid undefined behavior and unchecked narrowing.
 - On target, avoid hidden global state, unbounded recursion, dynamic containers, and symbol lookup where numeric bindings suffice. Keep native wrappers small and explicit.
 - Namespace library operations. `zephyr.msleep` is a narrowly qualified opt-in, not general blocking permission. Do not introduce a special `await` or `configure` keyword.
-- Behavior names (`setup`, `policies`, `application`) are ordinary identifiers. Direct expressions form an implicit default entry; `defentry-default` is explicit; `defentry` defines named entries. Named-only behaviors need no default. Reject mixed implicit and explicit defaults.
+- Behavior names (`setup`, `policies`, `application`) are ordinary identifiers. For new trait-backed integrations, invoke the installed behavior without an entry selector. Preserve the existing instance API: direct expressions form an implicit default entry; `defentry-default` is explicit; `defentry` defines named entries. Named-only behaviors need no default. Reject mixed implicit and explicit defaults.
 
 ## Definition of done
 Code compiles and applicable tests pass; new negative cases exercise failure paths; resource requirements and limits are explicit; documented interface changes are reflected in C/Python and samples; no new heap or platform coupling in core; claims distinguish measured results from estimates. For target changes, report flash/RAM/stack/latency if measured, not merely bytecode size. If blocked, leave an actionable reproducible report rather than inventing results.

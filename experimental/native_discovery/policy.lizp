@@ -1,0 +1,9 @@
+(import std)
+
+;; sensor.read writes the firmware's current_sample, not a bytecode address.
+(behavior monitor :requires monitoring :input raw
+  (if (and (= (sensor.read raw) 0)
+           (sample.valid)
+           (> (sample.temperature) (sensor.limit)))
+      (progn (alarm.activate (sample.temperature)) 1)
+      0))

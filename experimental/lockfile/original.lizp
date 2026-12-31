@@ -1,0 +1,7 @@
+(import "sensor.h"
+  (:function
+    (sensor.read sensor_read :effects nonblocking)))
+
+(import std)
+(behavior monitor :requires monitoring :input raw
+  (if (and (sample.valid) (> (sensor.read raw) 20)) 1 0))

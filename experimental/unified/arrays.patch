@@ -1,0 +1,100 @@
+--- a/tools/bvm_package.py
++++ b/tools/bvm_package.py
+@@ -13,1 +13,2 @@
+-from typing import Mapping
++from typing import Mapping
++from tools.bvm_asm import BY_CODE, BY_NAME
+@@ -386,1 +386,2 @@
+-                           profile: Profile, signature: Signature, *,
++                           profile: Profile, signature: Signature, *,
++                           indexed=frozenset(),
+@@ -408,1 +409,1 @@
+-        decoded, edges, slots, internal_imports)
++        decoded, edges, slots, internal_imports, indexed)
+@@ -420,1 +422,1 @@
+-        width = {0: 1, 1: 6, 2: 3, 3: 3, 4: 1, 5: 3, 6: 3, 7: 3, 8: 2, 9: 1}.get(op)
++        width = BY_CODE[op].width if op in BY_CODE else None
+@@ -436,3 +437,3 @@
+-        elif op in (2, 3, 5, 6, 7):
+-            arg = _u16(code, pc + 1)
+-            if op in (2, 3) and arg >= len(slots):
++        elif op in (2, 3, 5, 6, 7, 10, 11):
++            arg = _u16(code, pc + 1)
++            if op in (2, 3, 10, 11) and arg >= len(slots):
+@@ -485,1 +486,1 @@
+-          imports: tuple[_Native, ...]) -> tuple[int, int]:
++          imports: tuple[_Native, ...], indexed=frozenset()) -> tuple[int, int]:
+@@ -505,1 +507,11 @@
+-        elif item.op == 2:
++        elif item.op in (2, 3, 10, 11) and item.arg in indexed:
++            if ("ALOAD" in BY_NAME) != (item.op in (10, 11)):
++                _fail(Outcome.CODE, "wrong indexed opcode", entry.id, pc)
++            count = 2 if item.op in (3, 11) else 1
++            if len(stack) < count or stack[-count:] != [Type.U32] * count:
++                _fail(Outcome.STACK_SHAPE, "invalid indexed operands", entry.id, pc)
++            del stack[-count:]
++            stack.append(Type.U32)
++        elif item.op in (10, 11):
++            _fail(Outcome.CODE, "indexed instruction on scalar", entry.id, pc)
++        elif item.op == 2:
+--- a/core/bvm_package_flow.c
++++ b/core/bvm_package_flow.c
+@@ -38,3 +38,8 @@
+-            if (op == BVM_OP_LOAD || op == BVM_OP_STORE) {
+-                const size_t slot = bvm_read_u16(operand);
+-                const uint8_t right = op == BVM_OP_LOAD ? READ_FIELD : WRITE_FIELD;
++            if (op == BVM_OP_LOAD || op == BVM_OP_STORE || array_opcode(op)) {
++                const size_t slot = bvm_read_u16(operand);
++                if (slot >= view->private_slot_count) return BVM_PACKAGE_CODE;
++#ifdef LZ_INDEXED
++                if (array_opcode(op) != (slot && view->places[slot - 1].member == HISTORY_MEMBER))
++                    return BVM_PACKAGE_CAPABILITY;
++#endif
++                const uint8_t right = store_opcode(op) ? WRITE_FIELD : READ_FIELD;
+@@ -208,1 +213,14 @@
+-    uint8_t pushed_type;
++    if (insn[0] == BVM_OP_LOAD || insn[0] == BVM_OP_STORE || array_opcode(insn[0])) {
++        const size_t slot = bvm_read_u16(insn + 1);
++        if (slot && view->places[slot - 1].member == HISTORY_MEMBER) {
++            const size_t count = store_opcode(insn[0]) ? 2u : 1u;
++            if (*depth < count) return BVM_PACKAGE_STACK_SHAPE;
++            for (size_t i = 0; i < count; ++i) {
++                if (work->top[*depth - 1u - i] != BVM_LITERAL_U32)
++                    return BVM_PACKAGE_STACK_SHAPE;
++            }
++            *depth -= count - 1u; /* Both operations return the u32 value. */
++            return BVM_PACKAGE_ACCEPT;
++        }
++    }
++    uint8_t pushed_type;
+--- a/core/bvm.c
++++ b/core/bvm.c
+@@ -180,1 +180,5 @@
+-        case (uint8_t)BVM_OP_LOAD:
++#ifdef LZ_INDEXED
++        case BVM_OP_ALOAD:
++        case BVM_OP_ASTORE:
++#endif
++        case (uint8_t)BVM_OP_LOAD:
+@@ -182,3 +186,1 @@
+-            if (!advance(&pc, end, op == (uint8_t)BVM_OP_LOAD
+-                         ? bvm_instruction_width(BVM_OP_LOAD)
+-                         : bvm_instruction_width(BVM_OP_STORE))) {
++            if (!advance(&pc, end, bvm_instruction_width(op))) {
+@@ -191,1 +193,15 @@
+-            if (op == (uint8_t)BVM_OP_LOAD) {
++#ifdef LZ_INDEXED
++            if (array_opcode(op)) {
++#else
++            if (vm->places && slot && vm->places[slot - 1].member == HISTORY_MEMBER) {
++#endif
++                if (!vm->code_validated || !vm->places || !slot) return BVM_ERR_DATA;
++                const size_t count = store_opcode(op) ? 2u : 1u;
++                if (depth < count) return BVM_ERR_STACK;
++                if (!history_access(&vm->places[slot - 1], vm->args, store_opcode(op),
++                                    &vm->stack[depth - count]))
++                    return BVM_ERR_DATA;
++                depth -= count - 1u;
++                break;
++            }
++            if (op == (uint8_t)BVM_OP_LOAD) {

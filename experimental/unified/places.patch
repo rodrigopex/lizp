@@ -1,0 +1,153 @@
+--- a/core/bvm_vm.c
++++ b/core/bvm_vm.c
+@@ -82,1 +82,6 @@
+-        config->signature.argc > config->data_capacity ||
++#ifdef LZ_UNIFIED_POOL
++        /* The single scalar argument lives at the end of the shared span. */
++        config->signature.argc >= config->stack_capacity ||
++#else
++        config->signature.argc > config->data_capacity ||
++#endif
+--- a/core/bvm_package.h
++++ b/core/bvm_package.h
+@@ -5,1 +5,2 @@
+-#include "bvm_isa_v0.h"
++#include "bvm_isa_v0.h"
++#include "places.h"
+@@ -106,1 +107,2 @@
+-struct bvm_verified_package {
++struct bvm_verified_package {
++    struct place places[PLACE_LIMIT];
+@@ -119,1 +121,5 @@
+-struct bvm_package_instance {
++struct bvm_package_instance {
++    struct borrows args;
++#ifdef LZ_LOCALS
++    struct calibration local[LZ_LOCALS];
++#endif
+--- a/core/bvm_package_internal.h
++++ b/core/bvm_package_internal.h
+@@ -23,1 +23,1 @@
+-    BVM_PACKAGE_SLOT_SIZE = 5,
++    BVM_PACKAGE_SLOT_SIZE = PLACE_WIDTH,
+--- a/core/bvm_internal.h
++++ b/core/bvm_internal.h
+@@ -41,1 +41,3 @@
+-struct bvm_execution {
++struct bvm_execution {
++    const struct place *places;
++    const struct borrows *args;
+--- a/core/bvm_package.c
++++ b/core/bvm_package.c
+@@ -110,1 +110,1 @@
+-    static const uint8_t magic[] = {0x42, 0x56, 0x4d, 0x41};
++    static const uint8_t magic[] = {0x42, 0x56, 0x4d, 0x55};
+@@ -155,7 +155,5 @@
+-    for (size_t i = 0; i < slot_count; ++i) {
+-        if (BVM_PACKAGE_SLOT_SIZE > metadata_end - pos ||
+-            !bvm_cell_valid(bytes[pos], bvm_read_u32(bytes + pos + 1u))) {
+-            return BVM_PACKAGE_FORMAT;
+-        }
+-        pos += BVM_PACKAGE_SLOT_SIZE;
+-    }
++    if (!slot_count || slot_count > 1 + PLACE_LIMIT ||
++        slot_count > (metadata_end - pos) / PLACE_WIDTH) {
++        return BVM_PACKAGE_FORMAT;
++    }
++    pos += slot_count * PLACE_WIDTH;
+@@ -240,1 +238,1 @@
+-        0x42, 0x56, 0x4d, 0x2d, 0x49, 0x46, 0x41, 0x43, 0x45, 0x2d, 0x61, 0x31, 0x00,
++        0x42, 0x56, 0x4d, 0x2d, 0x49, 0x46, 0x41, 0x43, 0x45, 0x2d, 0x75, 0x31, 0x00,
+@@ -297,1 +295,2 @@
+-    uint8_t digest[32];
++    bvm_sha256_update(&hash, view->private_slots, view->private_slot_count * PLACE_WIDTH);
++    uint8_t digest[32];
+@@ -323,1 +322,1 @@
+-    if (view->private_slot_count > storage->data_capacity) {
++    if (storage->data_capacity < 1u) {
+@@ -382,1 +381,6 @@
+-    if (!interface_matches(&view, authority, import, machine_signature, msleep)) {
++    /* Only the transfer fixture's scalar projection is supported. */
++    if (!machine || machine_signature->argc != 1u || machine_signature->resultc != 1u ||
++        machine_signature->types[0] != BVM_LITERAL_U32 ||
++        machine_signature->types[1] != BVM_LITERAL_U32) return BVM_PACKAGE_INTERFACE;
++    if (!resolve_places(&view)) return BVM_PACKAGE_CAPABILITY;
++    if (!interface_matches(&view, authority, import, machine_signature, msleep)) {
+@@ -395,1 +399,5 @@
+-        storage->bindings[i] = resolve(authority, &index, bvm_read_u32(import));
++        storage->bindings[i] = resolve(authority, &index, bvm_read_u32(import));
++#if defined(LZ_LOCALS) && !defined(LZ_MONITOR)
++        if (storage->bindings[i]->id == LZ_PUBLISH_ID && !view.private_slots[5])
++            return BVM_PACKAGE_CAPABILITY;
++#endif
+@@ -400,1 +408,4 @@
+-        view.private_verified = out;
++#ifdef LZ_SCOPED
++        if (!verify_scopes(&view, scratch)) return BVM_PACKAGE_CAPABILITY;
++#endif
++        view.private_verified = out;
+@@ -446,4 +457,1 @@
+-    const uint8_t *slot = view->private_slots;
+-    for (size_t i = 0; i < view->private_slot_count; ++i, slot += BVM_PACKAGE_SLOT_SIZE) {
+-        view->private_data[i] = bvm_read_u32(slot + 1);
+-    }
++    view->private_data[0] = 0;
+@@ -493,1 +501,5 @@
+-    const struct bvm_execution execution = {
++    if (!instance->args.source || !instance->args.destination ||
++        instance->args.source == instance->args.destination) return BVM_ERR_DATA;
++    const struct bvm_execution execution = {
++        .places = view->places,
++        .args = &instance->args,
+--- a/core/bvm_package_flow.c
++++ b/core/bvm_package_flow.c
+@@ -22,8 +22,1 @@
+-        /* Argument slots are a read-only prefix, never supplied by code. */
+-        if (view->private_slot_count < entry.signature.argc) return BVM_PACKAGE_CODE;
+-        for (size_t arg = 0; arg < entry.signature.argc; ++arg) {
+-            const uint8_t *slot = view->private_slots + arg * BVM_PACKAGE_SLOT_SIZE;
+-            if (slot[0] != entry.signature.types[arg] || bvm_read_u32(slot + 1) != 0u) {
+-                return BVM_PACKAGE_CODE;
+-            }
+-        }
++        /* resolve_places already matched scalar and object arguments. */
+@@ -45,1 +38,8 @@
+-            pc += width;
++            if (op == BVM_OP_LOAD || op == BVM_OP_STORE) {
++                const size_t slot = bvm_read_u16(operand);
++                const uint8_t right = op == BVM_OP_LOAD ? READ_FIELD : WRITE_FIELD;
++                if (slot && !(view->places[slot - 1].rights & right)) {
++                    return BVM_PACKAGE_CAPABILITY;
++                }
++            }
++            pc += width;
+--- a/core/bvm.c
++++ b/core/bvm.c
+@@ -195,1 +195,6 @@
+-                vm->stack[depth] = vm->data[slot];
++                if (vm->places && slot != 0u) {
++                    if (!read_place(&vm->places[slot - 1], vm->args, &vm->stack[depth]))
++                        return BVM_ERR_DATA;
++                } else {
++                    vm->stack[depth] = vm->data[slot];
++                }
+@@ -202,1 +207,6 @@
+-                vm->data[slot] = vm->stack[depth];
++                if (vm->places) {
++                    if (!slot || !write_place(&vm->places[slot - 1], vm->args, vm->stack[depth]))
++                        return BVM_ERR_DATA;
++                } else {
++                    vm->data[slot] = vm->stack[depth];
++                }
+--- a/tools/bvm_package.py
++++ b/tools/bvm_package.py
+@@ -292,1 +292,1 @@
+-                          package_version: int = 1,
++                          package_version: int = 1, places: bytes = b"",
+@@ -335,1 +335,1 @@
+-    preimage = bytearray(f"BVM-IFACE-a{package_version}\0".encode("ascii"))
++    preimage = bytearray(f"BVM-IFACE-u{package_version}\0".encode("ascii"))
+@@ -351,1 +351,2 @@
+-    return hashlib.sha256(preimage).digest()
++    preimage.extend(places)
++    return hashlib.sha256(preimage).digest()

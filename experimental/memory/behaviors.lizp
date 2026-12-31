@@ -1,0 +1,19 @@
+(behavior accumulate :requires arithmetic :input n
+  (defvar total 0 :type u32)
+  (setf total (math.add total n)))
+
+;; A deep expression with a small data area and two distinct imports.
+(behavior compute :requires arithmetic :input n
+  (math.add n (math.mul n (math.add n (math.mul n n)))))
+
+;; A small program with more state and a different first native binding.
+(behavior stateful :requires arithmetic :input n
+  (defvar a 1 :type u32)
+  (defvar b 2 :type u32)
+  (defvar c 3 :type u32)
+  (defvar d 4 :type u32)
+  (defvar e 5 :type u32)
+  (defvar f 6 :type u32)
+  (defvar g 7 :type u32)
+  (defvar h 8 :type u32)
+  (setf a (math.mul a n)))

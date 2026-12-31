@@ -1,0 +1,2 @@
+(behavior history :requires sensor :input raw
+  (sample.history raw))

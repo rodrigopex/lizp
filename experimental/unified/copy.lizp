@@ -1,0 +1,8 @@
+(behavior adjust ((src (const sensor-sample))
+                  (dst sensor-sample)
+                  (delta u32))
+  :requires transfer
+  (let ((adjusted (copy-structure (sensor-sample-calibration src))))
+    (setf (calibration-scale adjusted)
+          (+ (calibration-scale adjusted) delta))
+    (sensor.publish adjusted)))

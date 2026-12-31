@@ -1,0 +1,17 @@
+(vm-trait arrays :id 9501 :input u32 :result u32 :libraries (std)
+  (defnative samples.read :id 1 :args (u32) :returns u32
+    :effects nonblocking :binding frame :c-function array_read)
+  (defnative samples.write :id 2 :args (u32 u32) :returns u32
+    :effects nonblocking :binding frame :c-function array_write)
+  (defnative channel.read-duty :id 3 :args (u32) :returns u32
+    :effects nonblocking :binding frame :c-function array_read)
+  (defnative channel.write-duty :id 4 :args (u32 u32) :returns u32
+    :effects nonblocking :binding frame :c-function array_write)
+  (defnative channel.read-limit :id 5 :args (u32) :returns u32
+    :effects nonblocking :binding frame :c-function array_read)
+  (defnative channel.check :id 6 :args (u32) :returns u32
+    :effects nonblocking :binding frame :c-function check_channel)
+  (defnative probe.index :id 7 :args (u32) :returns u32
+    :effects nonblocking :binding frame :c-function probe_index)
+  (defnative probe.value :id 8 :args () :returns u32
+    :effects nonblocking :binding frame :c-function probe_value))

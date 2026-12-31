@@ -1,0 +1,10 @@
+(behavior report-temperature ((sample (const sensor-sample))
+                              (dst sensor-sample)
+                              (input u32))
+  :requires transfer
+  (let ((message (make-string-buffer 64)))
+    (if (format message "Sensor ~a: ~a C"
+                (sensor-sample-id sample)
+                (sensor-sample-temperature sample))
+        (display.text message)
+        0)))

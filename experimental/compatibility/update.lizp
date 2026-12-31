@@ -1,0 +1,2 @@
+(behavior update :requires sensor :input raw
+  (sample.record raw))

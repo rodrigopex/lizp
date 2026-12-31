@@ -1,0 +1,27 @@
+;; Experiment only. One typed buffer in the same provisioning list as other
+;; register banks. Its capacity includes the trailing NUL.
+(vm panel :registers (((string-buffer 24) 1)))
+
+(behavior report (input)
+  (let ((message (make-string-buffer 24)))
+    (if (format message "Temperature: %d C" (i32 input))
+        (display.text message)
+        0)))
+
+(behavior replacement (input)
+  (let ((message (make-string-buffer 24)))
+    (if (format message "%s: %u%%" label input)
+        (display.text message)
+        0)))
+
+(behavior repeated (input)
+  (let ((message (make-string-buffer 24)))
+    (if (format message "%s/%s: %x" "OK" "OK" input)
+        (display.text message)
+        0)))
+
+(behavior empty (input)
+  (let ((message (make-string-buffer 24)))
+    (if (format message "")
+        (display.text message)
+        0)))

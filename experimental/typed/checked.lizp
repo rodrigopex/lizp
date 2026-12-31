@@ -1,0 +1,1 @@
+(behavior checked ((n u32)) :requires narrow (u16.checked n))

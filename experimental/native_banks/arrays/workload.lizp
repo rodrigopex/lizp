@@ -1,0 +1,31 @@
+;; Fixed vector contracts for the experiment. The C harness independently
+;; checks the extents; channel has a writable duty and read-only limit.
+(defextern samples (variable (array u8 (8))))
+(defextern channels (variable (array channel (4))))
+
+(behavior fetch (aref samples input))
+(behavior put (setf (aref samples input) 42))
+(behavior narrow (setf (aref samples 0) input))
+(behavior guarded
+  (if (array-in-bounds-p samples input) (aref samples input) 999))
+
+;; Index before value, both exactly once. The result must be the stored byte.
+(behavior ordered
+  (setf (aref samples (probe.index input)) (probe.value)))
+
+(behavior sequential
+  (setf (aref samples 0) input
+        (aref samples 1) (+ (aref samples 0) 1)))
+
+;; Both occurrences of duty and the limit read share one selected element.
+(behavior adjust
+  (with-slots (duty (maximum limit)) (aref channels (probe.index input))
+    (setf duty maximum)
+    duty))
+
+(behavior copy
+  (dotimes (i (length samples))
+    (setf (aref samples i) input))
+  (aref samples 7))
+
+(behavior scalar (+ input 1))
