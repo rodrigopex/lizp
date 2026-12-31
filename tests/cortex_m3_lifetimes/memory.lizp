@@ -1,0 +1,1 @@
+(vm owned_sample :implements native-values :preload factory)

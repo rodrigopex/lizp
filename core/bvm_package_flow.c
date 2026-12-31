@@ -79,9 +79,8 @@ static bool valid_object_call(const struct bvm_verified_package *view,
 }
 
 static enum bvm_package_admission decode_all(const struct bvm_verified_package *view,
-                                              size_t scratch_size)
+                                              struct bvm_vm_verify_space *space)
 {
-    bool scratch_fits = true;
     struct bvm_entry_cursor cursor = bvm_package_entries(view);
     for (size_t i = 0; i < view->private_entry_count; ++i) {
         const struct bvm_package_entry entry = bvm_package_next_entry(&cursor);
@@ -131,14 +130,21 @@ static enum bvm_package_admission decode_all(const struct bvm_verified_package *
         if (call_mismatch) {
             return BVM_PACKAGE_CAPABILITY;
         }
-        if (!bvm_package_workspace_fits(scratch_size, entry.length, count, entry.stack)) {
-            scratch_fits = false;
+        const uint_least64_t needed = bvm_package_workspace_bytes(entry.length, count, entry.stack);
+        if (needed > space->scratch_needed) {
+            space->scratch_needed = needed;
         }
     }
-    return scratch_fits ? BVM_PACKAGE_ACCEPT : BVM_PACKAGE_VERIFY_SCRATCH;
+    return space->scratch_needed <= space->scratch_size ? BVM_PACKAGE_ACCEPT : BVM_PACKAGE_VERIFY_SCRATCH;
 }
 
-static void store_u16(uint8_t *p, uint16_t value)
+/* Idle uint32_t cells may back scratch. Use character access to their bytes. */
+static uint16_t read_scratch_u16(const unsigned char *p)
+{
+    return (uint16_t)((uint16_t)p[0] | (uint16_t)((uint16_t)p[1] << 8));
+}
+
+static void store_u16(unsigned char *p, uint16_t value)
 {
     p[0] = (uint8_t)value;
     p[1] = (uint8_t)(value >> 8);
@@ -147,7 +153,7 @@ static void store_u16(uint8_t *p, uint16_t value)
 /* Decode has proved the widths and workspace quota for this immutable slice.
  * Each map cell is byte-encoded: scratch does not require alignment. */
 static uint16_t map_instructions(const struct bvm_verified_package *view,
-                                 const struct bvm_package_entry *entry, uint8_t *map)
+                                 const struct bvm_package_entry *entry, unsigned char *map)
 {
     memset(map, 0xff, (size_t)entry->length * 2u);
     uint16_t count = 0u;
@@ -158,7 +164,7 @@ static uint16_t map_instructions(const struct bvm_verified_package *view,
     return count;
 }
 
-static bool valid_edges(const struct bvm_verified_package *view, uint8_t *map)
+static bool valid_edges(const struct bvm_verified_package *view, unsigned char *map)
 {
     struct bvm_entry_cursor cursor = bvm_package_entries(view);
     for (size_t i = 0; i < view->private_entry_count; ++i) {
@@ -173,7 +179,7 @@ static bool valid_edges(const struct bvm_verified_package *view, uint8_t *map)
             if (has_branch(op)) {
                 const size_t target = bvm_read_u16(entry.code + pc + 1u);
                 if (target < next || target >= entry.length ||
-                    bvm_read_u16(map + 2u * target) == UINT16_MAX) {
+                    read_scratch_u16(map + 2u * target) == UINT16_MAX) {
                     return false;
                 }
             }
@@ -183,7 +189,7 @@ static bool valid_edges(const struct bvm_verified_package *view, uint8_t *map)
     return true;
 }
 
-static bool all_reachable(const struct bvm_verified_package *view, uint8_t *reachable)
+static bool all_reachable(const struct bvm_verified_package *view, unsigned char *reachable)
 {
     struct bvm_entry_cursor cursor = bvm_package_entries(view);
     for (size_t i = 0; i < view->private_entry_count; ++i) {
@@ -259,19 +265,19 @@ static bool valid_profiles(const struct bvm_verified_package *view, bool thread_
 }
 
 struct flow_workspace {
-    uint8_t *map;   /* Two bytes per code byte. */
-    uint8_t *state; /* Four bytes per instruction: depth, then path count. */
-    uint8_t *types; /* ceiling bytes per instruction. */
-    uint8_t *top;   /* One mutable copy of the current type vector. */
+    unsigned char *map;   /* Two bytes per code byte. */
+    unsigned char *state; /* Four bytes per instruction: depth, then path count. */
+    unsigned char *types; /* ceiling bytes per instruction. */
+    unsigned char *top;   /* One mutable copy of the current type vector. */
     size_t ceiling;
 };
 
 static bool propagate(const struct flow_workspace *work, size_t target, size_t depth,
                       uint16_t path)
 {
-    const size_t ordinal = bvm_read_u16(work->map + 2u * target);
-    uint8_t *row = work->state + 4u * ordinal;
-    const uint16_t prior_depth = bvm_read_u16(row);
+    const size_t ordinal = read_scratch_u16(work->map + 2u * target);
+    unsigned char *row = work->state + 4u * ordinal;
+    const uint16_t prior_depth = read_scratch_u16(row);
     if (prior_depth == UINT16_MAX) {
         store_u16(row, (uint16_t)depth);
         store_u16(row + 2, path);
@@ -284,7 +290,7 @@ static bool propagate(const struct flow_workspace *work, size_t target, size_t d
         (depth != 0u && memcmp(work->types + work->ceiling * ordinal, work->top, depth) != 0)) {
         return false;
     }
-    if (path > bvm_read_u16(row + 2)) {
+    if (path > read_scratch_u16(row + 2)) {
         store_u16(row + 2, path);
     }
     return true;
@@ -348,7 +354,8 @@ static enum bvm_package_admission transfer(const struct bvm_verified_package *vi
 }
 
 static enum bvm_package_admission verify_shapes(const struct bvm_verified_package *view,
-                                                  const struct bvm_package_entry *entry, uint8_t *scratch)
+                                                  const struct bvm_package_entry *entry,
+                                                  unsigned char *scratch)
 {
     const size_t argc = bvm_package_is_typed(view) ? 0u : entry->signature.argc;
     const size_t resultc = entry->signature.resultc;
@@ -358,8 +365,8 @@ static enum bvm_package_admission verify_shapes(const struct bvm_verified_packag
 
     const size_t count = map_instructions(view, entry, scratch);
     /* These products and the summed offsets fit by the portable quota check. */
-    uint8_t *state = scratch + 2u * (size_t)entry->length;
-    uint8_t *types = state + 4u * count;
+    unsigned char *state = scratch + 2u * (size_t)entry->length;
+    unsigned char *types = state + 4u * count;
     const struct flow_workspace work = {
         .map = scratch,
         .state = state,
@@ -375,12 +382,12 @@ static enum bvm_package_admission verify_shapes(const struct bvm_verified_packag
 
     size_t peak = argc;
     uint16_t longest = 0u;
-    const uint8_t *row = state;
+    const unsigned char *row = state;
     for (size_t pc = 0, ordinal = 0; pc < entry->length; ++ordinal, row += 4) {
         /* Structural validation and forward order ensure an incoming row.
          * A path count excludes this instruction, so it is at most I - 1. */
-        size_t depth = bvm_read_u16(row);
-        const uint16_t path = (uint16_t)(bvm_read_u16(row + 2) + 1u);
+        size_t depth = read_scratch_u16(row);
+        const uint16_t path = (uint16_t)(read_scratch_u16(row + 2) + 1u);
         if (depth != 0u) {
             memcpy(work.top, types + work.ceiling * ordinal, depth);
         }
@@ -427,10 +434,10 @@ static enum bvm_package_admission verify_shapes(const struct bvm_verified_packag
  * Keep the incoming site + 1 per instruction start; zero is the empty stack.
  * Parent links live at the first operand byte of ENTER, which cannot be an
  * edge target after structural verification. This reuses the 2*L map. */
-static bool propagate_origin(uint8_t *origins, size_t target, uint16_t top)
+static bool propagate_origin(unsigned char *origins, size_t target, uint16_t top)
 {
-    uint8_t *p = origins + 2u * target;
-    const uint16_t prior = bvm_read_u16(p);
+    unsigned char *p = origins + 2u * target;
+    const uint16_t prior = read_scratch_u16(p);
     if (prior == UINT16_MAX) {
         store_u16(p, top);
         return true;
@@ -439,7 +446,7 @@ static bool propagate_origin(uint8_t *origins, size_t target, uint16_t top)
 }
 
 static bool live_place(const struct bvm_verified_package *view, const uint8_t *code,
-                       const uint8_t *origins, uint16_t top, size_t place_index)
+                       const unsigned char *origins, uint16_t top, size_t place_index)
 {
     const struct bvm_location_plan *places = view->private_locations;
     const struct bvm_location_plan *place = &places[place_index];
@@ -448,7 +455,7 @@ static bool live_place(const struct bvm_verified_package *view, const uint8_t *c
         return true;
     }
     const uint8_t *wire = view->private_lifetime_wire;
-    for (; top != 0u; top = bvm_read_u16(origins + 2u * top)) {
+    for (; top != 0u; top = read_scratch_u16(origins + 2u * top)) {
         const uint8_t *enter = bvm_enter_record(wire, bvm_read_u16(code + top));
         if (places[bvm_read_u16(enter)].private_object == place->private_object) {
             return true;
@@ -458,7 +465,7 @@ static bool live_place(const struct bvm_verified_package *view, const uint8_t *c
 }
 
 static bool verify_lifetimes(const struct bvm_verified_package *view,
-                             const struct bvm_package_entry *entry, uint8_t *origins)
+                             const struct bvm_package_entry *entry, unsigned char *origins)
 {
     const uint8_t *wire = view->private_lifetime_wire;
     const uint8_t *code = entry->code;
@@ -466,7 +473,7 @@ static bool verify_lifetimes(const struct bvm_verified_package *view,
     memset(origins, 0xff, 2u * (size_t)entry->length);
     store_u16(origins, 0u);
     for (size_t pc = 0; pc < entry->length;) {
-        uint16_t top = bvm_read_u16(origins + 2u * pc);
+        uint16_t top = read_scratch_u16(origins + 2u * pc);
         const uint8_t op = code[pc];
         const size_t next = pc + bvm_package_instruction_width(view, op);
         if (op == BVM_OP_ENTER) {
@@ -477,7 +484,7 @@ static bool verify_lifetimes(const struct bvm_verified_package *view,
                 return false;
             }
             size_t depth = 0u;
-            for (uint16_t origin = top; origin != 0u; origin = bvm_read_u16(origins + 2u * origin)) {
+            for (uint16_t origin = top; origin != 0u; origin = read_scratch_u16(origins + 2u * origin)) {
                 ++depth;
             }
             if (depth == capacity) {
@@ -489,7 +496,7 @@ static bool verify_lifetimes(const struct bvm_verified_package *view,
             if (top == 0u) {
                 return false;
             }
-            top = bvm_read_u16(origins + 2u * top);
+            top = read_scratch_u16(origins + 2u * top);
         } else if (op == BVM_OP_HALT) {
             if (top != 0u) {
                 return false;
@@ -521,14 +528,15 @@ static bool verify_lifetimes(const struct bvm_verified_package *view,
 }
 
 enum bvm_package_admission bvm_package_verify_code(const struct bvm_verified_package *view,
-                                                    uint8_t *scratch, size_t scratch_size,
+                                                    struct bvm_vm_verify_space *space,
                                                     bool thread_only,
                                                     const struct bvm_msleep_config *msleep)
 {
-    const enum bvm_package_admission decode_status = decode_all(view, scratch_size);
+    const enum bvm_package_admission decode_status = decode_all(view, space);
     if (decode_status != BVM_PACKAGE_ACCEPT) {
         return decode_status;
     }
+    unsigned char *scratch = space->scratch;
     if (!valid_edges(view, scratch) || !all_reachable(view, scratch)) {
         return BVM_PACKAGE_CONTROL_FLOW;
     }

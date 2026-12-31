@@ -453,9 +453,11 @@ static bool imports_granted(const struct bvm_verified_package *view,
 static enum bvm_package_admission check_capacities(const struct bvm_verified_package *view,
                                                     const struct bvm_package_authority *a,
                                                     const struct bvm_package_storage *storage,
-                                                    uint16_t machine_fuel_ceiling)
+                                                    uint16_t machine_fuel_ceiling,
+                                                    const struct bvm_vm_verify_space *space)
 {
-    if (view->private_slot_count > storage->data_capacity) {
+    if (view->private_slot_count > storage->data_capacity ||
+        (space->pooled && view->private_slot_count > space->cell_count)) {
         return BVM_PACKAGE_DATA_CAPACITY;
     }
     if (view->private_import_count > storage->binding_capacity) {
@@ -465,7 +467,8 @@ static enum bvm_package_admission check_capacities(const struct bvm_verified_pac
     bool fuel_fits = true;
     for (size_t i = 0; i < view->private_entry_count; ++i) {
         const struct bvm_package_entry entry = bvm_package_next_entry(&cursor);
-        if (entry.stack > storage->stack_capacity) {
+        if (entry.stack > storage->stack_capacity ||
+            (space->pooled && entry.stack > space->cell_count - view->private_slot_count)) {
             return BVM_PACKAGE_STACK_CAPACITY;
         }
         const uint16_t ceiling = machine_fuel_ceiling != 0u
@@ -655,7 +658,7 @@ static bool valid_lifetime_plans(const struct bvm_verified_package *view)
 static enum bvm_package_admission verify_package(
     struct bvm_verified_package *out, const uint8_t *bytes, size_t size,
     const struct bvm_package_authority *authority,
-    const struct bvm_package_storage *storage, uint8_t *scratch, size_t scratch_size,
+    const struct bvm_package_storage *storage, struct bvm_vm_verify_space *space,
     uint16_t machine_fuel_ceiling, const struct bvm_signature *machine_signature,
     const struct bvm_msleep_config *msleep, uint8_t typed_version,
     const struct bvm_location_config *locations, unsigned int bank)
@@ -665,8 +668,12 @@ static enum bvm_package_admission verify_package(
     }
     *out = (struct bvm_verified_package){0};
     const bool machine = machine_signature != NULL;
-    if (!valid_span(bytes, size, 1u) || !valid_span(scratch, scratch_size, 1u) ||
-        !valid_storage(storage) || !valid_authority(authority, machine) ||
+    space->scratch_needed = 0u;
+    if (!valid_span(bytes, size, 1u) || !valid_span(space->scratch, space->scratch_size, 1u) ||
+        !(space->pooled ? valid_span(space->cells, space->cell_count, sizeof(*space->cells)) &&
+                          valid_span(storage->bindings, storage->binding_capacity,
+                                     sizeof(*storage->bindings))
+                        : valid_storage(storage)) || !valid_authority(authority, machine) ||
         !bvm_package_msleep_valid(authority, msleep) ||
         (msleep != NULL &&
          (machine_signature == NULL || machine_signature->argc != 1u ||
@@ -705,9 +712,14 @@ static enum bvm_package_admission verify_package(
     if (!machine && !imports_granted(&view, authority, import)) {
         return BVM_PACKAGE_CAPABILITY;
     }
-    status = check_capacities(&view, authority, storage, machine_fuel_ceiling);
+    status = check_capacities(&view, authority, storage, machine_fuel_ceiling, space);
     if (status != BVM_PACKAGE_ACCEPT) {
         return status;
+    }
+    if (space->pooled) {
+        view.private_stack = space->cells;
+        view.private_data = view.private_slot_count == 0u ? NULL :
+                            space->cells + (space->cell_count - view.private_slot_count);
     }
     if (locations != NULL) {
         status = bind_locations(&view, location_wire, locations, bank);
@@ -722,7 +734,7 @@ static enum bvm_package_admission verify_package(
     for (size_t i = 0; i < view.private_import_count; ++i, import = next_import(import)) {
         storage->bindings[i] = resolve(authority, &index, bvm_read_u32(import));
     }
-    status = bvm_package_verify_code(&view, scratch, scratch_size, machine,
+    status = bvm_package_verify_code(&view, space, machine,
                                       bytes[4] == 2u ? msleep : NULL);
     if (status == BVM_PACKAGE_ACCEPT) {
         view.private_verified = out;
@@ -736,8 +748,8 @@ enum bvm_package_admission bvm_package_verify(
     const struct bvm_package_authority *authority,
     const struct bvm_package_storage *storage, uint8_t *scratch, size_t scratch_size)
 {
-    return verify_package(out, bytes, size, authority, storage, scratch, scratch_size,
-                          0u, NULL, NULL, 0u, NULL, 0u);
+    struct bvm_vm_verify_space space = {.scratch = (unsigned char *)scratch, .scratch_size = scratch_size};
+    return verify_package(out, bytes, size, authority, storage, &space, 0u, NULL, NULL, 0u, NULL, 0u);
 }
 
 enum bvm_package_admission bvm_package_verify_machine(
@@ -764,31 +776,20 @@ enum bvm_package_admission bvm_package_verify_machine_msleep(
         }
         return BVM_PACKAGE_CONFIGURATION;
     }
-    return verify_package(out, bytes, size, authority, storage, scratch, scratch_size,
+    struct bvm_vm_verify_space space = {.scratch = (unsigned char *)scratch, .scratch_size = scratch_size};
+    return verify_package(out, bytes, size, authority, storage, &space,
                           fuel_ceiling, &signature, msleep, 0u, NULL, 0u);
 }
 
-enum bvm_package_admission bvm_package_verify_typed_machine(
+enum bvm_package_admission bvm_package_verify_vm(
     struct bvm_verified_package *out, const uint8_t *bytes, size_t size,
-    const struct bvm_package_authority *authority,
-    const struct bvm_package_storage *storage, uint8_t *scratch, size_t scratch_size,
-    uint16_t fuel_ceiling, struct bvm_signature signature)
+    const struct bvm_package_authority *authority, const struct bvm_package_storage *storage,
+    uint16_t fuel_ceiling, struct bvm_signature signature, const struct bvm_msleep_config *msleep,
+    uint8_t version, const struct bvm_location_config *locations, unsigned int bank,
+    struct bvm_vm_verify_space *space)
 {
-    return verify_package(out, bytes, size, authority, storage, scratch, scratch_size,
-                          fuel_ceiling, &signature, NULL, BVM_PACKAGE_TYPED_VERSION, NULL, 0u);
-}
-
-enum bvm_package_admission bvm_package_verify_location_machine(
-    struct bvm_verified_package *out, const uint8_t *bytes, size_t size,
-    const struct bvm_package_authority *authority,
-    const struct bvm_package_storage *storage, uint8_t *scratch, size_t scratch_size,
-    uint16_t fuel_ceiling, struct bvm_signature signature,
-    const struct bvm_location_config *locations, unsigned int bank)
-{
-    const uint8_t version = locations->lifetimes == NULL ? BVM_PACKAGE_LOCATIONS_VERSION :
-                            BVM_PACKAGE_LIFETIME_VERSION;
-    return verify_package(out, bytes, size, authority, storage, scratch, scratch_size,
-                          fuel_ceiling, &signature, NULL, version, locations, bank);
+    return verify_package(out, bytes, size, authority, storage, space, fuel_ceiling,
+                          &signature, msleep, version, locations, bank);
 }
 
 void bvm_package_activate_verified(struct bvm_package_instance *instance,

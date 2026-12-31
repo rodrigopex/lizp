@@ -10,6 +10,41 @@ struct bvm_behavior_image {
     size_t size;
 };
 
+/* One immutable, caller-owned group descriptor. bytes is an unsigned char
+ * array and lock is a complete initialized lock object, both private to this
+ * group. The callbacks must synchronize scratch access across all borrowers,
+ * never block, and not call back into BVM or application code. try_acquire
+ * returns false on contention without gaining ownership. No invocation takes
+ * the loan. The descriptor, lock and scratch must outlive their machines. */
+struct bvm_vm_workspace {
+    unsigned char *bytes;
+    size_t size;
+    void *lock;
+    size_t lock_size;
+    bool (*try_acquire)(void *lock);
+    void (*release)(void *lock);
+};
+
+/* Both calls require an initialized, non-NULL workspace. A successful
+ * try_acquire must be paired with one release by the borrower.
+ * Do not call transition APIs while holding a loan and expecting them to succeed. */
+bool bvm_vm_workspace_try_acquire(const struct bvm_vm_workspace *workspace);
+void bvm_vm_workspace_release(const struct bvm_vm_workspace *workspace);
+
+/* A complete uint32_t array; bytes designates its whole object representation.
+ * During admission a loan may write only the idle part of that representation.
+ * A zero-cell arena is also valid with both pointers NULL. */
+struct bvm_vm_arena {
+    uint32_t *cells;
+    unsigned char *bytes;
+    size_t count;
+    size_t shared_minimum;
+};
+
+#define BVM_VM_ARENA_INITIALIZER(array, minimum) \
+    { .cells = (array), .bytes = (unsigned char *)&(array), \
+      .count = sizeof(array) / sizeof(uint32_t), .shared_minimum = (minimum) }
+
 struct bvm_vm_config {
     uint32_t interface_id;
     /* Fixed at provisioning, including for an empty VM. Types are immutable
@@ -37,6 +72,9 @@ struct bvm_vm_config {
     const struct bvm_msleep_config *msleep;
     /* v4 only; config.signature is the scalar projection of the call. */
     const struct bvm_location_config *locations;
+    /* Planned machines only. Stack/data/scratch pointers and scratch_size
+     * must be zero; stack/data capacities remain logical ceilings. */
+    const struct bvm_vm_arena *arena;
 };
 
 struct bvm_vm;
@@ -60,12 +98,27 @@ struct bvm_vm {
     bool private_input_pending;
     bool private_typed; /* Includes the immutable mode of a generated object. */
     unsigned int private_bank;
+    const struct bvm_vm_workspace *private_workspace;
+    struct bvm_behavior_image private_preload;
 };
 
 struct bvm_vm_load_result {
     enum bvm_status status;
     /* A verifier rejection reason only when status is BVM_ERR_ADMISSION. */
     enum bvm_package_admission admission;
+};
+
+enum bvm_vm_outcome {
+    BVM_VM_UNCHANGED,
+    BVM_VM_INSTALLED,
+    BVM_VM_FORCED,
+    BVM_VM_RECOVERED,
+    BVM_VM_EMPTY,
+};
+
+struct bvm_vm_transition {
+    struct bvm_vm_load_result load; /* The requested image's result, not recovery's. */
+    enum bvm_vm_outcome outcome;
 };
 
 /* Caller serializes all operations. Reentry from a native returns BUSY.
@@ -97,18 +150,43 @@ struct bvm_vm_load_result bvm_vm_init_lifetimes(
  * Call deinit before reinitializing. Provisioning survives deinit; runtime
  * state does not. Caller serializes this call with all other VM operations. */
 struct bvm_vm_load_result bvm_init(struct bvm_vm *vm);
+/* Planned generated objects only, or equivalent caller provisioning below.
+ * The group and its backing must outlive every associated machine. Keep group
+ * backing disjoint from all members' private storage, authorities, borrowed
+ * objects and package bytes; distinct groups must not alias. Initial bytes,
+ * if present, stay live and immutable until DEINIT, even while not active.
+ * An unsuccessful planned init leaves the machine uninitialized. The initial
+ * package must verify with the shared workspace alone, guaranteeing a safe
+ * restore whenever the machine and group are idle. No sleep opt-in here. */
+struct bvm_vm_load_result bvm_init_with_workspace(struct bvm_vm *vm,
+                                                 const struct bvm_vm_workspace *workspace);
+struct bvm_vm_load_result bvm_vm_init_planned(
+    struct bvm_vm *vm, const struct bvm_vm_config *config, const struct bvm_behavior_image *initial,
+    bool typed, const struct bvm_vm_workspace *workspace);
 /* Releases the active bytes and clears installed v5 owned registers.
  * Does not undo native effects. */
 enum bvm_status bvm_vm_deinit(struct bvm_vm *vm);
 
-/* No copy of the bytes. On success, the caller keeps the used bytes live and
- * immutable until the next successful load or deinit. The span descriptor is
- * not retained. The loader rejects overlaps with the current image, VM
- * backing or native/config descriptors. A failed load leaves the active
- * image, state, staged input and results alone. Success resets state and
- * clears staged input and results. */
+/* No copy of the bytes. Keep them live and immutable throughout admission,
+ * and if installed, until released by a later transition or deinit. The span
+ * descriptor is not retained. The loader rejects overlaps with the current
+ * image, VM or group backing, or native/config descriptors. A failed safe load
+ * leaves the active image, state, staged input and results alone. Success
+ * resets state and clears staged input and results. */
 struct bvm_vm_load_result bvm_vm_load(struct bvm_vm *vm,
                                       const struct bvm_behavior_image *candidate);
+
+/* Safe loads use bvm_vm_load (OK = installed, error = unchanged).
+ * Force tries safe admission first. Only a proven scratch shortage that
+ * releasing an active image would resolve permits destructive admission.
+ * Late rejection recovers a fresh preload, or leaves an empty machine.
+ * Restore always safely installs a fresh immutable preload (or reports
+ * NO_PROGRAM). Other images must not overlap it; use restore to select it.
+ * Restore requires a planned machine. Sealed machines reject all loads
+ * and restores. No behavior runs, and native side effects are not undone. */
+struct bvm_vm_transition bvm_vm_force_load(struct bvm_vm *vm,
+                                          const struct bvm_behavior_image *candidate);
+struct bvm_vm_transition bvm_vm_restore(struct bvm_vm *vm);
 
 /* Exactly one u32 is staged on the execution operand stack. The first
  * successful push invalidates unread results. Wrong/extra pushes preserve

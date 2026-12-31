@@ -1,0 +1,1 @@
+(vm bounded :implements arithmetic :preload accumulate :memory 568 :fuel 160)

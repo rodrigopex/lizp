@@ -56,6 +56,12 @@ static bool execute(void)
 #define MACHINE LZ_VM_GET(owned_sample)
 #include "package.inc.h"
 static unsigned int defaults;
+#if defined(PLANNED)
+#include "bvm_vm_atomic.h"
+static unsigned char scratch[BVM_MACHINE_OWNED_SAMPLE_SHARED_SCRATCH_BYTES];
+static atomic_flag workspace_lock = ATOMIC_FLAG_INIT;
+static const struct bvm_vm_workspace workspace = BVM_VM_ATOMIC_WORKSPACE_INITIALIZER(scratch, workspace_lock);
+#endif
 
 uint32_t board_adjust(void *user, struct calibration *temp, uint32_t delta,
                        const struct calibration *source)
@@ -95,7 +101,12 @@ static bool execute(void)
 
 static bool admit(void)
 {
-    if (bvm_init(MACHINE).status != BVM_OK) {
+#if defined(PLANNED)
+    const struct bvm_vm_load_result init = bvm_init_with_workspace(MACHINE, &workspace);
+#else
+    const struct bvm_vm_load_result init = bvm_init(MACHINE);
+#endif
+    if (init.status != BVM_OK) {
         return false;
     }
 #if PROFILE == 5
@@ -164,6 +175,12 @@ void reset(void)
     hex(init);
     semihost(4, " invoke=");
     hex(run);
+#if defined(PLANNED)
+    semihost(4, " private=");
+    hex(bvm_machine_owned_sample_private_bytes());
+    semihost(4, " group=");
+    hex(sizeof(workspace) + sizeof(workspace_lock) + sizeof(scratch));
+#endif
     semihost(4, "\n");
     const uint32_t exit_block[] = {0x20026, run == UINT32_MAX ? 1u : 0u};
     semihost(0x20, exit_block);

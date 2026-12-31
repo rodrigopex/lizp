@@ -1,0 +1,1 @@
+(vm planned_owned :implements native-values :preload factory :memory 2048)

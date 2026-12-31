@@ -1,0 +1,5 @@
+(behavior accumulate :requires arithmetic :input x
+  (defvar total (u32 0))
+  (setf total (math.add total x)))
+
+(behavior twice :requires arithmetic :input x (math.scale x))

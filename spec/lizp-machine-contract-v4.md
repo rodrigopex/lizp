@@ -24,13 +24,16 @@ Unlike package v4, `:args` need not contain an object borrow.
   frame` can use the explicit checked object-frame API instead.
 - A `vm` can provision `:owned-registers ((TYPE LOCAL PERSISTENT) ...)`.
   Counts are independent capacities, not a property of the trait's types.
-  An omitted type (or omitted option) provisions zero for that type.
-  Preloads and replacements must fit the specified counts. `lizpc` does
-  not infer these counts from a preload. The public contract exports the
-  provisioned counts in type ID order; the consumer checks them along with
-  `:location-slots` and the existing machine limits. The sum of the local
-  counts provisions the generated scope stack. Local and persistent
-  storage never share a register.
+  An omitted type in an explicit list provisions zero for that type. If
+  the option is absent, fixed machines provision none; [planned machines](../frontends/lizp/README.md#planned-machine-memory)
+  infer maxima by type and lifetime from the preload and eligible known
+  workloads. Preloads and replacements must fit the provisioned counts.
+  The public contract exports those counts in type ID order; the consumer
+  checks them along with `:location-slots` and the existing machine limits.
+  The sum of the local counts provisions the generated scope stack unless
+  a [compact export](lizp-machine-contract-v1.md#capacity-check-and-package-output)
+  specifies a joint `:scope-slots` ceiling. Local
+  and persistent storage never share a register.
 
 ## Behavior rules
 
@@ -57,9 +60,11 @@ storage.
 `(defvar NAME (make-TYPE ...) [:type TYPE])` declares persistent native
 storage. Its defaults must be constant scalars; it cannot use borrowed
 parameters, state reads, copies, native calls or mutable initialization
-code. Persistence lasts until the next successful installation or
-deinit. Rejected replacement is not a reset. Ordinary scalar state
-continues to use `defvar` and the existing data cells.
+code. Persistence lasts until successful installation, deinit or explicit
+forced eviction. A rejected safe load is not a reset. A late failure after
+forced eviction can recover the immutable preload with fresh state or leave
+the machine empty. Ordinary scalar state continues to use `defvar` and
+the existing data cells.
 
 Native object operands must identify authorized local, persistent or
 borrowed objects of the exact type. For example:

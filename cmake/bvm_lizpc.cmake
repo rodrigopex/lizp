@@ -5,7 +5,7 @@
 #
 # ARGS are exactly what lizpc receives. INPUTS are every .lizp file the
 # invocation reads (the source plus any --trait, --machine-contract,
-# --behavior-source and --vm-source); relative INPUTS resolve against the
+# --behavior-source, --known-behavior-source and --vm-source); relative INPUTS resolve against the
 # current source directory.
 # Each call is also written to ${CMAKE_BINARY_DIR}/lizp_commands.json at the end
 # of configuration; see spec/lizp-commands-v1.md.

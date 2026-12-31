@@ -262,9 +262,7 @@ def _location_behavior_args(node, expected):
     return ListNode(tuple(scalars), node.span), tuple(objects)
 
 
-def compile_trait_behavior(source, trait, *, behavior_name=None, tier="builtins",
-                           required_package_version=None):
-    """Compile selected source once, shared by standalone and VM preload builds."""
+def _read_behaviors(source):
     text = read_source(source)
     source_forms = read(text, str(source), allow_strings=False)
     constants, forms = split_behavior_constants(source_forms)
@@ -293,6 +291,18 @@ def compile_trait_behavior(source, trait, *, behavior_name=None, tier="builtins"
     location = source_forms[0].span if source_forms else Span(str(source), 0, 0, 1, 1)
     if not behaviors:
         raise Diagnostic("portable source requires at least one behavior", location)
+    return text, constants, prelude, behaviors, location
+
+
+def _behavior_version(trait, fields, parameters):
+    return fields[":package-version"].value if ":package-version" in fields else (
+        trait.package_version if parameters == ":args" else 1)
+
+
+def compile_trait_behavior(source, trait, *, behavior_name=None, tier="builtins",
+                           required_package_version=None):
+    """Compile selected source once, shared by standalone and VM preload builds."""
+    text, constants, prelude, behaviors, location = _read_behaviors(source)
     if behavior_name is None:
         if len(behaviors) != 1:
             raise Diagnostic("select --behavior NAME when source does not contain exactly one behavior",
@@ -302,9 +312,26 @@ def compile_trait_behavior(source, trait, *, behavior_name=None, tier="builtins"
     behavior_name = behavior_name.lower()
     if behavior_name not in behaviors:
         raise Diagnostic(f"unknown behavior: {behavior_name}", location)
-    form, fields, body, parameters = behaviors[behavior_name]
-    version = fields[":package-version"].value if ":package-version" in fields else (
-        trait.package_version if parameters == ":args" else 1)
+    return _compile_behavior(source, trait, text, constants, prelude, behaviors[behavior_name],
+                             tier, required_package_version)
+
+
+def compile_known_behaviors(source, trait, *, tier, exclude=None):
+    """Compile matching declarations, not unrelated traits or wire profiles."""
+    text, constants, prelude, behaviors, _ = _read_behaviors(source)
+    for name, row in behaviors.items():
+        _, fields, _, parameters = row
+        if (name != exclude and fields[":requires"].name == trait.name and
+                (parameters == ":args") == trait.typed and
+                _behavior_version(trait, fields, parameters) == trait.package_version):
+            compiled, warnings = _compile_behavior(source, trait, text, constants, prelude, row,
+                                                   tier, trait.package_version)
+            yield name, compiled, warnings
+
+
+def _compile_behavior(source, trait, text, constants, prelude, row, tier, required_package_version):
+    form, fields, body, parameters = row
+    version = _behavior_version(trait, fields, parameters)
     if required_package_version is not None and version != required_package_version:
         raise Diagnostic(f"machine contract requires package v{required_package_version}",
                          fields.get(":package-version", form).span)
