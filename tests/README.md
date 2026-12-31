@@ -89,6 +89,19 @@ cmake --build build/host --target bvm_ascii_fixed bvm_ascii_planned
 ctest --test-dir build/host --output-on-failure -R 'ascii_text'
 ```
 
+The [integrated monitoring sample](../samples/host/monitoring/README.md) links
+two layouts before separately compiling one update against the shared export.
+It checks signed thresholds, calibration on a private copy, display overflow
+without loss of the alarm, compiler rejection at one byte over the text limit,
+and preservation of live state and display after a rejected load. It then
+accepts the update with fresh state and restores the immutable factory policy.
+Both policies also run from one count below `u32.max` through saturation.
+
+```sh
+cmake --build build/host --target bvm_monitoring_0 bvm_monitoring_1
+ctest --test-dir build/host --output-on-failure -R '^monitoring_replacement$'
+```
+
 The [planned memory sample](../samples/host/memory/README.md) checks the public
 transition API, shared scratch ownership, safe rejection, destructive
 admission and preload recovery. The focused tests also run a typed v5
@@ -120,6 +133,35 @@ Use `--ascii` with an extracted #18 source tree to run the same array-only
 v6 probe before and after the ASCII extension. It also exercises the ASCII
 sample as fixed and planned v6 images. Compare the first pair for the cost
 on an unchanged workload; the ASCII images execute different behavior.
+
+The four monitoring images cover both C layouts with portable and
+flat-address span comparisons. Use a fresh output directory. To include
+a baseline, replace `-` with the path to an earlier monitoring source tree.
+
+```sh
+python3 -B tests/cortex_m3_lifetimes/run.py - build/monitor-m3 \
+  --monitoring --prefix "$HOME/.local/zephyr-sdk-1.0.1/gnu/arm-zephyr-eabi/bin/arm-zephyr-eabi-"
+```
+
+For the physical timing replay use a configured Zephyr workspace, its
+Python environment and a dedicated nRF52833 DK. Set `ZEPHYR_BASE` to the
+workspace's Zephyr checkout and run from this repository. Building does not
+program the device:
+
+```sh
+west build -b nrf52833dk/nrf52833 -d build/monitor-dk tests/monitoring
+```
+
+Only if replacing the existing application is intended, open the board's
+115200 8N1 serial console and flash the selected J-Link:
+
+```sh
+west flash -d build/monitor-dk -r jlink --dev-id "$SERIAL" --no-erase --reset \
+  --file "$PWD/build/monitor-dk/zephyr/zephyr.bin" --file-type bin
+```
+
+Expect the DWT frequency, 100-trial min/mean/max cycles and `monitor PASS`.
+See the [measurements and scope](../samples/host/monitoring/README.md#nrf52833-dk-timing).
 
 For `lizp_lsp` and `lizp_lsp_composition`, configure with
 `-DBVM_LSP_PYTHON=/path/to/venv/bin/python3`, using an environment with the

@@ -489,6 +489,7 @@ if(BUILD_TESTING)
 
     add_subdirectory(samples/host/indexed_locations)
     add_subdirectory(samples/host/ascii_text)
+    add_subdirectory(samples/host/monitoring)
     add_subdirectory(samples/host/memory)
 
     # The planned v5 machine and its update use the same public contract

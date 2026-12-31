@@ -13,32 +13,45 @@ SAMPLES = {1: ("machine_contract", "monitor"), 3: ("typed_machine", "typed_monit
            6: ("indexed_locations", "indexed_sample")}
 
 
-def run(root, dest, profile, prefix, *, planned=False, cpu="cortex-m3", link_only=False, layout=0, ascii_text=False):
-    sample, machine = ("ascii_text", "ascii_sample") if ascii_text else SAMPLES[profile]
+def run(root, dest, profile, prefix, *, planned=False, cpu="cortex-m3", link_only=False, layout=0,
+        ascii_text=False, monitoring=False, flat=False):
+    if monitoring:
+        sample = machine = "monitoring"
+        planned = True
+    else:
+        sample, machine = ("ascii_text", "ascii_sample") if ascii_text else SAMPLES[profile]
     source = root / "samples" / "host" / sample
     dest.mkdir(parents=True)
-    declaration = ((source / "planned.lizp" if profile == 6 else HERE / "memory.lizp")
-                   if planned else source / ("fixed.lizp" if ascii_text else "machine.lizp"))
+    declaration = source / ("fixed.lizp" if ascii_text else "machine.lizp")
+    if planned and not monitoring:
+        declaration = source / "planned.lizp" if profile == 6 else HERE / "memory.lizp"
+    initial = source / ("factory.lizp" if monitoring else "initial.lizp")
+    update = source / ("update.lizp" if monitoring else "replacement.lizp")
     command = [sys.executable, "-B", str(root / "tools/lizpc"), str(declaration)]
     subprocess.run(command + ["--emit", "vm-access", "--out-dir", str(dest)], check=True)
-    memory = ["--known-behavior-source", str(source / "replacement.lizp")] if planned else []
+    memory = ["--known-behavior-source", str(update)] if planned else []
     subprocess.run(command + ["--emit", "vm", "--out-dir", str(dest), "--declarations", "board_api.h",
                               "--trait", str(source / "trait.lizp"),
-                              "--behavior-source", str(source / "initial.lizp"),
+                              "--behavior-source", str(initial),
                               "--export-machine-contract"] + memory, check=True)
     if profile in (5, 6):
-        subprocess.run([sys.executable, "-B", str(root / "tools/lizpc"), str(source / "replacement.lizp"),
+        subprocess.run([sys.executable, "-B", str(root / "tools/lizpc"), str(update),
                         "--emit", "package", "--machine-contract", str(dest / "machine-contract.lizp"),
                         "--out-dir", str(dest / "replacement")], check=True)
-        data = (dest / "replacement/package.inc").read_text()
-        (dest / "package.inc.h").write_text(f"static const uint8_t replacement[] = {{{data}}};\n")
+        if not monitoring:
+            data = (dest / "replacement/package.inc").read_text()
+            (dest / "package.inc.h").write_text(f"static const uint8_t replacement[] = {{{data}}};\n")
     gcc = f"{prefix}gcc"
     common = [gcc, "-std=c11", f"-mcpu={cpu}", "-mthumb", "-Os", "-ffunction-sections",
               "-fdata-sections", "-fstack-usage", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables",
               f"-DPROFILE={profile}", "-I", str(root / "core"), "-I", str(root / "libraries/std"),
               "-I", str(source), "-I", str(dest)]
-    if profile == 6:
+    if monitoring:
+        common.extend(["-DMONITORING=1", f"-DMONITOR_LAYOUT_B={layout}"])
+    elif profile == 6:
         common.append(f"-DBOARD_LAYOUT_B={layout}")
+    if flat:
+        common.append("-DBVM_FLAT_ADDRESS_SPACE=1")
     if ascii_text:
         common.append("-DASCII_TEXT=1")
     if planned:
@@ -69,7 +82,7 @@ def run(root, dest, profile, prefix, *, planned=False, cpu="cortex-m3", link_onl
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("baseline", type=Path, help="extracted source before lifetimes (default) or memory (--memory)")
+    parser.add_argument("baseline", type=Path, help="extracted baseline source, or - to skip baseline in --monitoring")
     parser.add_argument("output", type=Path)
     parser.add_argument("--prefix", required=True, help="SDK executable prefix, including trailing hyphen")
     mode = parser.add_mutually_exclusive_group()
@@ -79,8 +92,21 @@ def main():
                       help="compare matched v5 before/after, then run fixed and planned v6")
     mode.add_argument("--ascii", action="store_true",
                       help="compare matched indexed v6, then run fixed and planned ASCII v6")
+    mode.add_argument("--monitoring", action="store_true",
+                      help="compare monitoring before/after and exercise both layouts and flat addresses")
     args = parser.parse_args()
     output = args.output.resolve()
+    if args.monitoring:
+        if args.baseline != Path("-"):
+            run(args.baseline.resolve(), output / "base-monitor", 6, args.prefix, monitoring=True)
+        for layout in (0, 1):
+            for flat in (False, True):
+                dest = output / f"monitor-{layout}-{'flat' if flat else 'portable'}"
+                run(ROOT, dest, 6, args.prefix, monitoring=True, layout=layout, flat=flat)
+                reference = output / "monitor-0-portable/replacement/package.bvmp"
+                if (dest / "replacement/package.bvmp").read_bytes() != reference.read_bytes():
+                    raise RuntimeError("monitoring updates differ across builds")
+        return
     if args.ascii:
         run(args.baseline.resolve(), output / "base-indexed", 6, args.prefix)
         run(ROOT, output / "updated-indexed", 6, args.prefix)

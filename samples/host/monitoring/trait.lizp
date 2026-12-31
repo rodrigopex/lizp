@@ -1,0 +1,14 @@
+(vm-trait monitoring-policy :id 9608 :package-version 6 :text ascii
+  :args ((const sensor-sample :id 100)) :result u32 :libraries (std)
+  (native-struct sensor-sample :id 10 :c-struct sensor_sample
+    (member valid :id 1 :type bool :rights read :c-member valid)
+    (member temperature :id 2 :type i32 :rights read :c-member temperature)
+    (member calibration :id 3 :type calibration :rights read :c-member calibration))
+  (native-struct calibration :id 20 :c-struct calibration :value copy
+    (member gain :id 1 :type u32 :rights read-write :c-member gain))
+  (defnative sensor.calibrate :id 10 :args ((mut calibration)) :returns void
+    :effects nonblocking :binding adapter :c-function monitor_calibrate)
+  (defnative alarm.activate :id 11 :args ((const calibration)) :returns void
+    :effects nonblocking :binding adapter :c-function monitor_alarm)
+  (defnative display.text :id 12 :args (text) :returns void
+    :effects nonblocking :binding adapter :c-function monitor_display))

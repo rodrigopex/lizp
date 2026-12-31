@@ -95,6 +95,14 @@ static bool execute(void)
     }
     return result == 38 && defaults == 2 && src.calibration.limit == 7;
 }
+#elif PROFILE == 6 && defined(MONITORING)
+#include "../monitoring/workload.h"
+
+static bool execute(void)
+{
+    return reading(60, 10) && reading(61, 11) && reading(INT32_MAX, 12) &&
+           alarms == 2 && displays == 1 && strcmp(displayed, "Early 11: 61 C") == 0;
+}
 #elif PROFILE == 6 && defined(ASCII_TEXT)
 #include "bvm_machine_ascii_sample.h"
 #include "package.inc.h"
@@ -260,6 +268,11 @@ void reset(void)
     }
     const uint32_t init = high_water(admit);
     const uint32_t run = init == UINT32_MAX ? UINT32_MAX : high_water(execute);
+#if defined(MONITORING)
+    const bool restored = run != UINT32_MAX && bvm_vm_restore(MACHINE).outcome == BVM_VM_INSTALLED &&
+                          reading(80, 0) && reading(81, 1) && reading(100, 2) &&
+                          alarms == 4 && displays == 2 && strcmp(displayed, "Alarm 1: 81 C") == 0;
+#endif
     semihost(4, "vm=");
     hex(sizeof(struct bvm_vm));
     semihost(4, " admit=");
@@ -268,7 +281,9 @@ void reset(void)
     hex(run);
 #if defined(PLANNED)
     semihost(4, " private=");
-#if defined(ASCII_TEXT)
+#if defined(MONITORING)
+    hex(bvm_machine_monitoring_private_bytes());
+#elif defined(ASCII_TEXT)
     hex(bvm_machine_ascii_sample_private_bytes());
 #elif PROFILE == 6
     hex(bvm_machine_indexed_sample_private_bytes());
@@ -279,7 +294,11 @@ void reset(void)
     hex(sizeof(workspace) + sizeof(workspace_lock) + sizeof(scratch));
 #endif
     semihost(4, "\n");
+#if defined(MONITORING)
+    const uint32_t exit_block[] = {0x20026, restored ? 0u : 1u};
+#else
     const uint32_t exit_block[] = {0x20026, run == UINT32_MAX ? 1u : 0u};
+#endif
     semihost(0x20, exit_block);
     for (;;) {}
 }
